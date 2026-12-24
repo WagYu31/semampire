@@ -1,0 +1,61 @@
+{
+  "id": "/kasir",
+  "name": "Semampire POS — Mesin Kasir",
+  "short_name": "Semampire POS",
+  "description": "Aplikasi mesin kasir, QR meja, stok bahan baku, dan laporan laba Semampire Coffee (Blok M & Wisma Subud).",
+  "start_url": "/kasir?source=pwa",
+  "scope": "/kasir",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#09090B",
+  "theme_color": "#09090B",
+  "lang": "id",
+  "categories": ["business", "food", "productivity"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Buka Mesin Kasir",
+      "short_name": "Kasir",
+      "url": "/kasir",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Pesan Meja QR",
+      "short_name": "Order Meja",
+      "url": "/order",
+      "icons": [
+        {
+          "src": "/icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
+  ]
+}

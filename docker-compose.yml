@@ -1,0 +1,23 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cwcoffee-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cwcoffee}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cwcoffee_dev_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-cwcoffee_pos}
+      TZ: Asia/Jakarta
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - cwcoffee_pgdata:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cwcoffee} -d ${POSTGRES_DB:-cwcoffee_pos}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  cwcoffee_pgdata:

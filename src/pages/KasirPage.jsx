@@ -1,0 +1,2818 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import '../styles/pos.css';
+import {
+  IconCash,
+  IconCheck,
+  IconChevronLeft,
+  IconClose,
+  IconCreditCard,
+  IconDownload,
+  IconMinus,
+  IconPlus,
+  IconPrinter,
+  IconQrCode,
+  IconReceipt,
+  IconSearch,
+  IconTag,
+  IconTrash,
+} from '../components/Icons';
+import { usePageTitle } from '../components/Layout';
+import {
+  PosInventoryView,
+  PosLoginGate,
+  PosProfitView,
+  PosShiftView,
+  PosUsersView,
+  PosVoidDialog,
+  ROLE_LABELS,
+} from '../components/PosBackoffice';
+import { QrCodeSvg } from '../components/QrCodeSvg';
+import { ProductThumb } from '../components/ProductThumb';
+import { PwaInstallButton } from '../components/PwaInstallButton';
+import { products } from '../data/products';
+import { siteConfig } from '../data/site';
+import {
+  downloadCsv,
+  MODIFIER_GROUPS,
+  OUTLET_LABELS,
+  OUTLETS,
+  resolveModifiers,
+} from '../utils/modifiers';
+import { usePwaInstall } from '../utils/pwa';
+import {
+  buildDemoQrisPayload,
+  buildTableOrderUrl,
+  CATEGORY_LABELS,
+  computeTotals,
+  DEFAULT_TABLES,
+  formatIDR,
+  generateEdcApproval,
+  generateOrderNumber,
+  getDefaultPrice,
+  getQuickCashOptions,
+  ORDER_STATUS_META,
+  playOrderChime,
+} from '../utils/pos';
+import { posApi } from '../utils/posApi';
+import { buildQrSvgString } from '../utils/qr';
+
+const QUICK_NOTES = ['Less Ice', 'Less Sugar', 'Normal Ice', 'No Sugar', 'Hot'];
+const CAT_ORDER = ['all', 'coffee', 'non-coffee', 'pastry'];
+
+function formatDateTime(iso) {
+  try {
+    return new Intl.DateTimeFormat('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(new Date(iso));
+  } catch {
+    return iso;
+  }
+}
+
+function formatCountdown(sec) {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function PaymentBadge({ payment, status }) {
+  if (status === 'voided' || status === 'refunded') {
+    return (
+      <span className="cw-pos-badge cw-pos-badge--void">
+        {status === 'refunded' ? 'Refund' : 'Void'}
+      </span>
+    );
+  }
+  if (status === 'open_bill') {
+    return <span className="cw-pos-badge cw-pos-badge--unpaid">Open Bill</span>;
+  }
+  if (payment?.paid === false) {
+    return <span className="cw-pos-badge cw-pos-badge--unpaid">Bayar di Kasir</span>;
+  }
+  const method = payment?.method;
+  if (method === 'split') {
+    return <span className="cw-pos-badge cw-pos-badge--edc">{payment.label || 'Split Bill'}</span>;
+  }
+  if (method === 'qris') {
+    return <span className="cw-pos-badge cw-pos-badge--qris">{payment.label || 'QRIS Dinamis'}</span>;
+  }
+  if (method === 'edc_bca') {
+    return (
+      <span className="cw-pos-badge cw-pos-badge--edc">
+        EDC BCA · {payment.channelLabel || 'Debit'}
+      </span>
+    );
+  }
+  return <span className="cw-pos-badge cw-pos-badge--cash">Tunai</span>;
+}
+
+function ReceiptView({ order }) {
+  if (!order) return null;
+  return (
+    <div className="cw-pos-receipt" id="cw-pos-printable-receipt">
+      <div className="cw-pos-receipt__head">
+        <img
+          src={siteConfig.logo}
+          alt={siteConfig.shortName}
+          width="46"
+          height="46"
+          className="cw-pos-receipt__logo"
+        />
+        <p className="cw-pos-receipt__brand">SEMAMPIRE COFFEE</p>
+        <p className="cw-pos-receipt__addr">Blok M (Jl. Palatehan II) · Wisma Subud Cilandak</p>
+      </div>
+
+      <dl className="cw-pos-receipt__meta">
+        <div>
+          <dt>No. Order</dt>
+          <dd>{order.orderNumber}</dd>
+        </div>
+        <div>
+          <dt>Waktu</dt>
+          <dd>{formatDateTime(order.createdAt)}</dd>
+        </div>
+        <div>
+          <dt>Tipe</dt>
+          <dd>
+            {order.tableNumber
+              ? `Meja ${order.tableNumber} (Self-Order)`
+              : order.orderType === 'dine-in'
+                ? 'Dine In'
+                : 'Takeaway'}
+          </dd>
+        </div>
+        {order.customerName && (
+          <div>
+            <dt>Pelanggan</dt>
+            <dd>{order.customerName}</dd>
+          </div>
+        )}
+      </dl>
+
+      <ul className="cw-pos-receipt__items" role="list">
+        {order.items.map((item) => (
+          <li key={item.id} className="cw-pos-receipt__item">
+            <div>
+              <span className="cw-pos-receipt__item-name">{item.name}</span>
+              <span className="cw-pos-receipt__item-sub">
+                {item.qty} × {formatIDR(item.price)}
+                {item.note ? ` · ${item.note}` : ''}
+              </span>
+            </div>
+            <strong>{formatIDR(item.price * item.qty)}</strong>
+          </li>
+        ))}
+      </ul>
+
+      <dl className="cw-pos-receipt__totals">
+        <div>
+          <dt>Subtotal</dt>
+          <dd>{formatIDR(order.subtotal)}</dd>
+        </div>
+        {order.discount > 0 && (
+          <div>
+            <dt>Diskon</dt>
+            <dd>-{formatIDR(order.discount)}</dd>
+          </div>
+        )}
+        {order.tax > 0 && (
+          <div>
+            <dt>PB1 (10%)</dt>
+            <dd>{formatIDR(order.tax)}</dd>
+          </div>
+        )}
+        <div className="cw-pos-receipt__grand">
+          <dt>Total</dt>
+          <dd>{formatIDR(order.total)}</dd>
+        </div>
+      </dl>
+
+      <dl className="cw-pos-receipt__pay">
+        <div>
+          <dt>Metode</dt>
+          <dd>{order.payment.label}</dd>
+        </div>
+        {order.payment.method === 'cash' && order.payment.cashReceived !== undefined && (
+          <>
+            <div>
+              <dt>Diterima</dt>
+              <dd>{formatIDR(order.payment.cashReceived)}</dd>
+            </div>
+            <div>
+              <dt>Kembalian</dt>
+              <dd>{formatIDR(order.payment.change)}</dd>
+            </div>
+          </>
+        )}
+        {order.payment.approvalCode && (
+          <div>
+            <dt>Approval / Trace</dt>
+            <dd>
+              {order.payment.approvalCode}
+              {order.payment.traceNo ? ` / ${order.payment.traceNo}` : ''}
+            </dd>
+          </div>
+        )}
+        {order.payment.refId && (
+          <div>
+            <dt>Ref QRIS</dt>
+            <dd>{order.payment.refId}</dd>
+          </div>
+        )}
+        {order.payment.simulated && (
+          <div className="cw-pos-receipt__sim">
+            <dt>Mode</dt>
+            <dd>Simulasi POS</dd>
+          </div>
+        )}
+      </dl>
+
+      <p className="cw-pos-receipt__foot">Terima kasih sudah mampir! @semampire · @semampiresubud</p>
+    </div>
+  );
+}
+
+export function KasirPage() {
+  usePageTitle('Mesin Kasir POS');
+  const { isOnline } = usePwaInstall();
+
+  // Auth & PostgreSQL backend session state
+  const [authChecked, setAuthChecked] = useState(false);
+  const [currentUser, setCurrentUser] = useState(null);
+  const [dbError, setDbError] = useState('');
+
+  const [activeView, setActiveView] = useState('pos');
+  const [activeOutlet, setActiveOutlet] = useState(() => {
+    try {
+      return localStorage.getItem('sm_pos_outlet') === 'subud' ? 'subud' : 'blok-m';
+    } catch {
+      return 'blok-m';
+    }
+  });
+  const [currentShift, setCurrentShift] = useState(null);
+  const [catalogById, setCatalogById] = useState({});
+  const [orders, setOrders] = useState([]);
+  const [tables, setTables] = useState(DEFAULT_TABLES);
+
+  // Modifier modal, Open Bill settlement, Split Bill & Void modal state
+  const modifierDialogRef = useRef(null);
+  const [modifierProduct, setModifierProduct] = useState(null);
+  const [modTemp, setModTemp] = useState('iced');
+  const [modIce, setModIce] = useState('ice-normal');
+  const [modSugar, setModSugar] = useState('sugar-normal');
+  const [modAddons, setModAddons] = useState([]);
+  const [modNote, setModNote] = useState('');
+  const [settlingOrder, setSettlingOrder] = useState(null);
+  const [voidTargetOrder, setVoidTargetOrder] = useState(null);
+  const [splitMethod1, setSplitMethod1] = useState('cash');
+  const [splitMethod2, setSplitMethod2] = useState('qris');
+  const [splitAmount1, setSplitAmount1] = useState('');
+  const [savingOpenBill, setSavingOpenBill] = useState(false);
+
+  // Table QR & incoming queue state
+  const [qrBaseOrigin, setQrBaseOrigin] = useState(() =>
+    typeof window !== 'undefined' ? window.location.origin : 'https://semampire.coffee'
+  );
+  const [newTableNo, setNewTableNo] = useState('');
+  const [newTableArea, setNewTableArea] = useState('Subud Courtyard');
+  const [tableQueueFilter, setTableQueueFilter] = useState('active');
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [incomingBanner, setIncomingBanner] = useState('');
+  const [printTarget, setPrintTarget] = useState('receipt');
+
+  // Menu browser state
+  const [menuQuery, setMenuQuery] = useState('');
+  const [menuCat, setMenuCat] = useState('all');
+  const [mobileCartOpen, setMobileCartOpen] = useState(false);
+
+  // Active cart state
+  const [cart, setCart] = useState([]);
+  const [orderType, setOrderType] = useState('dine-in');
+  const [customerName, setCustomerName] = useState('');
+  const [taxEnabled, setTaxEnabled] = useState(true);
+  const [discountInput, setDiscountInput] = useState('');
+  const [showDiscount, setShowDiscount] = useState(false);
+  const [editingNoteId, setEditingNoteId] = useState(null);
+
+  // Pricing & History filters
+  const [priceQuery, setPriceQuery] = useState('');
+  const [historyFilter, setHistoryFilter] = useState('all');
+
+  // Checkout dialog state
+  const checkoutDialogRef = useRef(null);
+  const receiptDialogRef = useRef(null);
+  const searchInputRef = useRef(null);
+  const edcTimersRef = useRef([]);
+
+  const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [checkoutError, setCheckoutError] = useState('');
+  const [submittingOrder, setSubmittingOrder] = useState(false);
+  const [pendingOrderNumber, setPendingOrderNumber] = useState('');
+  const [payTab, setPayTab] = useState('qris');
+  const [qrisCountdown, setQrisCountdown] = useState(300);
+
+  // EDC BCA state
+  const [edcMode, setEdcMode] = useState('ecr');
+  const [edcChannel, setEdcChannel] = useState('QRIS EDC');
+  const [edcStep, setEdcStep] = useState('idle');
+  const [manualApproval, setManualApproval] = useState('');
+  const [manualTrace, setManualTrace] = useState('');
+  const [manualError, setManualError] = useState('');
+
+  // Cash state
+  const [cashInput, setCashInput] = useState('');
+  const [receiptOrder, setReceiptOrder] = useState(null);
+
+  // Live clock
+  const [clockText, setClockText] = useState(() =>
+    new Intl.DateTimeFormat('id-ID', { hour: '2-digit', minute: '2-digit' }).format(new Date())
+  );
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      setClockText(
+        new Intl.DateTimeFormat('id-ID', { hour: '2-digit', minute: '2-digit' }).format(new Date())
+      );
+    }, 30000);
+    return () => clearInterval(id);
+  }, []);
+
+  const checkSession = useCallback(async () => {
+    setDbError('');
+    try {
+      await posApi.health();
+      const { user } = await posApi.me();
+      setCurrentUser(user || null);
+    } catch (err) {
+      setDbError(err.message || 'Server API / PostgreSQL tidak dapat dihubungi.');
+    } finally {
+      setAuthChecked(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    checkSession();
+  }, [checkSession]);
+
+  const lockedOutlet =
+    currentUser?.outletSlug && currentUser.outletSlug !== 'all' ? currentUser.outletSlug : null;
+  const effectiveOutlet = lockedOutlet || activeOutlet;
+
+  useEffect(() => {
+    if (lockedOutlet) setActiveOutlet(lockedOutlet);
+  }, [lockedOutlet]);
+
+  const loadWorkspaceData = useCallback(async () => {
+    if (!currentUser) return;
+    try {
+      const [prodRes, ordersRes, tablesRes, shiftRes] = await Promise.all([
+        posApi.getProducts(),
+        posApi.getOrders(effectiveOutlet),
+        posApi.publicTables(),
+        posApi.getCurrentShift(effectiveOutlet),
+      ]);
+      setCatalogById(Object.fromEntries(prodRes.products.map((p) => [p.product_id, p])));
+      setOrders(ordersRes.orders || []);
+      setCurrentShift(shiftRes.shift || null);
+      if (Array.isArray(tablesRes.tables) && tablesRes.tables.length > 0) {
+        setTables(tablesRes.tables);
+      }
+    } catch (err) {
+      if (err.status === 401) setCurrentUser(null);
+    }
+  }, [currentUser, effectiveOutlet]);
+
+  const handleChangeOutlet = (slug) => {
+    if (lockedOutlet) return;
+    setActiveOutlet(slug);
+    try {
+      localStorage.setItem('sm_pos_outlet', slug);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  useEffect(() => {
+    loadWorkspaceData();
+  }, [loadWorkspaceData]);
+
+  // Real-time SSE push from PostgreSQL backend (cross-device live updates!)
+  useEffect(() => {
+    if (!currentUser) return undefined;
+    let bannerTimer = null;
+    const unsubscribe = posApi.subscribeEvents((evt) => {
+      loadWorkspaceData();
+      if (evt?.type === 'new-table-order') {
+        if (evt.payload?.outletSlug && evt.payload.outletSlug !== effectiveOutlet) return;
+        if (soundEnabled) playOrderChime();
+        const meja = evt.payload?.tableNumber || '';
+        const orderNo = evt.payload?.orderNumber || '';
+        setIncomingBanner(`Pesanan baru masuk dari Meja ${meja} (${orderNo})`);
+        clearTimeout(bannerTimer);
+        bannerTimer = setTimeout(() => setIncomingBanner(''), 8000);
+      }
+    });
+    return () => {
+      clearTimeout(bannerTimer);
+      unsubscribe();
+    };
+  }, [currentUser, effectiveOutlet, soundEnabled, loadWorkspaceData]);
+
+  // Role permissions
+  const role = currentUser?.role || 'kasir';
+  const canManageOps = role === 'manager' || role === 'owner';
+  const isOwner = role === 'owner';
+
+  // Ensure activeView is allowed if user switches accounts
+  useEffect(() => {
+    if (!currentUser) return;
+    const allowed = new Set(['pos', 'tables', 'shift', 'history']);
+    if (canManageOps) {
+      allowed.add('table-qr');
+      allowed.add('inventory');
+    }
+    if (isOwner) {
+      allowed.add('profit');
+      allowed.add('prices');
+      allowed.add('users');
+    }
+    if (!allowed.has(activeView)) setActiveView('pos');
+  }, [currentUser, canManageOps, isOwner, activeView]);
+
+  // Keyboard shortcut "/" to focus menu search
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (
+        currentUser &&
+        activeView === 'pos' &&
+        e.key === '/' &&
+        !checkoutOpen &&
+        !receiptOrder &&
+        document.activeElement?.tagName !== 'INPUT' &&
+        document.activeElement?.tagName !== 'TEXTAREA'
+      ) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [currentUser, activeView, checkoutOpen, receiptOrder]);
+
+  const clearEdcTimers = useCallback(() => {
+    for (const t of edcTimersRef.current) clearTimeout(t);
+    edcTimersRef.current = [];
+  }, []);
+
+  useEffect(() => () => clearEdcTimers(), [clearEdcTimers]);
+
+  // Merge live PostgreSQL catalog (including newly added Admin CMS items & uploaded photos) with static baseline
+  const pricedProducts = useMemo(() => {
+    const staticById = Object.fromEntries(products.map((p) => [p.id, p]));
+    const dbRows = Object.values(catalogById);
+    const list =
+      dbRows.length > 0
+        ? dbRows.map((db) => {
+            const base = staticById[db.product_id];
+            const catSlug = db.category_slug || base?.categories?.[0]?.slug || 'coffee';
+            const img = db.image_url || base?.thumbnail || '/images/menu-kopi-susu.jpg';
+            const stockQty = db.stock_qty;
+            return {
+              id: db.product_id,
+              slug: db.slug || base?.slug || `menu-${db.product_id}`,
+              name: db.name,
+              thumbnail: img,
+              image: img,
+              categories: base?.categories || [{ slug: catSlug, name: CATEGORY_LABELS[catSlug] || 'Menu' }],
+              catSlug,
+              catLabel: CATEGORY_LABELS[catSlug] || 'Menu',
+              defaultPrice: base ? getDefaultPrice(base) : db.price,
+              price: db.price,
+              hpp: db.hpp ?? 0,
+              stockQty,
+              isAvailable: db.is_available && (stockQty === null || stockQty > 0),
+            };
+          })
+        : products.map((p) => {
+            const defaultPrice = getDefaultPrice(p);
+            const catSlug = p.categories[0]?.slug || 'coffee';
+            return {
+              ...p,
+              catSlug,
+              catLabel: CATEGORY_LABELS[catSlug] || p.categories[0]?.name || 'Menu',
+              defaultPrice,
+              price: defaultPrice,
+              hpp: 0,
+              stockQty: null,
+              isAvailable: true,
+            };
+          });
+    return list.sort((a, b) => a.name.localeCompare(b.name));
+  }, [catalogById]);
+
+  const productById = useMemo(
+    () => Object.fromEntries(pricedProducts.map((p) => [p.id, p])),
+    [pricedProducts]
+  );
+
+  const catCounts = useMemo(() => {
+    const counts = { all: pricedProducts.length };
+    for (const p of pricedProducts) counts[p.catSlug] = (counts[p.catSlug] || 0) + 1;
+    return counts;
+  }, [pricedProducts]);
+
+  const filteredMenu = useMemo(() => {
+    const q = menuQuery.trim().toLowerCase();
+    return pricedProducts.filter((p) => {
+      if (menuCat !== 'all' && p.catSlug !== menuCat) return false;
+      if (q && !p.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [pricedProducts, menuCat, menuQuery]);
+
+  const liveCart = useMemo(
+    () =>
+      cart.map((item) => {
+        const basePrice = productById[item.id]?.price ?? item.basePrice ?? item.price;
+        const mod = resolveModifiers(item.modifiers);
+        return {
+          ...item,
+          basePrice,
+          price: basePrice + mod.priceDelta,
+          modifierLabel: mod.summary,
+        };
+      }),
+    [cart, productById]
+  );
+
+  const cartQtyById = useMemo(() => {
+    const map = {};
+    for (const i of liveCart) map[i.id] = (map[i.id] || 0) + i.qty;
+    return map;
+  }, [liveCart]);
+
+  const totalItems = useMemo(() => liveCart.reduce((s, i) => s + i.qty, 0), [liveCart]);
+
+  const totals = useMemo(
+    () =>
+      computeTotals(liveCart, {
+        discountAmount: showDiscount ? Number(discountInput.replace(/\D/g, '')) || 0 : 0,
+        taxEnabled,
+      }),
+    [liveCart, showDiscount, discountInput, taxEnabled]
+  );
+
+  const checkoutTotal = settlingOrder ? settlingOrder.total : totals.total;
+
+  useEffect(() => {
+    const dlg = modifierDialogRef.current;
+    if (!dlg) return;
+    if (modifierProduct && !dlg.open) dlg.showModal();
+    else if (!modifierProduct && dlg.open) dlg.close();
+  }, [modifierProduct]);
+
+  useEffect(() => {
+    const dlg = checkoutDialogRef.current;
+    if (!dlg) return;
+    if (checkoutOpen && !dlg.open) dlg.showModal();
+    else if (!checkoutOpen && dlg.open) dlg.close();
+  }, [checkoutOpen]);
+
+  useEffect(() => {
+    const dlg = receiptDialogRef.current;
+    if (!dlg) return;
+    if (receiptOrder && !dlg.open) dlg.showModal();
+    else if (!receiptOrder && dlg.open) dlg.close();
+  }, [receiptOrder]);
+
+  useEffect(() => {
+    if (!checkoutOpen || payTab !== 'qris') return undefined;
+    const id = setInterval(() => setQrisCountdown((s) => (s > 0 ? s - 1 : 0)), 1000);
+    return () => clearInterval(id);
+  }, [checkoutOpen, payTab]);
+
+  const qrisPayload = useMemo(() => {
+    if (!pendingOrderNumber || checkoutTotal <= 0) return '';
+    return buildDemoQrisPayload({ orderNumber: pendingOrderNumber, amount: checkoutTotal });
+  }, [pendingOrderNumber, checkoutTotal]);
+
+  const addToCart = (product, modifierIds = [], customNote = '') => {
+    if (!product.isAvailable) return;
+    const sortedMods = [...modifierIds].sort();
+    const mod = resolveModifiers(sortedMods);
+    const cleanNote = String(customNote || '').trim();
+    const lineKey = `${product.id}|${sortedMods.join(',')}|${cleanNote}`;
+    setCart((prev) => {
+      const currentProductQty = prev
+        .filter((i) => i.id === product.id)
+        .reduce((acc, i) => acc + i.qty, 0);
+      if (product.stockQty !== null && currentProductQty >= product.stockQty) return prev;
+      const existing = prev.find((i) => i.lineKey === lineKey);
+      if (existing) {
+        return prev.map((i) => (i.lineKey === lineKey ? { ...i, qty: i.qty + 1 } : i));
+      }
+      return [
+        ...prev,
+        {
+          lineKey,
+          id: product.id,
+          name: product.name,
+          thumbnail: product.thumbnail,
+          basePrice: product.price,
+          price: product.price + mod.priceDelta,
+          qty: 1,
+          modifiers: sortedMods,
+          modifierLabel: mod.summary,
+          note: cleanNote,
+        },
+      ];
+    });
+  };
+
+  const openModifierModal = (product) => {
+    if (!product.isAvailable) return;
+    setModifierProduct(product);
+    setModTemp('iced');
+    setModIce('ice-normal');
+    setModSugar('sugar-normal');
+    setModAddons([]);
+    setModNote('');
+  };
+
+  const handleConfirmModifier = (e) => {
+    e.preventDefault();
+    if (!modifierProduct) return;
+    const isPastry = modifierProduct.catSlug === 'pastry';
+    const picked = isPastry
+      ? [...modAddons]
+      : [
+          modTemp,
+          ...(modTemp === 'iced' ? [modIce] : []),
+          modSugar,
+          ...modAddons,
+        ];
+    addToCart(modifierProduct, picked, modNote);
+    setModifierProduct(null);
+  };
+
+  const updateQty = (lineKey, delta) => {
+    setCart((prev) => {
+      const target = prev.find((i) => i.lineKey === lineKey);
+      if (!target) return prev;
+      const prod = productById[target.id];
+      const totalForProd = prev
+        .filter((i) => i.id === target.id)
+        .reduce((acc, i) => acc + i.qty, 0);
+      if (delta > 0 && prod?.stockQty !== null && totalForProd >= prod.stockQty) return prev;
+      return prev
+        .map((i) => (i.lineKey === lineKey ? { ...i, qty: i.qty + delta } : i))
+        .filter((i) => i.qty > 0);
+    });
+  };
+
+  const updateNote = (lineKey, note) => {
+    setCart((prev) => prev.map((i) => (i.lineKey === lineKey ? { ...i, note } : i)));
+  };
+
+  const resetCart = () => {
+    setCart([]);
+    setCustomerName('');
+    setDiscountInput('');
+    setShowDiscount(false);
+    setEditingNoteId(null);
+    setMobileCartOpen(false);
+  };
+
+  const openCheckout = (openBillOrder = null) => {
+    const targetOrder = openBillOrder && openBillOrder.id ? openBillOrder : null;
+    if (!targetOrder && liveCart.length === 0) return;
+    const amountToPay = targetOrder ? targetOrder.total : totals.total;
+    clearEdcTimers();
+    setSettlingOrder(targetOrder);
+    setCheckoutError('');
+    setPendingOrderNumber(targetOrder ? targetOrder.orderNumber : generateOrderNumber(orders));
+    setPayTab('qris');
+    setQrisCountdown(300);
+    setEdcStep('idle');
+    setManualApproval('');
+    setManualTrace('');
+    setManualError('');
+    setCashInput(String(amountToPay));
+    setSplitMethod1('cash');
+    setSplitMethod2('qris');
+    setSplitAmount1(String(Math.floor(amountToPay / 2 / 1000) * 1000 || Math.floor(amountToPay / 2)));
+    setCheckoutOpen(true);
+  };
+
+  const closeCheckout = () => {
+    if (edcStep === 'connecting' || edcStep === 'waiting' || submittingOrder) return;
+    clearEdcTimers();
+    setSettlingOrder(null);
+    setCheckoutOpen(false);
+  };
+
+  const handleSaveOpenBill = async () => {
+    if (liveCart.length === 0 || savingOpenBill) return;
+    setSavingOpenBill(true);
+    try {
+      const { order } = await posApi.createOrder({
+        outletSlug: effectiveOutlet,
+        openBill: true,
+        tableNumber: customerName.trim().slice(0, 10),
+        orderType,
+        customerName: customerName.trim() || 'Open Bill',
+        items: liveCart.map(({ id, qty, note, modifiers }) => ({ id, qty, note, modifiers })),
+        discount: totals.discount,
+        taxEnabled,
+      });
+      resetCart();
+      setIncomingBanner(`Open Bill ${order.orderNumber} tersimpan (${formatIDR(order.total)}).`);
+      setTimeout(() => setIncomingBanner(''), 5000);
+      loadWorkspaceData();
+    } catch (err) {
+      setIncomingBanner(err.message || 'Gagal menyimpan Open Bill.');
+    } finally {
+      setSavingOpenBill(false);
+    }
+  };
+
+  const finalizeOrder = useCallback(
+    async (paymentInfo) => {
+      setSubmittingOrder(true);
+      setCheckoutError('');
+      try {
+        const res = settlingOrder
+          ? await posApi.settleOrder(settlingOrder.id, { ...paymentInfo, paid: true })
+          : await posApi.createOrder({
+              outletSlug: effectiveOutlet,
+              orderType,
+              customerName: customerName.trim(),
+              items: liveCart.map(({ id, qty, note, modifiers }) => ({
+                id,
+                qty,
+                note,
+                modifiers,
+              })),
+              discount: totals.discount,
+              taxEnabled,
+              payment: { ...paymentInfo, paid: true },
+            });
+        clearEdcTimers();
+        setCheckoutOpen(false);
+        setSettlingOrder(null);
+        if (!settlingOrder) resetCart();
+        setReceiptOrder(res.order);
+        loadWorkspaceData();
+      } catch (err) {
+        setCheckoutError(err.message || 'Gagal menyimpan transaksi.');
+        setEdcStep('idle');
+      } finally {
+        setSubmittingOrder(false);
+      }
+    },
+    [
+      settlingOrder,
+      effectiveOutlet,
+      orderType,
+      customerName,
+      liveCart,
+      totals.discount,
+      taxEnabled,
+      clearEdcTimers,
+      loadWorkspaceData,
+    ]
+  );
+
+  const handleSimulateQrisPaid = () => {
+    finalizeOrder({
+      method: 'qris',
+      label: 'QRIS Dinamis',
+      refId: `QR${Date.now().toString().slice(-8)}`,
+      simulated: true,
+    });
+  };
+
+  const handleStartEdcEcr = () => {
+    if (edcStep !== 'idle') return;
+    clearEdcTimers();
+    setEdcStep('connecting');
+    const t1 = setTimeout(() => setEdcStep('waiting'), 850);
+    const t2 = setTimeout(() => {
+      const edc = generateEdcApproval();
+      setEdcStep('approved');
+      const t3 = setTimeout(() => {
+        finalizeOrder({
+          method: 'edc_bca',
+          mode: 'ecr',
+          channelLabel: edcChannel,
+          label: `EDC BCA (${edcChannel})`,
+          approvalCode: edc.approvalCode,
+          traceNo: edc.traceNo,
+          rrn: edc.rrn,
+          simulated: true,
+        });
+      }, 600);
+      edcTimersRef.current.push(t3);
+    }, 2200);
+    edcTimersRef.current = [t1, t2];
+  };
+
+  const handleConfirmEdcManual = (e) => {
+    e.preventDefault();
+    const code = manualApproval.trim().toUpperCase();
+    if (code.length < 4) {
+      setManualError('Masukkan kode approval (minimal 4 karakter) dari struk EDC BCA.');
+      return;
+    }
+    setManualError('');
+    finalizeOrder({
+      method: 'edc_bca',
+      mode: 'manual',
+      channelLabel: edcChannel,
+      label: `EDC BCA Manual (${edcChannel})`,
+      approvalCode: code,
+      traceNo: manualTrace.trim() || undefined,
+      simulated: false,
+    });
+  };
+
+  const cashReceivedNum = Number(cashInput.replace(/\D/g, '')) || 0;
+  const cashChange = cashReceivedNum - checkoutTotal;
+  const quickCashBills = useMemo(() => getQuickCashOptions(checkoutTotal), [checkoutTotal]);
+
+  const handleConfirmCash = (e) => {
+    e.preventDefault();
+    if (cashReceivedNum < checkoutTotal) return;
+    finalizeOrder({
+      method: 'cash',
+      label: 'Tunai',
+      cashReceived: cashReceivedNum,
+      change: cashChange,
+      simulated: false,
+    });
+  };
+
+  const splitVal1 = Number(splitAmount1.replace(/\D/g, '')) || 0;
+  const splitVal2 = Math.max(0, checkoutTotal - splitVal1);
+
+  const handleConfirmSplit = (e) => {
+    e.preventDefault();
+    if (splitVal1 <= 0 || splitVal2 <= 0) return;
+    finalizeOrder({
+      method: 'split',
+      splits: [
+        { method: splitMethod1, amount: splitVal1 },
+        { method: splitMethod2, amount: splitVal2 },
+      ],
+      simulated: false,
+    });
+  };
+
+  const handleUpdatePricing = async (prod, nextPrice, nextHpp) => {
+    if (!Number.isFinite(nextPrice) || !Number.isFinite(nextHpp)) return;
+    if (nextPrice === prod.price && nextHpp === prod.hpp) return;
+    await posApi.updateProductPricing(prod.id, { price: nextPrice, hpp: nextHpp });
+    loadWorkspaceData();
+  };
+
+  // Shift KPI stats (paid, non-voided orders only; accurately breaks down split payments)
+  const shiftStats = useMemo(() => {
+    let revenue = 0;
+    let paidCount = 0;
+    let qrisTotal = 0;
+    let edcTotal = 0;
+    let cashTotal = 0;
+    for (const o of orders) {
+      if (o.payment?.paid === false || ['voided', 'refunded', 'open_bill'].includes(o.status)) {
+        continue;
+      }
+      paidCount += 1;
+      revenue += o.total;
+      if (o.payment?.method === 'split' && Array.isArray(o.payment?.splits)) {
+        let rem = o.total;
+        for (const s of o.payment.splits) {
+          const slice = Math.min(rem, Number(s.amount) || 0);
+          if (s.method === 'qris') qrisTotal += slice;
+          else if (s.method === 'edc_bca') edcTotal += slice;
+          else if (s.method === 'cash') cashTotal += slice;
+          rem = Math.max(0, rem - slice);
+        }
+      } else if (o.payment?.method === 'qris') qrisTotal += o.total;
+      else if (o.payment?.method === 'edc_bca') edcTotal += o.total;
+      else cashTotal += o.total;
+    }
+    return { revenue, count: paidCount, qrisTotal, edcTotal, cashTotal };
+  }, [orders]);
+
+  const filteredOrders = useMemo(() => {
+    if (historyFilter === 'all') return orders;
+    if (historyFilter === 'voided') {
+      return orders.filter((o) => o.status === 'voided' || o.status === 'refunded');
+    }
+    return orders.filter((o) => o.payment?.method === historyFilter);
+  }, [orders, historyFilter]);
+
+  const filteredPrices = useMemo(() => {
+    const q = priceQuery.trim().toLowerCase();
+    if (!q) return pricedProducts;
+    return pricedProducts.filter(
+      (p) => p.name.toLowerCase().includes(q) || p.catLabel.toLowerCase().includes(q)
+    );
+  }, [pricedProducts, priceQuery]);
+
+  const openBills = useMemo(() => orders.filter((o) => o.status === 'open_bill'), [orders]);
+  const branchTables = useMemo(() => {
+    const matched = tables.filter((t) =>
+      effectiveOutlet === 'subud' ? /subud/i.test(t.area || '') : !/subud/i.test(t.area || '')
+    );
+    return matched.length > 0 ? matched : tables;
+  }, [tables, effectiveOutlet]);
+  const testTableNumber = branchTables[0]?.number || (effectiveOutlet === 'subud' ? '13' : '01');
+  const testTableHref = `/order?meja=${encodeURIComponent(testTableNumber)}&cabang=${encodeURIComponent(effectiveOutlet)}`;
+  const tableOrders = useMemo(
+    () => orders.filter((o) => o.source === 'table' && !['voided', 'refunded'].includes(o.status)),
+    [orders]
+  );
+  const activeTableOrdersCount = useMemo(
+    () => tableOrders.filter((o) => o.status !== 'completed').length + openBills.length,
+    [tableOrders, openBills]
+  );
+
+  const handleExportHistoryCsv = () => {
+    downloadCsv(
+      `semampire-transaksi-${effectiveOutlet}.csv`,
+      ['No Order', 'Cabang', 'Waktu', 'Pelanggan', 'Tipe', 'Status', 'Metode Bayar', 'Subtotal', 'Diskon', 'PB1', 'Total', 'Catatan Void'],
+      filteredOrders.map((o) => [
+        o.orderNumber,
+        OUTLET_LABELS[o.outletSlug] || o.outletSlug || 'Blok M',
+        o.createdAt,
+        o.customerName || (o.tableNumber ? `Meja ${o.tableNumber}` : 'Kasir'),
+        o.orderType,
+        o.status,
+        o.payment?.label || o.payment?.method,
+        o.subtotal,
+        o.discount,
+        o.tax,
+        o.total,
+        o.voidReason || '',
+      ])
+    );
+  };
+
+  const filteredTableOrders = useMemo(() => {
+    if (tableQueueFilter === 'active') return tableOrders.filter((o) => o.status !== 'completed');
+    return tableOrders.filter((o) => (o.status || 'new') === tableQueueFilter);
+  }, [tableOrders, tableQueueFilter]);
+
+  const handleAdvanceTableOrder = async (orderId, nextStatus) => {
+    await posApi.updateOrderStatus(orderId, nextStatus);
+    loadWorkspaceData();
+  };
+
+  const handleMarkTableOrderPaid = async (orderId) => {
+    await posApi.markOrderPaid(orderId);
+    loadWorkspaceData();
+  };
+
+  const handleAddTable = async (e) => {
+    e.preventDefault();
+    const num = newTableNo.trim() || String(tables.length + 1).padStart(2, '0');
+    await posApi.addTable({ number: num, area: newTableArea });
+    setNewTableNo('');
+    loadWorkspaceData();
+  };
+
+  const handleRemoveTable = async (num) => {
+    await posApi.deleteTable(num);
+    loadWorkspaceData();
+  };
+
+  const handleDownloadTableQr = (tableNumber) => {
+    const url = buildTableOrderUrl(tableNumber, qrBaseOrigin);
+    const svgStr = buildQrSvgString(url);
+    const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+    const dlUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = dlUrl;
+    a.download = `cw-coffee-meja-${tableNumber}.svg`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(dlUrl), 1000);
+  };
+
+  const triggerPrint = (target) => {
+    setPrintTarget(target);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => window.print());
+    });
+  };
+
+  const handleLogout = async () => {
+    await posApi.logout().catch(() => {});
+    setCurrentUser(null);
+    setCart([]);
+    setActiveView('pos');
+  };
+
+  if (!authChecked) {
+    return (
+      <div className="cw-pos-login">
+        <p className="cw-pos-muted">Menghubungkan ke database POS...</p>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <PosLoginGate
+        dbError={dbError}
+        onRetryHealth={checkSession}
+        onLoginSuccess={(u) => {
+          setDbError('');
+          setCurrentUser(u);
+          setActiveView('pos');
+        }}
+      />
+    );
+  }
+
+  const edcBusy = edcStep === 'connecting' || edcStep === 'waiting' || submittingOrder;
+
+  return (
+    <div className="cw-pos" data-print-target={printTarget}>
+      {/* Top POS App Bar */}
+      <header className="cw-pos-topbar">
+        <div className="cw-pos-topbar__brand">
+          <img src={siteConfig.logoWide} alt={siteConfig.shortName} width="116" height="30" />
+          <div>
+            <span className="cw-pos-topbar__title">POS</span>
+            <span className="cw-pos-topbar__sub">
+              {ROLE_LABELS[role]} · {clockText}
+            </span>
+          </div>
+          {lockedOutlet ? (
+            <span className="cw-pos-outlet-locked" title="Akun khusus cabang ini">
+              Cabang {OUTLET_LABELS[lockedOutlet]}
+            </span>
+          ) : (
+            <select
+              className="cw-pos-outlet-select"
+              aria-label="Pilih cabang Semampire"
+              value={effectiveOutlet}
+              onChange={(e) => handleChangeOutlet(e.target.value)}
+            >
+              {OUTLETS.map((o) => (
+                <option key={o.slug} value={o.slug}>
+                  {o.short}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        <nav className="cw-pos-topbar__nav" aria-label="Menu Kasir">
+          <button
+            type="button"
+            className="cw-pos-nav-btn"
+            aria-pressed={activeView === 'pos'}
+            onClick={() => setActiveView('pos')}
+          >
+            Kasir
+          </button>
+
+          <button
+            type="button"
+            className="cw-pos-nav-btn"
+            aria-pressed={activeView === 'tables'}
+            onClick={() => {
+              setActiveView('tables');
+              setIncomingBanner('');
+            }}
+          >
+            <span>Open Bill &amp; Meja</span>
+            {activeTableOrdersCount > 0 && (
+              <span className="cw-pos-nav-btn__count cw-pos-nav-btn__count--alert">
+                {activeTableOrdersCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className="cw-pos-nav-btn"
+            aria-pressed={activeView === 'shift'}
+            onClick={() => setActiveView('shift')}
+          >
+            <span className={`cw-pos-shift-dot${currentShift ? ' cw-pos-shift-dot--open' : ''}`} />
+            <span>{currentShift ? `Shift #${currentShift.id}` : 'Buka Shift'}</span>
+          </button>
+
+          {canManageOps && (
+            <>
+              <button
+                type="button"
+                className="cw-pos-nav-btn"
+                aria-pressed={activeView === 'table-qr'}
+                onClick={() => setActiveView('table-qr')}
+              >
+                <IconQrCode size={15} />
+                <span>QR Meja</span>
+              </button>
+
+              <button
+                type="button"
+                className="cw-pos-nav-btn"
+                aria-pressed={activeView === 'inventory'}
+                onClick={() => setActiveView('inventory')}
+              >
+                <span>Stok &amp; Bahan</span>
+              </button>
+            </>
+          )}
+
+          {isOwner && (
+            <>
+              <button
+                type="button"
+                className="cw-pos-nav-btn"
+                aria-pressed={activeView === 'profit'}
+                onClick={() => setActiveView('profit')}
+              >
+                <span>Laba &amp; Rugi</span>
+              </button>
+
+              <button
+                type="button"
+                className="cw-pos-nav-btn"
+                aria-pressed={activeView === 'prices'}
+                onClick={() => setActiveView('prices')}
+              >
+                <IconTag size={15} />
+                <span>Harga &amp; HPP</span>
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            className="cw-pos-nav-btn"
+            aria-pressed={activeView === 'history'}
+            onClick={() => setActiveView('history')}
+          >
+            <IconReceipt size={15} />
+            <span>Riwayat</span>
+            {orders.length > 0 && <span className="cw-pos-nav-btn__count">{orders.length}</span>}
+          </button>
+
+          {isOwner && (
+            <button
+              type="button"
+              className="cw-pos-nav-btn"
+              aria-pressed={activeView === 'users'}
+              onClick={() => setActiveView('users')}
+            >
+              <span>Staf</span>
+            </button>
+          )}
+        </nav>
+
+        <div className="cw-pos-topbar__right">
+          <PwaInstallButton
+            className="cw-pos-install-btn"
+            label="Install App"
+            installedLabel="App"
+          />
+          <span className="cw-pos-user-pill">
+            <strong>{currentUser.displayName}</strong>
+            <span>{ROLE_LABELS[role]}</span>
+          </span>
+          <button type="button" className="cw-pos-back-link" onClick={handleLogout}>
+            Keluar
+          </button>
+          {canManageOps && (
+            <>
+              <Link to="/admin" className="cw-pos-back-link">
+                <span>Admin CMS</span>
+              </Link>
+              <Link to="/" className="cw-pos-back-link">
+                <IconChevronLeft size={15} />
+                <span>Web</span>
+              </Link>
+            </>
+          )}
+        </div>
+      </header>
+
+      {!isOnline && (
+        <div className="cw-pos-offline-bar" role="status" aria-live="polite">
+          Mode Offline — Koneksi internet/jaringan lokal terputus. Transaksi database akan aktif kembali begitu koneksi tersambung.
+        </div>
+      )}
+
+      {incomingBanner && (
+        <div className="cw-pos-alert-bar" role="status" aria-live="polite">
+          <span>{incomingBanner}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveView('tables');
+              setIncomingBanner('');
+            }}
+          >
+            Lihat Antrean
+          </button>
+        </div>
+      )}
+
+      {/* VIEW 1: POS CASHIER WORKSPACE */}
+      {activeView === 'pos' && (
+        <main className="cw-pos-workspace">
+          <section className="cw-pos-catalog" aria-label="Daftar Menu Kasir">
+            <div className="cw-pos-catalog__bar">
+              <search className="cw-pos-search">
+                <label htmlFor="pos-menu-search" className="visually-hidden">
+                  Cari menu minuman
+                </label>
+                <span className="cw-pos-search__icon" aria-hidden="true">
+                  <IconSearch size={17} />
+                </span>
+                <input
+                  ref={searchInputRef}
+                  id="pos-menu-search"
+                  type="search"
+                  className="cw-pos-search__input"
+                  placeholder="Cari menu... (tekan /)"
+                  value={menuQuery}
+                  onChange={(e) => setMenuQuery(e.target.value)}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                />
+                {menuQuery && (
+                  <button
+                    type="button"
+                    className="cw-pos-search__clear"
+                    aria-label="Hapus pencarian"
+                    onClick={() => {
+                      setMenuQuery('');
+                      searchInputRef.current?.focus();
+                    }}
+                  >
+                    <IconClose size={15} />
+                  </button>
+                )}
+              </search>
+
+              <div className="cw-pos-cats" role="group" aria-label="Filter kategori menu">
+                {CAT_ORDER.map((slug) => (
+                  <button
+                    key={slug}
+                    type="button"
+                    className="cw-pos-cat-btn"
+                    aria-pressed={menuCat === slug}
+                    onClick={() => setMenuCat(slug)}
+                  >
+                    <span>{CATEGORY_LABELS[slug]}</span>
+                    <span className="cw-pos-cat-btn__count">{catCounts[slug] || 0}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {filteredMenu.length === 0 ? (
+              <div className="cw-pos-empty-menu">
+                <p>Menu &ldquo;{menuQuery}&rdquo; tidak ditemukan.</p>
+                <button type="button" className="cw-btn" onClick={() => setMenuQuery('')}>
+                  Tampilkan Semua
+                </button>
+              </div>
+            ) : (
+              <ul className="cw-pos-grid" role="list">
+                {filteredMenu.map((product) => {
+                  const qty = cartQtyById[product.id] || 0;
+                  return (
+                    <li key={product.id} className="cw-pos-grid__item">
+                      <div
+                        className={`cw-pos-product-wrap${qty > 0 ? ' cw-pos-product--in-cart' : ''}${!product.isAvailable ? ' cw-pos-product--soldout' : ''}`}
+                      >
+                        <button
+                          type="button"
+                          disabled={!product.isAvailable}
+                          className="cw-pos-product"
+                          onClick={() => openModifierModal(product)}
+                        >
+                          <span className="cw-pos-product__media">
+                            <ProductThumb
+                              src={product.thumbnail}
+                              label={product.catLabel}
+                              className="cw-pos-product__img"
+                            />
+                            {!product.isAvailable && (
+                              <span className="cw-pos-product__soldout-tag">Habis</span>
+                            )}
+                            {product.isAvailable && product.stockQty !== null && (
+                              <span className="cw-pos-product__stock-tag">Stok {product.stockQty}</span>
+                            )}
+                            {qty > 0 && (
+                              <span className="cw-pos-product__qty" aria-label={`${qty} di keranjang`}>
+                                {qty}
+                              </span>
+                            )}
+                          </span>
+                          <span className="cw-pos-product__body">
+                            <span className="cw-pos-product__cat">{product.catLabel}</span>
+                            <span className="cw-pos-product__name">{product.name}</span>
+                            <span className="cw-pos-product__price">{formatIDR(product.price)}</span>
+                          </span>
+                        </button>
+                        {product.isAvailable && (
+                          <button
+                            type="button"
+                            className="cw-pos-quick-add"
+                            aria-label={`Tambah cepat ${product.name}`}
+                            onClick={() => addToCart(product)}
+                          >
+                            <IconPlus size={14} />
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+
+          <aside
+            className={`cw-pos-cart${mobileCartOpen ? ' cw-pos-cart--open' : ''}`}
+            aria-label="Pesanan Aktif"
+          >
+            <div className="cw-pos-cart__head">
+              <div className="cw-pos-cart__title-row">
+                <h1 className="cw-pos-cart__title">
+                  Pesanan {totalItems > 0 && <span>({totalItems})</span>}
+                </h1>
+                <div className="cw-pos-cart__head-actions">
+                  {liveCart.length > 0 && (
+                    <button type="button" className="cw-pos-text-btn" onClick={resetCart}>
+                      Kosongkan
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="cw-pos-cart__close-mobile"
+                    aria-label="Tutup keranjang"
+                    onClick={() => setMobileCartOpen(false)}
+                  >
+                    <IconClose size={18} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="cw-pos-order-controls">
+                <div className="cw-pos-segment" role="group" aria-label="Tipe pesanan">
+                  <button
+                    type="button"
+                    aria-pressed={orderType === 'dine-in'}
+                    onClick={() => setOrderType('dine-in')}
+                  >
+                    Dine In
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={orderType === 'takeaway'}
+                    onClick={() => setOrderType('takeaway')}
+                  >
+                    Takeaway
+                  </button>
+                </div>
+
+                <label htmlFor="pos-customer-name" className="visually-hidden">
+                  Nama pelanggan atau nomor meja
+                </label>
+                <input
+                  id="pos-customer-name"
+                  type="text"
+                  className="cw-pos-customer-input"
+                  placeholder={orderType === 'dine-in' ? 'Nama / No. Meja (opsional)' : 'Nama pelanggan (opsional)'}
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                  maxLength={40}
+                />
+              </div>
+            </div>
+
+            <div className="cw-pos-cart__list">
+              {liveCart.length === 0 ? (
+                <div className="cw-pos-cart__empty">
+                  <p className="cw-pos-cart__empty-title">Belum ada pesanan</p>
+                  <p className="cw-pos-cart__empty-sub">
+                    Klik menu di sebelah kiri untuk menambahkan ke transaksi.
+                  </p>
+                </div>
+              ) : (
+                <ul className="cw-pos-items" role="list">
+                  {liveCart.map((item) => {
+                    const isEditingNote = editingNoteId === item.lineKey;
+                    const noteLine = [item.modifierLabel, item.note].filter(Boolean).join(' · ');
+                    return (
+                      <li key={item.lineKey} className="cw-pos-item">
+                        <div className="cw-pos-item__top">
+                          <span className="cw-pos-item__thumb-wrap">
+                            <ProductThumb src={item.thumbnail} className="cw-pos-item__thumb" />
+                          </span>
+                          <div className="cw-pos-item__info">
+                            <p className="cw-pos-item__name">{item.name}</p>
+                            <p className="cw-pos-item__unit">{formatIDR(item.price)}</p>
+                            {noteLine && !isEditingNote && (
+                              <p className="cw-pos-item__note-preview">{noteLine}</p>
+                            )}
+                          </div>
+                          <strong className="cw-pos-item__subtotal">
+                            {formatIDR(item.price * item.qty)}
+                          </strong>
+                        </div>
+
+                        <div className="cw-pos-item__actions">
+                          <button
+                            type="button"
+                            className="cw-pos-note-toggle"
+                            onClick={() => setEditingNoteId(isEditingNote ? null : item.lineKey)}
+                          >
+                            {item.note ? 'Ubah catatan' : '+ Catatan'}
+                          </button>
+
+                          <div className="cw-pos-stepper">
+                            <button
+                              type="button"
+                              aria-label={`Kurangi ${item.name}`}
+                              onClick={() => updateQty(item.lineKey, -1)}
+                            >
+                              {item.qty === 1 ? <IconTrash size={14} /> : <IconMinus size={14} />}
+                            </button>
+                            <span className="cw-pos-stepper__val">{item.qty}</span>
+                            <button
+                              type="button"
+                              aria-label={`Tambah ${item.name}`}
+                              onClick={() => updateQty(item.lineKey, 1)}
+                            >
+                              <IconPlus size={14} />
+                            </button>
+                          </div>
+                        </div>
+
+                        {isEditingNote && (
+                          <div className="cw-pos-note-box">
+                            <div className="cw-pos-note-chips">
+                              {QUICK_NOTES.map((preset) => (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  className="cw-pos-note-chip"
+                                  onClick={() =>
+                                    updateNote(
+                                      item.lineKey,
+                                      item.note ? `${item.note}, ${preset}` : preset
+                                    )
+                                  }
+                                >
+                                  {preset}
+                                </button>
+                              ))}
+                            </div>
+                            <input
+                              type="text"
+                              className="cw-pos-note-input"
+                              placeholder="Catatan khusus (mis. pisah es)"
+                              value={item.note}
+                              onChange={(e) => updateNote(item.lineKey, e.target.value)}
+                              maxLength={60}
+                            />
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+
+            <div className="cw-pos-cart__foot">
+              <div className="cw-pos-adjustments">
+                <label className="cw-pos-toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={taxEnabled}
+                    onChange={(e) => setTaxEnabled(e.target.checked)}
+                  />
+                  <span>PB1 10%</span>
+                </label>
+
+                <button
+                  type="button"
+                  className="cw-pos-text-btn"
+                  onClick={() => {
+                    setShowDiscount((v) => !v);
+                    if (showDiscount) setDiscountInput('');
+                  }}
+                >
+                  {showDiscount ? 'Hapus Diskon' : '+ Diskon (Rp)'}
+                </button>
+              </div>
+
+              {showDiscount && (
+                <div className="cw-pos-discount-row">
+                  <label htmlFor="pos-discount-input">Diskon (Rp)</label>
+                  <input
+                    id="pos-discount-input"
+                    type="text"
+                    inputMode="numeric"
+                    className="cw-pos-discount-input"
+                    placeholder="0"
+                    value={discountInput}
+                    onChange={(e) => setDiscountInput(e.target.value.replace(/\D/g, ''))}
+                  />
+                </div>
+              )}
+
+              <dl className="cw-pos-summary">
+                <div>
+                  <dt>Subtotal</dt>
+                  <dd>{formatIDR(totals.subtotal)}</dd>
+                </div>
+                {totals.discount > 0 && (
+                  <div className="cw-pos-summary__discount">
+                    <dt>Diskon</dt>
+                    <dd>-{formatIDR(totals.discount)}</dd>
+                  </div>
+                )}
+                {taxEnabled && (
+                  <div>
+                    <dt>PB1 (10%)</dt>
+                    <dd>{formatIDR(totals.tax)}</dd>
+                  </div>
+                )}
+                <div className="cw-pos-summary__total">
+                  <dt>Total Tagihan</dt>
+                  <dd>{formatIDR(totals.total)}</dd>
+                </div>
+              </dl>
+
+              <div className="cw-pos-cart-cta-row">
+                <button
+                  type="button"
+                  className="cw-pos-hold-btn"
+                  disabled={liveCart.length === 0 || savingOpenBill}
+                  onClick={handleSaveOpenBill}
+                >
+                  {savingOpenBill ? 'Menyimpan...' : 'Open Bill'}
+                </button>
+                <button
+                  type="button"
+                  className="cw-pos-pay-btn"
+                  disabled={liveCart.length === 0}
+                  onClick={() => openCheckout(null)}
+                >
+                  <span>Bayar</span>
+                  <strong>{formatIDR(totals.total)}</strong>
+                </button>
+              </div>
+            </div>
+          </aside>
+
+          {liveCart.length > 0 && !mobileCartOpen && (
+            <button
+              type="button"
+              className="cw-pos-mobile-bar"
+              onClick={() => setMobileCartOpen(true)}
+            >
+              <span>
+                <strong>{totalItems} item</strong> · Lihat Pesanan
+              </span>
+              <strong>{formatIDR(totals.total)}</strong>
+            </button>
+          )}
+        </main>
+      )}
+
+      {/* VIEW 2: OPEN BILLS & LIVE INCOMING TABLE ORDERS QUEUE */}
+      {activeView === 'tables' && (
+        <main className="cw-pos-subpage">
+          <div className="cw-pos-subpage__inner">
+            {openBills.length > 0 && (
+              <section className="cw-pos-openbills-block">
+                <div className="cw-pos-subpage__head" style={{ marginBottom: 14 }}>
+                  <div>
+                    <h2>Open Bill Aktif ({openBills.length})</h2>
+                    <p>Tagihan meja / pelanggan yang disimpan sementara untuk dibayar belakangan (termasuk Split Bill).</p>
+                  </div>
+                </div>
+                <ul className="cw-pos-queue-grid" role="list">
+                  {openBills.map((bill) => (
+                    <li key={bill.id} className="cw-pos-queue-card">
+                      <div className="cw-pos-queue-card__head">
+                        <div className="cw-pos-queue-card__table">
+                          <span className="cw-pos-table-tag">
+                            {bill.tableNumber ? `Meja ${bill.tableNumber}` : 'Open Bill'}
+                          </span>
+                          <div>
+                            <strong>{bill.orderNumber}</strong>
+                            <small className="cw-pos-muted">{formatDateTime(bill.createdAt)}</small>
+                          </div>
+                        </div>
+                        <span className="cw-pos-status-pill cw-pos-status-pill--preparing">Open Bill</span>
+                      </div>
+                      <ul className="cw-pos-queue-items" role="list">
+                        {bill.items.map((item, idx) => (
+                          <li key={`${item.id}-${idx}`}>
+                            <span className="cw-pos-queue-items__qty">{item.qty}×</span>
+                            <div>
+                              <strong>{item.name}</strong>
+                              {item.note && <small>{item.note}</small>}
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                      <div className="cw-pos-queue-card__foot">
+                        <div className="cw-pos-queue-card__total">
+                          <span>Total Tagihan</span>
+                          <strong>{formatIDR(bill.total)}</strong>
+                        </div>
+                        <div className="cw-pos-queue-card__actions">
+                          <button
+                            type="button"
+                            className="cw-pos-queue-btn cw-pos-queue-btn--pay"
+                            onClick={() => openCheckout(bill)}
+                          >
+                            Bayar / Split Bill
+                          </button>
+                          <button
+                            type="button"
+                            className="cw-pos-queue-btn"
+                            onClick={() => setVoidTargetOrder(bill)}
+                          >
+                            Void
+                          </button>
+                        </div>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+
+            <div className="cw-pos-subpage__head">
+              <div>
+                <h1>Pesanan Masuk dari Meja ({OUTLET_LABELS[effectiveOutlet]})</h1>
+                <p>Pesanan dari QR meja tersimpan di PostgreSQL dan masuk ke sini secara real-time.</p>
+              </div>
+              <div className="cw-pos-head-actions">
+                <label className="cw-pos-toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={soundEnabled}
+                    onChange={(e) => setSoundEnabled(e.target.checked)}
+                  />
+                  <span>Bunyi notifikasi</span>
+                </label>
+                <a
+                  href={testTableHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="cw-btn"
+                >
+                  Uji Pesan Meja {testTableNumber} ({OUTLET_LABELS[effectiveOutlet]})
+                </a>
+              </div>
+            </div>
+
+            <div className="cw-pos-history-filters" role="group" aria-label="Filter status pesanan meja">
+              {[
+                { id: 'active', label: `Aktif (${activeTableOrdersCount})` },
+                { id: 'new', label: 'Baru' },
+                { id: 'preparing', label: 'Diracik' },
+                { id: 'ready', label: 'Siap Antar' },
+                { id: 'completed', label: 'Selesai' },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  className="cw-pos-cat-btn"
+                  aria-pressed={tableQueueFilter === tab.id}
+                  onClick={() => setTableQueueFilter(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {filteredTableOrders.length === 0 ? (
+              <div className="cw-pos-empty-box">
+                <p>Belum ada pesanan meja pada status ini.</p>
+                <a
+                  href={testTableHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="cw-btn"
+                >
+                  Buka Halaman Pelanggan (Meja {testTableNumber} · {OUTLET_LABELS[effectiveOutlet]})
+                </a>
+              </div>
+            ) : (
+              <ul className="cw-pos-queue-grid" role="list">
+                {filteredTableOrders.map((order) => {
+                  const status = order.status || 'new';
+                  const isUnpaid = order.payment?.paid === false;
+                  return (
+                    <li key={order.id} className="cw-pos-queue-card">
+                      <div className="cw-pos-queue-card__head">
+                        <div className="cw-pos-queue-card__table">
+                          <span className="cw-pos-table-tag">Meja {order.tableNumber}</span>
+                          <div>
+                            <strong>{order.orderNumber}</strong>
+                            <small className="cw-pos-muted">{formatDateTime(order.createdAt)}</small>
+                          </div>
+                        </div>
+                        <span className={`cw-pos-status-pill cw-pos-status-pill--${status}`}>
+                          {ORDER_STATUS_META[status]?.label || status}
+                        </span>
+                      </div>
+
+                      <div className="cw-pos-queue-card__meta">
+                        <span>{order.customerName || `Meja ${order.tableNumber}`}</span>
+                        <span
+                          className={`cw-pos-badge ${isUnpaid ? 'cw-pos-badge--unpaid' : 'cw-pos-badge--qris'}`}
+                        >
+                          {isUnpaid ? 'Bayar di Kasir' : 'LUNAS · QRIS Meja'}
+                        </span>
+                      </div>
+
+                      <ul className="cw-pos-queue-items" role="list">
+                        {order.items.map((item) => (
+                          <li key={item.id}>
+                            <span className="cw-pos-queue-items__qty">{item.qty}×</span>
+                            <div>
+                              <strong>{item.name}</strong>
+                              {item.note && <small>{item.note}</small>}
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+
+                      <div className="cw-pos-queue-card__foot">
+                        <div className="cw-pos-queue-card__total">
+                          <span>Total</span>
+                          <strong>{formatIDR(order.total)}</strong>
+                        </div>
+
+                        <div className="cw-pos-queue-card__actions">
+                          {isUnpaid && (
+                            <button
+                              type="button"
+                              className="cw-pos-queue-btn cw-pos-queue-btn--pay"
+                              onClick={() => handleMarkTableOrderPaid(order.id)}
+                            >
+                              Tandai Lunas
+                            </button>
+                          )}
+                          {status === 'new' && (
+                            <button
+                              type="button"
+                              className="cw-pos-queue-btn cw-pos-queue-btn--primary"
+                              onClick={() => handleAdvanceTableOrder(order.id, 'preparing')}
+                            >
+                              Terima &amp; Racik
+                            </button>
+                          )}
+                          {status === 'preparing' && (
+                            <button
+                              type="button"
+                              className="cw-pos-queue-btn cw-pos-queue-btn--primary"
+                              onClick={() => handleAdvanceTableOrder(order.id, 'ready')}
+                            >
+                              Siap Diantar
+                            </button>
+                          )}
+                          {status === 'ready' && (
+                            <button
+                              type="button"
+                              className="cw-pos-queue-btn cw-pos-queue-btn--done"
+                              onClick={() => handleAdvanceTableOrder(order.id, 'completed')}
+                            >
+                              Selesai Diantar
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="cw-pos-table-btn"
+                            onClick={() => setReceiptOrder(order)}
+                          >
+                            <IconPrinter size={15} />
+                            <span>Struk</span>
+                          </button>
+                        </div>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </main>
+      )}
+
+      {/* VIEW 3: TABLE QR STUDIO (Manager + Owner) */}
+      {activeView === 'table-qr' && canManageOps && (
+        <main className="cw-pos-subpage">
+          <div className="cw-pos-subpage__inner">
+            <div className="cw-pos-subpage__head">
+              <div>
+                <h1>QR Pemesanan per Meja</h1>
+                <p>
+                  Cetak kartu QR untuk tiap meja. Pelanggan scan dari HP untuk pesan &amp; bayar QRIS tanpa ke kasir.
+                </p>
+              </div>
+              <button type="button" className="cw-btn" onClick={() => triggerPrint('table-qr')}>
+                <IconPrinter size={16} />
+                <span>Cetak Semua QR Meja</span>
+              </button>
+            </div>
+
+            <div className="cw-pos-qr-controls">
+              <div className="cw-field cw-pos-qr-origin">
+                <label htmlFor="pos-qr-origin" className="cw-field__label">
+                  Alamat Website / IP Jaringan Cafe (untuk link QR)
+                </label>
+                <input
+                  id="pos-qr-origin"
+                  type="url"
+                  className="cw-input"
+                  value={qrBaseOrigin}
+                  onChange={(e) => setQrBaseOrigin(e.target.value)}
+                />
+              </div>
+
+              <form className="cw-pos-add-table" onSubmit={handleAddTable}>
+                <div className="cw-field">
+                  <label htmlFor="pos-new-table-no" className="cw-field__label">
+                    No. Meja
+                  </label>
+                  <input
+                    id="pos-new-table-no"
+                    type="text"
+                    className="cw-input"
+                    placeholder={String(tables.length + 1).padStart(2, '0')}
+                    value={newTableNo}
+                    onChange={(e) => setNewTableNo(e.target.value)}
+                    maxLength={8}
+                  />
+                </div>
+                <div className="cw-field">
+                  <label htmlFor="pos-new-table-area" className="cw-field__label">
+                    Area
+                  </label>
+                  <select
+                    id="pos-new-table-area"
+                    className="cw-select"
+                    value={newTableArea}
+                    onChange={(e) => setNewTableArea(e.target.value)}
+                  >
+                    <option value="Indoor">Indoor</option>
+                    <option value="Outdoor">Outdoor</option>
+                    <option value="VIP">VIP</option>
+                    <option value="Bar">Bar</option>
+                  </select>
+                </div>
+                <button type="submit" className="cw-btn">
+                  <IconPlus size={16} />
+                  <span>Tambah Meja</span>
+                </button>
+              </form>
+            </div>
+
+            <ul className="cw-pos-qr-grid" id="cw-pos-printable-table-qr" role="list">
+              {tables.map((t) => {
+                const tableUrl = buildTableOrderUrl(t.number, qrBaseOrigin);
+                return (
+                  <li key={t.number} className="cw-pos-qr-card">
+                    <div className="cw-pos-qr-card__brand">
+                      <img src={siteConfig.logo} alt={siteConfig.shortName} width="32" height="32" />
+                      <span>SEMAMPIRE COFFEE</span>
+                    </div>
+
+                    <div className="cw-pos-qr-card__badge">
+                      <strong>MEJA {t.number}</strong>
+                      <span>{t.area}</span>
+                    </div>
+
+                    <div className="cw-pos-qr-card__code">
+                      <QrCodeSvg value={tableUrl} size={168} label={`QR Meja ${t.number}`} />
+                    </div>
+
+                    <p className="cw-pos-qr-card__cta">Scan untuk pesan &amp; bayar QRIS dari meja</p>
+                    <p className="cw-pos-qr-card__url">{tableUrl}</p>
+
+                    <div className="cw-pos-qr-card__actions">
+                      <a
+                        href={`/order?meja=${encodeURIComponent(t.number)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="cw-pos-table-btn"
+                      >
+                        Buka Link
+                      </a>
+                      <button
+                        type="button"
+                        className="cw-pos-table-btn"
+                        onClick={() => handleDownloadTableQr(t.number)}
+                      >
+                        Unduh SVG
+                      </button>
+                      {tables.length > 1 && (
+                        <button
+                          type="button"
+                          className="cw-pos-icon-del"
+                          aria-label={`Hapus Meja ${t.number}`}
+                          onClick={() => handleRemoveTable(t.number)}
+                        >
+                          <IconTrash size={14} />
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        </main>
+      )}
+
+      {/* VIEW 3B: SHIFT KASIR & CASH DRAWER */}
+      {activeView === 'shift' && (
+        <PosShiftView
+          outletSlug={effectiveOutlet}
+          lockedOutlet={Boolean(lockedOutlet)}
+          onShiftChanged={loadWorkspaceData}
+        />
+      )}
+
+      {/* VIEW 4: INVENTORY & RAW MATERIALS (Manager + Owner) */}
+      {activeView === 'inventory' && canManageOps && (
+        <PosInventoryView
+          products={pricedProducts}
+          onCatalogUpdated={loadWorkspaceData}
+          canDeleteExpense={isOwner}
+        />
+      )}
+
+      {/* VIEW 5: PROFIT & LOSS REPORT (Owner ONLY) */}
+      {activeView === 'profit' && isOwner && <PosProfitView />}
+
+      {/* VIEW 6: PRICING & HPP MANAGER (Owner ONLY) */}
+      {activeView === 'prices' && isOwner && (
+        <main className="cw-pos-subpage">
+          <div className="cw-pos-subpage__inner">
+            <div className="cw-pos-subpage__head">
+              <div>
+                <h1>Kelola Harga Jual &amp; HPP Modal (Owner)</h1>
+                <p>
+                  Atur harga jual dan HPP bahan baku per menu. Margin kotor otomatis dihitung untuk laporan Laba &amp; Rugi.
+                </p>
+              </div>
+            </div>
+
+            <search className="cw-pos-search cw-pos-search--wide">
+              <label htmlFor="pos-price-search" className="visually-hidden">
+                Cari menu untuk ubah harga dan HPP
+              </label>
+              <span className="cw-pos-search__icon" aria-hidden="true">
+                <IconSearch size={17} />
+              </span>
+              <input
+                id="pos-price-search"
+                type="search"
+                className="cw-pos-search__input"
+                placeholder="Cari nama menu atau kategori..."
+                value={priceQuery}
+                onChange={(e) => setPriceQuery(e.target.value)}
+                autoComplete="off"
+              />
+            </search>
+
+            <div className="cw-pos-table-wrap">
+              <table className="cw-pos-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Menu</th>
+                    <th scope="col">Kategori</th>
+                    <th scope="col">Harga Jual (Rp)</th>
+                    <th scope="col">Modal / HPP (Rp)</th>
+                    <th scope="col">Laba Kotor / Cup</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredPrices.map((p) => {
+                    const margin = p.price - p.hpp;
+                    const pct = p.price > 0 ? Math.round((margin / p.price) * 100) : 0;
+                    return (
+                      <tr key={p.id}>
+                        <td>
+                          <div className="cw-pos-price-product">
+                            <img src={p.thumbnail} alt="" width="40" height="40" loading="lazy" />
+                            <span>{p.name}</span>
+                          </div>
+                        </td>
+                        <td>{p.catLabel}</td>
+                        <td>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            aria-label={`Harga jual ${p.name}`}
+                            className="cw-pos-price-input"
+                            defaultValue={String(p.price)}
+                            key={`p-${p.id}-${p.price}`}
+                            onBlur={(e) => {
+                              const nextPrice = Number(e.target.value.replace(/\D/g, ''));
+                              if (Number.isFinite(nextPrice)) {
+                                handleUpdatePricing(p, nextPrice, p.hpp);
+                              }
+                            }}
+                          />
+                        </td>
+                        <td>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            aria-label={`HPP ${p.name}`}
+                            className="cw-pos-price-input"
+                            defaultValue={String(p.hpp)}
+                            key={`h-${p.id}-${p.hpp}`}
+                            onBlur={(e) => {
+                              const nextHpp = Number(e.target.value.replace(/\D/g, ''));
+                              if (Number.isFinite(nextHpp)) {
+                                handleUpdatePricing(p, p.price, nextHpp);
+                              }
+                            }}
+                          />
+                        </td>
+                        <td className="cw-pos-tabular">
+                          <strong>{formatIDR(margin)}</strong>{' '}
+                          <span className="cw-pos-muted">({pct}%)</span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </main>
+      )}
+
+      {/* VIEW 7: TRANSACTION HISTORY */}
+      {activeView === 'history' && (
+        <main className="cw-pos-subpage">
+          <div className="cw-pos-subpage__inner">
+            <div className="cw-pos-subpage__head">
+              <div>
+                <h1>Riwayat Transaksi · {OUTLET_LABELS[effectiveOutlet]}</h1>
+                <p>Data transaksi tersimpan permanen di PostgreSQL. Void / Refund memerlukan otorisasi Owner / Kepala Cafe.</p>
+              </div>
+              <button
+                type="button"
+                className="cw-pos-table-btn"
+                disabled={filteredOrders.length === 0}
+                onClick={handleExportHistoryCsv}
+              >
+                <IconDownload size={14} />
+                <span>Export CSV (Excel)</span>
+              </button>
+            </div>
+
+            <div className="cw-pos-kpis">
+              <div className="cw-pos-kpi cw-pos-kpi--navy">
+                <span>Total Omzet</span>
+                <strong>{formatIDR(shiftStats.revenue)}</strong>
+                <small>{shiftStats.count} transaksi lunas</small>
+              </div>
+              <div className="cw-pos-kpi">
+                <span>QRIS Dinamis</span>
+                <strong>{formatIDR(shiftStats.qrisTotal)}</strong>
+              </div>
+              <div className="cw-pos-kpi">
+                <span>EDC BCA</span>
+                <strong>{formatIDR(shiftStats.edcTotal)}</strong>
+              </div>
+              <div className="cw-pos-kpi">
+                <span>Tunai</span>
+                <strong>{formatIDR(shiftStats.cashTotal)}</strong>
+              </div>
+            </div>
+
+            <div className="cw-pos-history-filters" role="group" aria-label="Filter metode bayar">
+              {[
+                { id: 'all', label: 'Semua' },
+                { id: 'qris', label: 'QRIS Dinamis' },
+                { id: 'edc_bca', label: 'EDC BCA' },
+                { id: 'cash', label: 'Tunai' },
+                { id: 'split', label: 'Split Bill' },
+                { id: 'voided', label: 'Void / Refund' },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  className="cw-pos-cat-btn"
+                  aria-pressed={historyFilter === f.id}
+                  onClick={() => setHistoryFilter(f.id)}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            {filteredOrders.length === 0 ? (
+              <div className="cw-pos-empty-box">
+                <p>Belum ada transaksi untuk filter ini.</p>
+                <button type="button" className="cw-btn" onClick={() => setActiveView('pos')}>
+                  Buat Transaksi Baru
+                </button>
+              </div>
+            ) : (
+              <div className="cw-pos-table-wrap">
+                <table className="cw-pos-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Order</th>
+                      <th scope="col">Waktu</th>
+                      <th scope="col">Pelanggan / Item</th>
+                      <th scope="col">Pembayaran</th>
+                      <th scope="col">Total</th>
+                      <th scope="col">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredOrders.map((order) => {
+                      const isVoided = order.status === 'voided' || order.status === 'refunded';
+                      return (
+                        <tr key={order.id} className={isVoided ? 'cw-pos-row-void' : undefined}>
+                          <td>
+                            <strong>{order.orderNumber}</strong>
+                            {order.tableNumber && (
+                              <div className="cw-pos-muted">Meja {order.tableNumber}</div>
+                            )}
+                          </td>
+                          <td>{formatDateTime(order.createdAt)}</td>
+                          <td>
+                            <div>{order.customerName || (order.orderType === 'dine-in' ? 'Dine In' : 'Takeaway')}</div>
+                            <small className="cw-pos-muted">
+                              {order.items.reduce((s, i) => s + i.qty, 0)} item ·{' '}
+                              {order.items.map((i) => i.name).slice(0, 2).join(', ')}
+                              {order.items.length > 2 ? ` +${order.items.length - 2}` : ''}
+                            </small>
+                            {order.voidReason && (
+                              <div className="cw-pos-diff-neg">Alasan: {order.voidReason}</div>
+                            )}
+                          </td>
+                          <td>
+                            <PaymentBadge payment={order.payment} status={order.status} />
+                            {(order.payment.approvalCode || order.payment.refId) && (
+                              <div className="cw-pos-muted">
+                                Ref: {order.payment.approvalCode || order.payment.refId}
+                              </div>
+                            )}
+                          </td>
+                          <td>
+                            <strong className="cw-pos-tabular">{formatIDR(order.total)}</strong>
+                          </td>
+                          <td>
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="cw-pos-table-btn"
+                                onClick={() => setReceiptOrder(order)}
+                              >
+                                <IconPrinter size={15} />
+                                <span>Struk</span>
+                              </button>
+                              {!isVoided && (
+                                <button
+                                  type="button"
+                                  className="cw-pos-table-btn cw-pos-table-btn--danger"
+                                  onClick={() => setVoidTargetOrder(order)}
+                                >
+                                  Void
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </main>
+      )}
+
+      {/* VIEW 8: STAFF & RBAC MANAGEMENT (Owner ONLY) */}
+      {activeView === 'users' && isOwner && <PosUsersView currentUserId={currentUser.id} />}
+
+      {/* NATIVE <dialog>: CHECKOUT & PAYMENT */}
+      <dialog
+        ref={checkoutDialogRef}
+        className="cw-pos-dialog"
+        aria-labelledby="pos-checkout-title"
+        onCancel={(e) => {
+          if (edcBusy) e.preventDefault();
+          else closeCheckout();
+        }}
+        onClose={() => {
+          if (checkoutOpen && !edcBusy) setCheckoutOpen(false);
+        }}
+      >
+        <div className="cw-pos-dialog__box">
+          <div className="cw-pos-dialog__head">
+            <div>
+              <p className="cw-pos-dialog__eyebrow">
+                {settlingOrder ? `Lunasi Open Bill ${pendingOrderNumber}` : `Order ${pendingOrderNumber}`}
+              </p>
+              <h1 id="pos-checkout-title" className="cw-pos-dialog__title">
+                Pembayaran · {formatIDR(checkoutTotal)}
+              </h1>
+            </div>
+            <button
+              type="button"
+              className="cw-pos-dialog__close"
+              aria-label="Tutup pembayaran"
+              disabled={edcBusy}
+              onClick={closeCheckout}
+            >
+              <IconClose size={18} />
+            </button>
+          </div>
+
+          {checkoutError && (
+            <p className="cw-pos-error" role="alert">
+              {checkoutError}
+            </p>
+          )}
+
+          <div className="cw-pos-pay-tabs cw-pos-pay-tabs--4" role="group" aria-label="Pilih metode pembayaran">
+            <button
+              type="button"
+              className="cw-pos-pay-tab"
+              aria-pressed={payTab === 'qris'}
+              disabled={edcBusy}
+              onClick={() => setPayTab('qris')}
+            >
+              <IconQrCode size={18} />
+              <span>QRIS</span>
+            </button>
+            <button
+              type="button"
+              className="cw-pos-pay-tab"
+              aria-pressed={payTab === 'edc_bca'}
+              disabled={edcBusy}
+              onClick={() => setPayTab('edc_bca')}
+            >
+              <IconCreditCard size={18} />
+              <span>EDC BCA</span>
+            </button>
+            <button
+              type="button"
+              className="cw-pos-pay-tab"
+              aria-pressed={payTab === 'cash'}
+              disabled={edcBusy}
+              onClick={() => setPayTab('cash')}
+            >
+              <IconCash size={18} />
+              <span>Tunai</span>
+            </button>
+            <button
+              type="button"
+              className="cw-pos-pay-tab"
+              aria-pressed={payTab === 'split'}
+              disabled={edcBusy}
+              onClick={() => setPayTab('split')}
+            >
+              <IconReceipt size={18} />
+              <span>Split Bill</span>
+            </button>
+          </div>
+
+          {payTab === 'qris' && (
+            <div className="cw-pos-pay-panel">
+              <div className="cw-pos-qris-card">
+                <div className="cw-pos-qris-card__top">
+                  <span className="cw-pos-qris-logo">QRIS</span>
+                  <span className="cw-pos-qris-sim-tag">Simulasi · Siap BCA SNAP / Midtrans</span>
+                </div>
+
+                <p className="cw-pos-qris-merchant">SEMAMPIRE COFFEE</p>
+                <p className="cw-pos-qris-amount">{formatIDR(checkoutTotal)}</p>
+
+                <div className="cw-pos-qris-matrix">
+                  <QrCodeSvg
+                    value={qrisPayload}
+                    size={196}
+                    darkColor="#09090b"
+                    label={`Kode QRIS dinamis sebesar ${formatIDR(checkoutTotal)}`}
+                  />
+                </div>
+
+                <p className="cw-pos-qris-status" role="status" aria-live="polite">
+                  Menunggu pembayaran pelanggan · Berlaku {formatCountdown(qrisCountdown)}
+                </p>
+
+                <details className="cw-pos-qris-payload">
+                  <summary>Lihat Payload EMVCo Dinamis (Tag 54 terkunci)</summary>
+                  <code>{qrisPayload}</code>
+                </details>
+              </div>
+
+              <div className="cw-pos-pay-actions">
+                <button
+                  type="button"
+                  className="cw-pos-btn-primary"
+                  disabled={submittingOrder}
+                  onClick={handleSimulateQrisPaid}
+                >
+                  <IconCheck size={17} />
+                  <span>{submittingOrder ? 'Menyimpan...' : 'Simulasi Webhook LUNAS'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {payTab === 'edc_bca' && (
+            <div className="cw-pos-pay-panel">
+              <div className="cw-pos-segment cw-pos-segment--full" role="group" aria-label="Mode mesin EDC BCA">
+                <button
+                  type="button"
+                  aria-pressed={edcMode === 'ecr'}
+                  disabled={edcBusy}
+                  onClick={() => setEdcMode('ecr')}
+                >
+                  ECR Terhubung (Simulasi)
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={edcMode === 'manual'}
+                  disabled={edcBusy}
+                  onClick={() => setEdcMode('manual')}
+                >
+                  EDC Standalone (Manual)
+                </button>
+              </div>
+
+              <div className="cw-pos-edc-channels" role="group" aria-label="Jenis transaksi EDC BCA">
+                {['QRIS EDC', 'Debit BCA', 'Kartu Kredit'].map((ch) => (
+                  <button
+                    key={ch}
+                    type="button"
+                    className="cw-pos-cat-btn"
+                    aria-pressed={edcChannel === ch}
+                    disabled={edcBusy}
+                    onClick={() => setEdcChannel(ch)}
+                  >
+                    {ch}
+                  </button>
+                ))}
+              </div>
+
+              {edcMode === 'ecr' ? (
+                <div className="cw-pos-edc-terminal">
+                  <div className="cw-pos-edc-screen" role="status" aria-live="polite">
+                    <span className="cw-pos-edc-screen__brand">BCA EDC · ECR BRIDGE (SIMULASI)</span>
+                    {edcStep === 'idle' && (
+                      <>
+                        <strong>SIAP KIRIM NOMINAL</strong>
+                        <p>Nominal {formatIDR(checkoutTotal)} akan dikirim otomatis ke terminal EDC BCA ({edcChannel}).</p>
+                      </>
+                    )}
+                    {edcStep === 'connecting' && (
+                      <>
+                        <strong>MENGHUBUNGI TERMINAL EDC...</strong>
+                        <p>Handshake port USB/LAN ECR · TID A8201944</p>
+                      </>
+                    )}
+                    {edcStep === 'waiting' && (
+                      <>
+                        <strong>NOMINAL TERKIRIM: {formatIDR(checkoutTotal)}</strong>
+                        <p>Minta pelanggan tap kartu / scan QRIS di mesin EDC BCA...</p>
+                      </>
+                    )}
+                    {edcStep === 'approved' && (
+                      <>
+                        <strong>TRANSAKSI APPROVED ✓</strong>
+                        <p>Menyimpan ke PostgreSQL dan menyiapkan struk...</p>
+                      </>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    className="cw-pos-btn-primary"
+                    disabled={edcBusy || edcStep === 'approved'}
+                    onClick={handleStartEdcEcr}
+                  >
+                    {edcBusy
+                      ? 'Menunggu Respon EDC BCA...'
+                      : `Kirim ${formatIDR(checkoutTotal)} ke EDC BCA`}
+                  </button>
+                </div>
+              ) : (
+                <form className="cw-pos-edc-manual" onSubmit={handleConfirmEdcManual}>
+                  <p className="cw-pos-hint cw-pos-hint--left">
+                    Input nominal <strong>{formatIDR(checkoutTotal)}</strong> di mesin EDC BCA kasir, lalu catat kode dari struk EDC:
+                  </p>
+
+                  <div className="cw-pos-field-grid">
+                    <div className="cw-field">
+                      <label htmlFor="pos-edc-approval" className="cw-field__label">
+                        Approval Code <span className="cw-field__req">*</span>
+                      </label>
+                      <input
+                        id="pos-edc-approval"
+                        type="text"
+                        className="cw-input"
+                        placeholder="Mis. 482910"
+                        value={manualApproval}
+                        onChange={(e) => {
+                          setManualApproval(e.target.value);
+                          setManualError('');
+                        }}
+                        maxLength={12}
+                        autoComplete="off"
+                      />
+                    </div>
+                    <div className="cw-field">
+                      <label htmlFor="pos-edc-trace" className="cw-field__label">
+                        Trace No (opsional)
+                      </label>
+                      <input
+                        id="pos-edc-trace"
+                        type="text"
+                        className="cw-input"
+                        placeholder="Mis. 000142"
+                        value={manualTrace}
+                        onChange={(e) => setManualTrace(e.target.value)}
+                        maxLength={12}
+                        autoComplete="off"
+                      />
+                    </div>
+                  </div>
+
+                  {manualError && (
+                    <p className="cw-pos-error" role="alert">
+                      {manualError}
+                    </p>
+                  )}
+
+                  <button type="submit" className="cw-pos-btn-primary" disabled={submittingOrder}>
+                    <IconCheck size={17} />
+                    <span>{submittingOrder ? 'Menyimpan...' : 'Konfirmasi Lunas EDC BCA'}</span>
+                  </button>
+                </form>
+              )}
+            </div>
+          )}
+
+          {payTab === 'cash' && (
+            <form className="cw-pos-pay-panel" onSubmit={handleConfirmCash}>
+              <div className="cw-field">
+                <label htmlFor="pos-cash-received" className="cw-field__label">
+                  Uang Diterima (Rp)
+                </label>
+                <input
+                  id="pos-cash-received"
+                  type="text"
+                  inputMode="numeric"
+                  className="cw-input cw-pos-cash-input"
+                  value={cashInput}
+                  onChange={(e) => setCashInput(e.target.value.replace(/\D/g, ''))}
+                  autoFocus
+                />
+              </div>
+
+              <div className="cw-pos-quick-bills">
+                {quickCashBills.map((bill, i) => (
+                  <button
+                    key={bill}
+                    type="button"
+                    className="cw-pos-cat-btn"
+                    aria-pressed={cashReceivedNum === bill}
+                    onClick={() => setCashInput(String(bill))}
+                  >
+                    {i === 0 ? `Uang Pas (${formatIDR(bill)})` : formatIDR(bill)}
+                  </button>
+                ))}
+              </div>
+
+              <div
+                className={`cw-pos-change-box${cashChange < 0 ? ' cw-pos-change-box--short' : ''}`}
+                role="status"
+                aria-live="polite"
+              >
+                <span>{cashChange < 0 ? 'Kurang Bayar' : 'Kembalian'}</span>
+                <strong>{formatIDR(Math.abs(cashChange))}</strong>
+              </div>
+
+              <button
+                type="submit"
+                className="cw-pos-btn-primary"
+                disabled={cashReceivedNum < checkoutTotal || submittingOrder}
+              >
+                <IconCheck size={17} />
+                <span>{submittingOrder ? 'Menyimpan...' : 'Selesaikan Pembayaran Tunai'}</span>
+              </button>
+            </form>
+          )}
+
+          {payTab === 'split' && (
+            <form className="cw-pos-pay-panel" onSubmit={handleConfirmSplit}>
+              <p className="cw-pos-hint cw-pos-hint--left">
+                Bagi tagihan <strong>{formatIDR(checkoutTotal)}</strong> ke 2 metode pembayaran (mis. sebagian Tunai, sisanya QRIS/EDC).
+              </p>
+
+              <div className="cw-pos-field-grid">
+                <label className="cw-field">
+                  <span className="cw-field__label">Metode #1</span>
+                  <select
+                    className="cw-select"
+                    value={splitMethod1}
+                    onChange={(e) => setSplitMethod1(e.target.value)}
+                  >
+                    <option value="cash">Tunai</option>
+                    <option value="qris">QRIS Dinamis</option>
+                    <option value="edc_bca">EDC BCA</option>
+                  </select>
+                </label>
+                <label className="cw-field">
+                  <span className="cw-field__label">Nominal #1 (Rp)</span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    className="cw-input cw-pos-tabular"
+                    value={splitAmount1}
+                    onChange={(e) => setSplitAmount1(e.target.value.replace(/\D/g, ''))}
+                    required
+                  />
+                </label>
+              </div>
+
+              <div className="cw-pos-field-grid">
+                <label className="cw-field">
+                  <span className="cw-field__label">Metode #2 (Sisa Otomatis)</span>
+                  <select
+                    className="cw-select"
+                    value={splitMethod2}
+                    onChange={(e) => setSplitMethod2(e.target.value)}
+                  >
+                    <option value="qris">QRIS Dinamis</option>
+                    <option value="edc_bca">EDC BCA</option>
+                    <option value="cash">Tunai</option>
+                  </select>
+                </label>
+                <div className="cw-field">
+                  <span className="cw-field__label">Nominal #2 (Rp)</span>
+                  <div className="cw-pos-split-readonly cw-pos-tabular">
+                    {formatIDR(splitVal2)}
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                className="cw-pos-btn-primary"
+                disabled={splitVal1 <= 0 || splitVal2 <= 0 || submittingOrder}
+              >
+                <IconCheck size={17} />
+                <span>{submittingOrder ? 'Menyimpan...' : 'Selesaikan Split Bill'}</span>
+              </button>
+            </form>
+          )}
+        </div>
+      </dialog>
+
+      {/* NATIVE <dialog>: VARIAN & MODIFIER MENU */}
+      <dialog
+        ref={modifierDialogRef}
+        className="cw-pos-dialog"
+        aria-labelledby="pos-mod-title"
+        {...{ closedby: 'any' }}
+        onClose={() => setModifierProduct(null)}
+      >
+        {modifierProduct && (
+          <form className="cw-pos-dialog__box" onSubmit={handleConfirmModifier}>
+            <div className="cw-pos-dialog__head">
+              <div>
+                <p className="cw-pos-dialog__eyebrow">{modifierProduct.catLabel}</p>
+                <h1 id="pos-mod-title" className="cw-pos-dialog__title">
+                  {modifierProduct.name}
+                </h1>
+              </div>
+              <button
+                type="button"
+                className="cw-pos-dialog__close"
+                aria-label="Tutup pilihan varian"
+                onClick={() => setModifierProduct(null)}
+              >
+                <IconClose size={18} />
+              </button>
+            </div>
+
+            {modifierProduct.catSlug !== 'pastry' ? (
+              <>
+                <div className="cw-pos-mod-group">
+                  <span className="cw-pos-mod-group__label">Suhu</span>
+                  <div className="cw-pos-mod-pills">
+                    {MODIFIER_GROUPS.temp.options.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className="cw-pos-cat-btn"
+                        aria-pressed={modTemp === opt.id}
+                        onClick={() => setModTemp(opt.id)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {modTemp === 'iced' && (
+                  <div className="cw-pos-mod-group">
+                    <span className="cw-pos-mod-group__label">Level Es</span>
+                    <div className="cw-pos-mod-pills">
+                      {MODIFIER_GROUPS.ice.options.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className="cw-pos-cat-btn"
+                          aria-pressed={modIce === opt.id}
+                          onClick={() => setModIce(opt.id)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="cw-pos-mod-group">
+                  <span className="cw-pos-mod-group__label">Level Gula</span>
+                  <div className="cw-pos-mod-pills">
+                    {MODIFIER_GROUPS.sugar.options.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className="cw-pos-cat-btn"
+                        aria-pressed={modSugar === opt.id}
+                        onClick={() => setModSugar(opt.id)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="cw-pos-mod-group">
+                  <span className="cw-pos-mod-group__label">Add-On Berbayar (Opsional)</span>
+                  <div className="cw-pos-mod-pills">
+                    {MODIFIER_GROUPS.addons.options.map((opt) => {
+                      const active = modAddons.includes(opt.id);
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className="cw-pos-cat-btn"
+                          aria-pressed={active}
+                          onClick={() =>
+                            setModAddons((prev) =>
+                              prev.includes(opt.id) ? prev.filter((x) => x !== opt.id) : [...prev, opt.id]
+                            )
+                          }
+                        >
+                          <span>{opt.label}</span>
+                          <span className="cw-pos-cat-btn__count">+{formatIDR(opt.priceDelta)}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="cw-pos-mod-group">
+                <span className="cw-pos-mod-group__label">Penyajian Pastry</span>
+                <div className="cw-pos-mod-pills">
+                  {MODIFIER_GROUPS.pastryPrep.options.map((opt) => {
+                    const active = modAddons.includes(opt.id);
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className="cw-pos-cat-btn"
+                        aria-pressed={active}
+                        onClick={() =>
+                          setModAddons((prev) =>
+                            prev.includes(opt.id) ? prev.filter((x) => x !== opt.id) : [...prev, opt.id]
+                          )
+                        }
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <label className="cw-field">
+              <span className="cw-field__label">Catatan Tambahan (Opsional)</span>
+              <input
+                type="text"
+                className="cw-input"
+                placeholder="Mis. pisah es, tulis nama di gelas..."
+                value={modNote}
+                onChange={(e) => setModNote(e.target.value)}
+                maxLength={60}
+              />
+            </label>
+
+            <button type="submit" className="cw-pos-btn-primary">
+              <IconPlus size={16} />
+              <span>
+                Tambah ke Keranjang ·{' '}
+                {formatIDR(modifierProduct.price + resolveModifiers(modAddons).priceDelta)}
+              </span>
+            </button>
+          </form>
+        )}
+      </dialog>
+
+      {/* NATIVE <dialog>: VOID / REFUND BER-PIN */}
+      <PosVoidDialog
+        order={voidTargetOrder}
+        userRole={role}
+        onClose={() => setVoidTargetOrder(null)}
+        onSuccess={() => loadWorkspaceData()}
+      />
+
+      {/* NATIVE <dialog>: THERMAL RECEIPT */}
+      <dialog
+        ref={receiptDialogRef}
+        className="cw-pos-dialog cw-pos-dialog--receipt"
+        aria-labelledby="pos-receipt-title"
+        {...{ closedby: 'any' }}
+        onClose={() => setReceiptOrder(null)}
+      >
+        <div className="cw-pos-dialog__box">
+          <div className="cw-pos-dialog__head">
+            <div>
+              <p className="cw-pos-dialog__eyebrow">Pembayaran Berhasil</p>
+              <h1 id="pos-receipt-title" className="cw-pos-dialog__title">
+                Struk Transaksi
+              </h1>
+            </div>
+            <button
+              type="button"
+              className="cw-pos-dialog__close"
+              aria-label="Tutup struk"
+              onClick={() => setReceiptOrder(null)}
+            >
+              <IconClose size={18} />
+            </button>
+          </div>
+
+          <ReceiptView order={receiptOrder} />
+
+          <div className="cw-pos-receipt-actions">
+            <button
+              type="button"
+              className="cw-pos-btn-primary"
+              onClick={() => triggerPrint('receipt')}
+            >
+              <IconPrinter size={17} />
+              <span>Cetak Struk</span>
+            </button>
+            <button
+              type="button"
+              className="cw-btn cw-btn--subtle"
+              onClick={() => setReceiptOrder(null)}
+            >
+              Pesanan Baru
+            </button>
+          </div>
+        </div>
+      </dialog>
+    </div>
+  );
+}

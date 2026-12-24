@@ -1,0 +1,1638 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import '../styles/table-order.css';
+import {
+  IconCheck,
+  IconClose,
+  IconCoffee,
+  IconLogOut,
+  IconMinus,
+  IconPlus,
+  IconQrCode,
+  IconReceipt,
+  IconSearch,
+  IconTrash,
+  IconUsersOutline,
+} from '../components/Icons';
+import { usePageTitle } from '../components/Layout';
+import { ProductThumb } from '../components/ProductThumb';
+import { PwaInstallButton } from '../components/PwaInstallButton';
+import { QrCodeSvg } from '../components/QrCodeSvg';
+import { products } from '../data/products';
+import { siteConfig } from '../data/site';
+import {
+  appendOrder,
+  buildDemoQrisPayload,
+  CATEGORY_LABELS,
+  computeTotals,
+  formatIDR,
+  generateOrderNumber,
+  getDefaultPrice,
+  loadOrders,
+  loadPriceOverrides,
+  loadTables,
+  ORDER_STATUS_META,
+  subscribePosSync,
+} from '../utils/pos';
+import { OUTLET_LABELS } from '../utils/modifiers';
+import { posApi } from '../utils/posApi';
+
+const CAT_ORDER = ['all', 'coffee', 'non-coffee', 'pastry'];
+const QUICK_NOTES = ['Less Ice', 'Less Sugar', 'Normal Ice', 'No Sugar', 'Hot'];
+const STATUS_STEPS = ['new', 'preparing', 'ready', 'completed'];
+const GUEST_ORDER_IDS_KEY = 'sm_guest_order_ids_v1';
+const ORDER_CATALOG_CACHE_KEY = 'sm_order_catalog_cache_v1';
+
+function readCachedCatalog() {
+  try {
+    const raw = localStorage.getItem(ORDER_CATALOG_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedCatalog(productsArr, tablesArr) {
+  try {
+    localStorage.setItem(
+      ORDER_CATALOG_CACHE_KEY,
+      JSON.stringify({ products: productsArr, tables: tablesArr, ts: Date.now() })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function newIdempotencyKey() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `ord-${crypto.randomUUID()}`;
+  }
+  return `ord-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function readGuestOrderIds() {
+  try {
+    const raw = localStorage.getItem(GUEST_ORDER_IDS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string' && x).slice(0, 30) : [];
+  } catch {
+    return [];
+  }
+}
+
+function rememberGuestOrderId(id) {
+  if (!id) return;
+  try {
+    const next = [String(id), ...readGuestOrderIds().filter((x) => x !== String(id))].slice(0, 30);
+    localStorage.setItem(GUEST_ORDER_IDS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function formatOrderTime(iso) {
+  if (!iso) return '';
+  try {
+    return new Date(iso).toLocaleString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+function formatCountdown(sec) {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function parseTableFromQr(rawValue) {
+  const text = String(rawValue || '').trim();
+  if (!text) return '';
+  try {
+    const parsed = new URL(text);
+    const param = (parsed.searchParams.get('meja') || parsed.searchParams.get('table') || '').trim();
+    if (param) return param.slice(0, 10);
+  } catch {
+    // not a full URL, check direct table pattern
+  }
+  const match = text.match(/(?:meja|table)[\s:=_-]*([a-z0-9-]{1,10})/i);
+  if (match) return match[1].toUpperCase();
+  if (/^[0-9]{1,3}$/.test(text)) return text.padStart(2, '0');
+  return '';
+}
+
+export function TableOrderPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const mejaParam = (searchParams.get('meja') || '').trim();
+  const cabangParam = (searchParams.get('cabang') || '').trim().toLowerCase();
+
+  const [apiOnline, setApiOnline] = useState(false);
+  const [dbCatalog, setDbCatalog] = useState(() => {
+    const cached = readCachedCatalog();
+    return Array.isArray(cached?.products) && cached.products.length > 0
+      ? Object.fromEntries(cached.products.map((p) => [p.product_id, p]))
+      : null;
+  });
+  const [tables, setTables] = useState(() => {
+    const cached = readCachedCatalog();
+    return Array.isArray(cached?.tables) && cached.tables.length > 0 ? cached.tables : loadTables();
+  });
+  const [priceOverrides, setPriceOverrides] = useState(() => loadPriceOverrides());
+
+  const tableNumber = mejaParam;
+  const activeOutletSlug = useMemo(() => {
+    if (cabangParam === 'subud' || cabangParam === 'blok-m') return cabangParam;
+    const matched = tables.find((t) => String(t.number) === tableNumber);
+    if (matched && /subud/i.test(matched.area || '')) return 'subud';
+    return 'blok-m';
+  }, [cabangParam, tables, tableNumber]);
+  usePageTitle(tableNumber ? `Pesan Meja ${tableNumber}` : 'Scan QR Meja');
+
+  const [query, setQuery] = useState('');
+  const [activeCat, setActiveCat] = useState('all');
+  const [cart, setCart] = useState([]);
+  const [customerName, setCustomerName] = useState('');
+  const [editingNoteId, setEditingNoteId] = useState(null);
+  const [submitError, setSubmitError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const [sheetStep, setSheetStep] = useState('closed'); // 'closed' | 'review' | 'qris'
+  const [payMethod, setPayMethod] = useState('qris'); // 'qris' | 'pay_at_counter'
+  const [pendingOrderNumber, setPendingOrderNumber] = useState('');
+  const [qrisCountdown, setQrisCountdown] = useState(300);
+
+  const [tableModalOpen, setTableModalOpen] = useState(false);
+  const [pendingReviewAfterTable, setPendingReviewAfterTable] = useState(false);
+  const [cameraActive, setCameraActive] = useState(false);
+  const [cameraStatus, setCameraStatus] = useState('');
+
+  const [trackedOrderId, setTrackedOrderId] = useState(null);
+  const [trackedOrder, setTrackedOrder] = useState(null);
+
+  const [appTab, setAppTab] = useState('menu'); // 'menu' | 'history' | 'account'
+  const [customer, setCustomer] = useState(null);
+  const [orderHistory, setOrderHistory] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [authMode, setAuthMode] = useState('login'); // 'login' | 'register'
+  const [authName, setAuthName] = useState('');
+  const [authPhone, setAuthPhone] = useState('');
+  const [authPin, setAuthPin] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [accountNotice, setAccountNotice] = useState('');
+
+  const checkoutDialogRef = useRef(null);
+  const tableDialogRef = useRef(null);
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const scanRafRef = useRef(0);
+  const checkoutIdemKeyRef = useRef('');
+
+  const loadRemoteCatalog = useCallback(async () => {
+    try {
+      const res = await posApi.publicOrderCatalog();
+      setApiOnline(true);
+      if (Array.isArray(res.products)) {
+        setDbCatalog(Object.fromEntries(res.products.map((p) => [p.product_id, p])));
+      }
+      if (Array.isArray(res.tables) && res.tables.length > 0) {
+        setTables(res.tables);
+      }
+      if (Array.isArray(res.products) && Array.isArray(res.tables)) {
+        writeCachedCatalog(res.products, res.tables);
+      }
+    } catch {
+      setApiOnline(false);
+      setPriceOverrides(loadPriceOverrides());
+      setTables(loadTables());
+    }
+  }, []);
+
+  useEffect(() => {
+    loadRemoteCatalog();
+  }, [loadRemoteCatalog]);
+
+  // Swap active PWA manifest to isolated Customer Order PWA while on /order
+  useEffect(() => {
+    const link = document.querySelector('link[rel="manifest"]');
+    if (!link) return undefined;
+    const prevHref = link.getAttribute('href') || '/manifest.webmanifest';
+    link.setAttribute('href', '/manifest-customer.webmanifest');
+    return () => link.setAttribute('href', prevHref);
+  }, []);
+
+  const loadCustomerAndHistory = useCallback(async () => {
+    const guestIds = readGuestOrderIds();
+    setHistoryLoading(true);
+    try {
+      let activeCustomer = null;
+      try {
+        const me = await posApi.customerMe();
+        activeCustomer = me.customer || null;
+        setCustomer(activeCustomer);
+        if (activeCustomer?.name) {
+          setCustomerName((prev) => prev || activeCustomer.name);
+        }
+      } catch {
+        setCustomer(null);
+      }
+
+      const byId = new Map();
+      if (activeCustomer) {
+        try {
+          const { orders } = await posApi.customerOrders();
+          for (const o of orders || []) byId.set(o.id, o);
+        } catch {
+          // ignore transient fetch errors
+        }
+      }
+
+      const missingGuestIds = guestIds.filter((id) => !byId.has(id));
+      if (missingGuestIds.length > 0) {
+        try {
+          const { orders } = await posApi.getPublicOrdersBatch(missingGuestIds);
+          for (const o of orders || []) byId.set(o.id, o);
+        } catch {
+          // fallback to local orders if offline
+          for (const o of loadOrders()) {
+            if (missingGuestIds.includes(o.id)) byId.set(o.id, o);
+          }
+        }
+      }
+
+      const merged = Array.from(byId.values()).sort(
+        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+      );
+      setOrderHistory(merged);
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadCustomerAndHistory();
+  }, [loadCustomerAndHistory]);
+
+  useEffect(() => {
+    if (appTab !== 'history') return undefined;
+    loadCustomerAndHistory();
+    const id = setInterval(loadCustomerAndHistory, 5000);
+    return () => clearInterval(id);
+  }, [appTab, loadCustomerAndHistory]);
+
+  // Poll order status live from PostgreSQL API (every 3s while tracking) or BroadcastChannel when offline
+  useEffect(() => {
+    if (!trackedOrderId) return undefined;
+    if (apiOnline) {
+      const poll = async () => {
+        try {
+          const { order } = await posApi.getPublicOrder(trackedOrderId);
+          if (order) setTrackedOrder(order);
+        } catch {
+          // ignore transient poll errors
+        }
+      };
+      const id = setInterval(poll, 3000);
+      return () => clearInterval(id);
+    }
+    return subscribePosSync(() => {
+      const latest = loadOrders().find((o) => o.id === trackedOrderId);
+      if (latest) setTrackedOrder(latest);
+    });
+  }, [trackedOrderId, apiOnline]);
+
+  useEffect(() => {
+    const dlg = checkoutDialogRef.current;
+    if (!dlg) return;
+    if (sheetStep !== 'closed' && !dlg.open) dlg.showModal();
+    else if (sheetStep === 'closed' && dlg.open) dlg.close();
+  }, [sheetStep]);
+
+  const stopCamera = useCallback(() => {
+    if (scanRafRef.current) {
+      cancelAnimationFrame(scanRafRef.current);
+      scanRafRef.current = 0;
+    }
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) track.stop();
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraActive(false);
+  }, []);
+
+  useEffect(() => () => stopCamera(), [stopCamera]);
+
+  useEffect(() => {
+    const dlg = tableDialogRef.current;
+    if (!dlg) return;
+    if (tableModalOpen && !dlg.open) {
+      dlg.showModal();
+    } else if (!tableModalOpen && dlg.open) {
+      stopCamera();
+      dlg.close();
+    }
+  }, [tableModalOpen, stopCamera]);
+
+  const selectTableNumber = useCallback(
+    (num) => {
+      const clean = String(num || '').trim();
+      if (!clean) return;
+      stopCamera();
+      setSearchParams({ meja: clean });
+      setTableModalOpen(false);
+      setCameraStatus('');
+      if (pendingReviewAfterTable) {
+        setPendingReviewAfterTable(false);
+        setSubmitError('');
+        setPayMethod('qris');
+        setSheetStep('review');
+      }
+    },
+    [pendingReviewAfterTable, setSearchParams, stopCamera]
+  );
+
+  const startQrCamera = useCallback(async () => {
+    setCameraStatus('');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraStatus(
+        'Akses kamera tidak tersedia di browser ini. Anda bisa scan QR langsung dari Kamera HP atau pilih nomor meja di bawah.'
+      );
+      return;
+    }
+    const hasDetector = typeof window !== 'undefined' && 'BarcodeDetector' in window;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      setCameraActive(true);
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => {});
+      }
+      if (!hasDetector) {
+        setCameraStatus(
+          'Kamera aktif, namun browser ini belum mendukung auto-deteksi QR. Gunakan Kamera bawaan HP ke stiker QR meja, atau pilih meja di bawah.'
+        );
+        return;
+      }
+      const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+      let busy = false;
+      const scanLoop = async () => {
+        if (!streamRef.current || !videoRef.current) return;
+        if (!busy && videoRef.current.readyState >= 2) {
+          busy = true;
+          try {
+            const codes = await detector.detect(videoRef.current);
+            for (const code of codes) {
+              const foundTable = parseTableFromQr(code.rawValue);
+              if (foundTable) {
+                selectTableNumber(foundTable);
+                return;
+              }
+            }
+          } catch {
+            // ignore transient frame decode error
+          } finally {
+            busy = false;
+          }
+        }
+        scanRafRef.current = requestAnimationFrame(scanLoop);
+      };
+      scanRafRef.current = requestAnimationFrame(scanLoop);
+    } catch {
+      stopCamera();
+      setCameraStatus(
+        'Izin kamera ditolak atau tidak ditemukan. Izinkan akses kamera untuk scan QR, atau pilih nomor meja di bawah.'
+      );
+    }
+  }, [selectTableNumber, stopCamera]);
+
+  useEffect(() => {
+    if (sheetStep !== 'qris') return undefined;
+    const id = setInterval(() => setQrisCountdown((s) => (s > 0 ? s - 1 : 0)), 1000);
+    return () => clearInterval(id);
+  }, [sheetStep]);
+
+  const pricedProducts = useMemo(() => {
+    const staticById = Object.fromEntries(products.map((p) => [p.id, p]));
+    const remoteRows = dbCatalog ? Object.values(dbCatalog) : [];
+    const list =
+      remoteRows.length > 0
+        ? remoteRows.map((remote) => {
+            const base = staticById[remote.product_id];
+            const catSlug = remote.category_slug || base?.categories?.[0]?.slug || 'coffee';
+            const img = remote.image_url || base?.thumbnail || '/images/menu-kopi-susu.jpg';
+            const stockQty = remote.stock_qty;
+            return {
+              id: remote.product_id,
+              slug: remote.slug || base?.slug || `menu-${remote.product_id}`,
+              name: remote.name,
+              thumbnail: img,
+              image: img,
+              categories: base?.categories || [{ slug: catSlug, name: CATEGORY_LABELS[catSlug] || 'Menu' }],
+              catSlug,
+              catLabel: CATEGORY_LABELS[catSlug] || 'Menu',
+              price: remote.price,
+              stockQty,
+              isAvailable: remote.is_available && (stockQty === null || stockQty > 0),
+            };
+          })
+        : products.map((p) => {
+            const defaultPrice = getDefaultPrice(p);
+            const custom = priceOverrides[p.id];
+            const price = Number.isFinite(custom) && custom >= 0 ? custom : defaultPrice;
+            const catSlug = p.categories[0]?.slug || 'coffee';
+            return {
+              ...p,
+              catSlug,
+              catLabel: CATEGORY_LABELS[catSlug] || p.categories[0]?.name || 'Menu',
+              price,
+              stockQty: null,
+              isAvailable: true,
+            };
+          });
+    return list.sort((a, b) => a.name.localeCompare(b.name));
+  }, [dbCatalog, priceOverrides]);
+
+  const productById = useMemo(
+    () => Object.fromEntries(pricedProducts.map((p) => [p.id, p])),
+    [pricedProducts]
+  );
+
+  const filteredMenu = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return pricedProducts.filter((p) => {
+      if (activeCat !== 'all' && p.catSlug !== activeCat) return false;
+      if (q && !p.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [pricedProducts, activeCat, query]);
+
+  const liveCart = useMemo(
+    () =>
+      cart.map((item) => ({
+        ...item,
+        price: productById[item.id]?.price ?? item.price,
+      })),
+    [cart, productById]
+  );
+
+  const cartQtyById = useMemo(
+    () => Object.fromEntries(liveCart.map((i) => [i.id, i.qty])),
+    [liveCart]
+  );
+
+  const totalItems = useMemo(() => liveCart.reduce((s, i) => s + i.qty, 0), [liveCart]);
+  const totals = useMemo(() => computeTotals(liveCart, { taxEnabled: true }), [liveCart]);
+
+  const qrisPayload = useMemo(() => {
+    if (!pendingOrderNumber || totals.total <= 0) return '';
+    return buildDemoQrisPayload({ orderNumber: pendingOrderNumber, amount: totals.total });
+  }, [pendingOrderNumber, totals.total]);
+
+  const addItem = (product) => {
+    if (!product.isAvailable) return;
+    checkoutIdemKeyRef.current = '';
+    setCart((prev) => {
+      const found = prev.find((i) => i.id === product.id);
+      if (found) {
+        if (product.stockQty !== null && found.qty >= product.stockQty) return prev;
+        return prev.map((i) => (i.id === product.id ? { ...i, qty: i.qty + 1 } : i));
+      }
+      return [
+        ...prev,
+        {
+          id: product.id,
+          name: product.name,
+          thumbnail: product.thumbnail,
+          price: product.price,
+          qty: 1,
+          note: '',
+        },
+      ];
+    });
+  };
+
+  const updateQty = (id, delta) => {
+    checkoutIdemKeyRef.current = '';
+    const prod = productById[id];
+    setCart((prev) =>
+      prev
+        .map((i) => {
+          if (i.id !== id) return i;
+          const next = i.qty + delta;
+          if (delta > 0 && prod?.stockQty !== null && next > prod.stockQty) return i;
+          return { ...i, qty: next };
+        })
+        .filter((i) => i.qty > 0)
+    );
+  };
+
+  const updateNote = (id, note) => {
+    setCart((prev) => prev.map((i) => (i.id === id ? { ...i, note } : i)));
+  };
+
+  const openReview = () => {
+    if (liveCart.length === 0) return;
+    if (!tableNumber) {
+      setPendingReviewAfterTable(true);
+      setTableModalOpen(true);
+      return;
+    }
+    setSubmitError('');
+    setPayMethod('qris');
+    setSheetStep('review');
+  };
+
+  const submitOrder = async (paymentInfo) => {
+    if (submitting) return;
+    setSubmitting(true);
+    setSubmitError('');
+    if (!checkoutIdemKeyRef.current) {
+      checkoutIdemKeyRef.current = newIdempotencyKey();
+    }
+    const payload = {
+      outletSlug: activeOutletSlug,
+      tableNumber,
+      customerName: customerName.trim() || `Meja ${tableNumber}`,
+      idempotencyKey: checkoutIdemKeyRef.current,
+      items: liveCart.map(({ id, qty, note }) => ({ id, qty, note })),
+      payment: paymentInfo,
+    };
+
+    try {
+      let createdOrder = null;
+      if (apiOnline) {
+        const { order } = await posApi.createPublicOrder(payload);
+        createdOrder = order;
+        loadRemoteCatalog();
+      } else {
+        const existing = loadOrders();
+        const orderNum = pendingOrderNumber || generateOrderNumber(existing);
+        createdOrder = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          orderNumber: orderNum,
+          createdAt: new Date().toISOString(),
+          source: 'table',
+          outletSlug: activeOutletSlug,
+          tableNumber,
+          orderType: 'dine-in',
+          customerName: payload.customerName,
+          status: 'new',
+          items: liveCart.map(({ id, name, price, qty, note }) => ({ id, name, price, qty, note })),
+          ...totals,
+          payment: paymentInfo,
+        };
+        appendOrder(createdOrder);
+      }
+      checkoutIdemKeyRef.current = '';
+      rememberGuestOrderId(createdOrder.id);
+      setTrackedOrderId(createdOrder.id);
+      setTrackedOrder(createdOrder);
+      setAppTab('menu');
+      setCart([]);
+      setEditingNoteId(null);
+      setSheetStep('closed');
+      loadCustomerAndHistory();
+    } catch (err) {
+      setSubmitError(err.message || 'Gagal mengirim pesanan. Coba lagi.');
+      loadRemoteCatalog();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleReorder = (order) => {
+    const nextCart = [];
+    for (const item of order.items || []) {
+      const prod = productById[item.id];
+      if (!prod || !prod.isAvailable) continue;
+      const qty =
+        prod.stockQty !== null ? Math.min(Number(item.qty) || 1, prod.stockQty) : Number(item.qty) || 1;
+      if (qty <= 0) continue;
+      nextCart.push({
+        id: prod.id,
+        name: prod.name,
+        thumbnail: prod.thumbnail,
+        price: prod.price,
+        qty,
+        note: item.note || '',
+      });
+    }
+    if (nextCart.length === 0) {
+      setAccountNotice('Menu pada pesanan lama sedang habis. Silakan pilih menu lain.');
+      setAppTab('menu');
+      return;
+    }
+    setCart(nextCart);
+    setTrackedOrder(null);
+    setTrackedOrderId(null);
+    setAppTab('menu');
+    if (tableNumber) {
+      setSubmitError('');
+      setPayMethod('qris');
+      setSheetStep('review');
+    }
+  };
+
+  const handleCustomerAuthSubmit = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setAccountNotice('');
+    setAuthBusy(true);
+    try {
+      const res =
+        authMode === 'register'
+          ? await posApi.customerRegister({ name: authName, phone: authPhone, pin: authPin })
+          : await posApi.customerLogin({ phone: authPhone, pin: authPin });
+      setCustomer(res.customer);
+      setCustomerName(res.customer.name);
+      setAuthPin('');
+      setAccountNotice(
+        authMode === 'register'
+          ? `Akun ${res.customer.name} aktif! Riwayat pesanan & poin Anda tersimpan otomatis.`
+          : `Selamat datang kembali, ${res.customer.name}!`
+      );
+      await loadCustomerAndHistory();
+    } catch (err) {
+      setAuthError(err.message || 'Gagal masuk akun member.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleCustomerLogout = async () => {
+    try {
+      await posApi.customerLogout();
+    } catch {
+      // ignore
+    }
+    setCustomer(null);
+    setAccountNotice('Anda keluar dari akun member.');
+    await loadCustomerAndHistory();
+  };
+
+  const activeOrdersCount = useMemo(
+    () => orderHistory.filter((o) => ['new', 'preparing', 'ready'].includes(o.status)).length,
+    [orderHistory]
+  );
+
+  const handleProceedPayment = () => {
+    setSubmitError('');
+    const orderNum = generateOrderNumber(loadOrders());
+    setPendingOrderNumber(orderNum);
+    if (payMethod === 'qris') {
+      setQrisCountdown(300);
+      setSheetStep('qris');
+    } else {
+      submitOrder({
+        method: 'cash',
+        label: 'Bayar di Kasir',
+        paid: false,
+        simulated: false,
+      });
+    }
+  };
+
+  const handleSimulateQrisPaid = () => {
+    submitOrder({
+      method: 'qris',
+      label: 'QRIS Meja',
+      paid: true,
+      refId: `QRM${Date.now().toString().slice(-7)}`,
+      simulated: true,
+    });
+  };
+
+  const currentStepIdx = trackedOrder
+    ? Math.max(0, STATUS_STEPS.indexOf(trackedOrder.status || 'new'))
+    : 0;
+
+  return (
+    <div className="cw-to">
+      <div className="cw-to-shell">
+        <header className="cw-to-header">
+          <div className="cw-to-header__brand">
+            <img src={siteConfig.logo} alt={siteConfig.shortName} width="38" height="38" />
+            <div>
+              <p className="cw-to-header__name">Semampire Coffee</p>
+              <p className="cw-to-header__sub">
+                {OUTLET_LABELS[activeOutletSlug] || 'Blok M'} · Pesan langsung dari meja
+              </p>
+            </div>
+          </div>
+
+          <div className="cw-to-table-badge">
+            <button
+              type="button"
+              className="cw-to-table-btn"
+              onClick={() => setTableModalOpen(true)}
+            >
+              <IconQrCode size={15} />
+              <span>{tableNumber ? `Meja ${tableNumber}` : 'Scan QR Meja'}</span>
+            </button>
+          </div>
+        </header>
+
+        <nav className="cw-to-appnav" aria-label="Navigasi aplikasi pelanggan">
+          <button
+            type="button"
+            className="cw-to-appnav__btn"
+            aria-current={appTab === 'menu' && !trackedOrder ? 'page' : undefined}
+            onClick={() => {
+              setTrackedOrder(null);
+              setTrackedOrderId(null);
+              setAppTab('menu');
+            }}
+          >
+            <IconCoffee size={15} />
+            <span>Menu</span>
+          </button>
+
+          <button
+            type="button"
+            className="cw-to-appnav__btn"
+            aria-current={appTab === 'history' && !trackedOrder ? 'page' : undefined}
+            onClick={() => {
+              setTrackedOrder(null);
+              setTrackedOrderId(null);
+              setAppTab('history');
+            }}
+          >
+            <IconReceipt size={15} />
+            <span>Riwayat</span>
+            {orderHistory.length > 0 && (
+              <span
+                className={`cw-to-appnav__badge${activeOrdersCount > 0 ? ' cw-to-appnav__badge--live' : ''}`}
+              >
+                {activeOrdersCount > 0 ? activeOrdersCount : orderHistory.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className="cw-to-appnav__btn"
+            aria-current={appTab === 'account' && !trackedOrder ? 'page' : undefined}
+            onClick={() => {
+              setTrackedOrder(null);
+              setTrackedOrderId(null);
+              setAppTab('account');
+            }}
+          >
+            <IconUsersOutline size={15} />
+            <span>{customer ? customer.name.split(' ')[0] : 'Member & App'}</span>
+            {customer && <span className="cw-to-appnav__badge">{customer.points} pt</span>}
+          </button>
+        </nav>
+
+        {!tableNumber && !trackedOrder && appTab === 'menu' && (
+          <div className="cw-to-scan-banner" role="region" aria-label="Scan QR Meja">
+            <div className="cw-to-scan-banner__text">
+              <strong>Scan QR di Meja Anda</strong>
+              <span>Arahkan kamera ke stiker QR meja agar pesanan diantar ke tempat Anda.</span>
+            </div>
+            <button
+              type="button"
+              className="cw-to-scan-banner__btn"
+              onClick={() => {
+                setTableModalOpen(true);
+                startQrCamera();
+              }}
+            >
+              <IconQrCode size={16} />
+              <span>Scan QR</span>
+            </button>
+          </div>
+        )}
+
+        {trackedOrder ? (
+          <main className="cw-to-tracker">
+            <div className="cw-to-tracker-card">
+              <span className="cw-to-tracker__pill">
+                Meja {trackedOrder.tableNumber} · {trackedOrder.orderNumber}
+              </span>
+              <h1 className="cw-to-tracker__title">
+                {ORDER_STATUS_META[trackedOrder.status || 'new']?.label}
+              </h1>
+              <p className="cw-to-tracker__desc" role="status" aria-live="polite">
+                {ORDER_STATUS_META[trackedOrder.status || 'new']?.customerText}
+              </p>
+
+              <ol className="cw-to-steps">
+                {STATUS_STEPS.map((step, idx) => {
+                  const done = idx <= currentStepIdx;
+                  const active = idx === currentStepIdx;
+                  return (
+                    <li
+                      key={step}
+                      className={`cw-to-step${done ? ' cw-to-step--done' : ''}${active ? ' cw-to-step--active' : ''}`}
+                    >
+                      <span className="cw-to-step__dot" aria-hidden="true">
+                        {done ? <IconCheck size={13} /> : idx + 1}
+                      </span>
+                      <span className="cw-to-step__label">{ORDER_STATUS_META[step].label}</span>
+                    </li>
+                  );
+                })}
+              </ol>
+
+              <div className="cw-to-tracker-summary">
+                <div className="cw-to-tracker-summary__head">
+                  <span>Rincian Pesanan</span>
+                  <span
+                    className={`cw-to-pay-status${trackedOrder.payment?.paid === false ? ' cw-to-pay-status--unpaid' : ''}`}
+                  >
+                    {trackedOrder.payment?.paid === false ? 'Bayar di Kasir' : 'LUNAS · QRIS'}
+                  </span>
+                </div>
+
+                <ul className="cw-to-tracker-items" role="list">
+                  {trackedOrder.items.map((item) => (
+                    <li key={item.id}>
+                      <div>
+                        <strong>
+                          {item.qty}× {item.name}
+                        </strong>
+                        {item.note && <small>{item.note}</small>}
+                      </div>
+                      <span>{formatIDR(item.price * item.qty)}</span>
+                    </li>
+                  ))}
+                </ul>
+
+                <div className="cw-to-tracker-total">
+                  <span>Total (termasuk PB1 10%)</span>
+                  <strong>{formatIDR(trackedOrder.total)}</strong>
+                </div>
+              </div>
+
+              <div className="cw-to-tracker-actions">
+                <button
+                  type="button"
+                  className="cw-to-btn-primary"
+                  onClick={() => {
+                    setTrackedOrder(null);
+                    setTrackedOrderId(null);
+                    setAppTab('menu');
+                  }}
+                >
+                  Pesan Menu Lainnya
+                </button>
+                <button
+                  type="button"
+                  className="cw-to-outline-btn"
+                  onClick={() => {
+                    setTrackedOrder(null);
+                    setTrackedOrderId(null);
+                    setAppTab('history');
+                  }}
+                >
+                  Lihat Semua Riwayat Pesanan
+                </button>
+              </div>
+            </div>
+          </main>
+        ) : appTab === 'history' ? (
+          <main className="cw-to-main">
+            <div className="cw-to-panel-head">
+              <div>
+                <h1 className="cw-to-panel-title">Riwayat Pesanan</h1>
+                <p className="cw-to-panel-sub">
+                  {customer
+                    ? `Tersimpan di akun ${customer.name} (${customer.phone}) · status live dari barista.`
+                    : 'Pesanan dari perangkat ini tersimpan otomatis. Login Member agar riwayat ikut di semua HP.'}
+                </p>
+              </div>
+              {!customer ? (
+                <button
+                  type="button"
+                  className="cw-to-mini-cta"
+                  onClick={() => setAppTab('account')}
+                >
+                  Masuk Member
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="cw-to-outline-btn"
+                  onClick={loadCustomerAndHistory}
+                >
+                  {historyLoading ? 'Memuat...' : 'Refresh'}
+                </button>
+              )}
+            </div>
+
+            {orderHistory.length === 0 ? (
+              <div className="cw-to-empty">
+                <p>Belum ada riwayat pesanan.</p>
+                <button
+                  type="button"
+                  className="cw-to-mini-cta"
+                  onClick={() => setAppTab('menu')}
+                >
+                  Mulai Pesan Menu
+                </button>
+              </div>
+            ) : (
+              <ul className="cw-to-history-list" role="list">
+                {orderHistory.map((ord) => {
+                  const statusMeta = ORDER_STATUS_META[ord.status || 'new'] || ORDER_STATUS_META.new;
+                  const chipTone =
+                    ord.status === 'void'
+                      ? 'void'
+                      : ord.status === 'completed'
+                        ? 'done'
+                        : 'live';
+                  return (
+                    <li key={ord.id} className="cw-to-history-card">
+                      <div className="cw-to-history-card__top">
+                        <div>
+                          <strong>
+                            {ord.orderNumber} · {ord.tableNumber ? `Meja ${ord.tableNumber}` : 'Takeaway'}
+                          </strong>
+                          <small>
+                            {OUTLET_LABELS[ord.outletSlug] || 'Blok M'} · {formatOrderTime(ord.createdAt)}
+                          </small>
+                        </div>
+                        <span className={`cw-to-status-chip cw-to-status-chip--${chipTone}`}>
+                          {ord.status === 'void' ? 'Dibatalkan' : statusMeta.label}
+                        </span>
+                      </div>
+
+                      <ul className="cw-to-tracker-items" role="list">
+                        {(ord.items || []).map((item, idx) => (
+                          <li key={`${ord.id}-${item.id}-${idx}`}>
+                            <div>
+                              <strong>
+                                {item.qty}× {item.name}
+                              </strong>
+                              {item.note && <small>{item.note}</small>}
+                            </div>
+                            <span>{formatIDR((item.price || 0) * (item.qty || 1))}</span>
+                          </li>
+                        ))}
+                      </ul>
+
+                      <div className="cw-to-history-card__foot">
+                        <div>
+                          <span
+                            className={`cw-to-pay-status${ord.payment?.paid === false ? ' cw-to-pay-status--unpaid' : ''}`}
+                          >
+                            {ord.status === 'void'
+                              ? 'VOID / BATAL'
+                              : ord.payment?.paid === false
+                                ? 'Bayar di Kasir'
+                                : `LUNAS · ${ord.payment?.label || 'QRIS'}`}
+                          </span>
+                          <strong className="cw-to-history-total">{formatIDR(ord.total || 0)}</strong>
+                        </div>
+                        <div className="cw-to-history-card__btns">
+                          {ord.status !== 'void' && (
+                            <button
+                              type="button"
+                              className="cw-to-outline-btn"
+                              onClick={() => {
+                                setTrackedOrderId(ord.id);
+                                setTrackedOrder(ord);
+                              }}
+                            >
+                              Lacak
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="cw-to-mini-cta"
+                            onClick={() => handleReorder(ord)}
+                          >
+                            Pesan Lagi
+                          </button>
+                        </div>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </main>
+        ) : appTab === 'account' ? (
+          <main className="cw-to-main">
+            <div className="cw-to-pwa-card">
+              <div>
+                <strong>Install Aplikasi Semampire Order</strong>
+                <p>
+                  Pasang di layar utama HP Anda — pesan kopi dari meja, pantau barista, dan cek
+                  riwayat transaksi tanpa buka browser.
+                </p>
+              </div>
+              <PwaInstallButton
+                className="cw-to-mini-cta"
+                label="Download App"
+                installedLabel="App Terpasang"
+                appName="Semampire Order"
+                appSubtitle="Pesan kopi dari meja, lacak pesanan, dan simpan riwayat tanpa buka browser."
+                appPath="/order"
+              />
+            </div>
+
+            {accountNotice && (
+              <p className="cw-to-notice" role="status">
+                {accountNotice}
+              </p>
+            )}
+
+            {customer ? (
+              <section className="cw-to-member-card" aria-label="Kartu Member Semampire Club">
+                <div className="cw-to-member-card__top">
+                  <span className="cw-to-member-card__badge">SEMAMPIRE CLUB</span>
+                  <button
+                    type="button"
+                    className="cw-to-member-logout"
+                    onClick={handleCustomerLogout}
+                  >
+                    <IconLogOut size={14} />
+                    <span>Keluar</span>
+                  </button>
+                </div>
+                <h1 className="cw-to-member-card__name">{customer.name}</h1>
+                <p className="cw-to-member-card__phone">{customer.phone}</p>
+
+                <div className="cw-to-member-stats">
+                  <div>
+                    <span>Poin Loyalitas</span>
+                    <strong>{customer.points} Poin</strong>
+                    <small>1 poin tiap Rp 10.000 lunas</small>
+                  </div>
+                  <div>
+                    <span>Total Pesanan</span>
+                    <strong>{orderHistory.length} Transaksi</strong>
+                    <small>Tersinkron lintas perangkat</small>
+                  </div>
+                </div>
+
+                <div className="cw-to-tracker-actions" style={{ marginTop: 16 }}>
+                  <button
+                    type="button"
+                    className="cw-to-mini-cta"
+                    style={{ minBlockSize: 46, width: '100%', fontSize: '0.9rem' }}
+                    onClick={() => setAppTab('menu')}
+                  >
+                    Pesan Kopi Sekarang
+                  </button>
+                  <button
+                    type="button"
+                    className="cw-to-member-sec-btn"
+                    onClick={() => setAppTab('history')}
+                  >
+                    Lihat Riwayat Pesanan
+                  </button>
+                </div>
+              </section>
+            ) : (
+              <section className="cw-to-auth-card" aria-label="Login atau Daftar Member">
+                <div className="cw-to-auth-tabs" role="group" aria-label="Mode akun member">
+                  <button
+                    type="button"
+                    aria-pressed={authMode === 'login'}
+                    onClick={() => {
+                      setAuthMode('login');
+                      setAuthError('');
+                    }}
+                  >
+                    Masuk Member
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={authMode === 'register'}
+                    onClick={() => {
+                      setAuthMode('register');
+                      setAuthError('');
+                    }}
+                  >
+                    Daftar Baru
+                  </button>
+                </div>
+
+                <form className="cw-to-auth-form" onSubmit={handleCustomerAuthSubmit}>
+                  {authMode === 'register' && (
+                    <div className="cw-field">
+                      <label htmlFor="cust-name" className="cw-field__label">
+                        Nama Lengkap
+                      </label>
+                      <input
+                        id="cust-name"
+                        type="text"
+                        className="cw-input"
+                        placeholder="Mis. Raka Pratama"
+                        value={authName}
+                        onChange={(e) => setAuthName(e.target.value)}
+                        required
+                        minLength={2}
+                        maxLength={50}
+                      />
+                    </div>
+                  )}
+
+                  <div className="cw-field">
+                    <label htmlFor="cust-phone" className="cw-field__label">
+                      No. WhatsApp / HP
+                    </label>
+                    <input
+                      id="cust-phone"
+                      type="tel"
+                      inputMode="tel"
+                      className="cw-input"
+                      placeholder="0812xxxxxxxx"
+                      value={authPhone}
+                      onChange={(e) => setAuthPhone(e.target.value)}
+                      required
+                      autoComplete="tel"
+                    />
+                  </div>
+
+                  <div className="cw-field">
+                    <label htmlFor="cust-pin" className="cw-field__label">
+                      PIN Akun (4–6 angka)
+                    </label>
+                    <input
+                      id="cust-pin"
+                      type="password"
+                      inputMode="numeric"
+                      pattern="[0-9]{4,6}"
+                      className="cw-input"
+                      placeholder="Buat / masukkan 4–6 digit PIN"
+                      value={authPin}
+                      onChange={(e) => setAuthPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      required
+                      minLength={4}
+                      maxLength={6}
+                    />
+                  </div>
+
+                  {authError && (
+                    <p className="cw-pos-error" role="alert">
+                      {authError}
+                    </p>
+                  )}
+
+                  <button type="submit" className="cw-to-btn-primary" disabled={authBusy}>
+                    {authBusy
+                      ? 'Memproses...'
+                      : authMode === 'register'
+                        ? 'Daftar Member & Kumpulkan Poin'
+                        : 'Masuk ke Semampire Club'}
+                  </button>
+                </form>
+
+                <p className="cw-to-auth-guest">
+                  Tidak wajib daftar —{' '}
+                  <button type="button" onClick={() => setAppTab('menu')}>
+                    lanjut pesan sebagai tamu
+                  </button>
+                </p>
+              </section>
+            )}
+          </main>
+        ) : (
+          <main className="cw-to-main">
+            <div className="cw-to-controls">
+              <search className="cw-to-search">
+                <label htmlFor="to-search-input" className="visually-hidden">
+                  Cari menu Semampire
+                </label>
+                <span className="cw-to-search__icon" aria-hidden="true">
+                  <IconSearch size={17} />
+                </span>
+                <input
+                  id="to-search-input"
+                  type="search"
+                  className="cw-to-search__input"
+                  placeholder="Cari kopi, matcha, latte..."
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                />
+                {query && (
+                  <button
+                    type="button"
+                    className="cw-to-search__clear"
+                    aria-label="Hapus pencarian"
+                    onClick={() => setQuery('')}
+                  >
+                    <IconClose size={15} />
+                  </button>
+                )}
+              </search>
+
+              <div className="cw-to-cats" role="group" aria-label="Kategori minuman">
+                {CAT_ORDER.map((slug) => (
+                  <button
+                    key={slug}
+                    type="button"
+                    className="cw-to-cat-pill"
+                    aria-pressed={activeCat === slug}
+                    onClick={() => setActiveCat(slug)}
+                  >
+                    {CATEGORY_LABELS[slug]}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {filteredMenu.length === 0 ? (
+              <div className="cw-to-empty">
+                <p>Minuman &ldquo;{query}&rdquo; tidak ditemukan.</p>
+                <button type="button" className="cw-btn" onClick={() => setQuery('')}>
+                  Lihat Semua Menu
+                </button>
+              </div>
+            ) : (
+              <ul className="cw-to-grid" role="list">
+                {filteredMenu.map((product, idx) => {
+                  const qty = cartQtyById[product.id] || 0;
+                  return (
+                    <li key={product.id} className="cw-to-grid__item">
+                      <article
+                        className={`cw-to-card${qty > 0 ? ' cw-to-card--selected' : ''}${!product.isAvailable ? ' cw-to-card--soldout' : ''}`}
+                      >
+                        <div className="cw-to-card__media">
+                          <ProductThumb
+                            src={product.thumbnail}
+                            alt={product.name}
+                            label={product.catLabel}
+                            className="cw-to-card__img"
+                            eager={idx < 4}
+                          />
+                          {!product.isAvailable && (
+                            <span className="cw-to-soldout-tag">Habis</span>
+                          )}
+                          {product.isAvailable && product.stockQty !== null && product.stockQty <= 5 && (
+                            <span className="cw-to-lowstock-tag">Sisa {product.stockQty}</span>
+                          )}
+                        </div>
+                        <div className="cw-to-card__body">
+                          <span className="cw-to-card__cat">{product.catLabel}</span>
+                          <h2 className="cw-to-card__name">{product.name}</h2>
+                          <div className="cw-to-card__foot">
+                            <strong className="cw-to-card__price">{formatIDR(product.price)}</strong>
+                            {!product.isAvailable ? (
+                              <span className="cw-to-soldout-label">Habis</span>
+                            ) : qty === 0 ? (
+                              <button
+                                type="button"
+                                className="cw-to-add-btn"
+                                aria-label={`Tambah ${product.name}`}
+                                onClick={() => addItem(product)}
+                              >
+                                <IconPlus size={16} />
+                              </button>
+                            ) : (
+                              <div className="cw-to-stepper">
+                                <button
+                                  type="button"
+                                  aria-label={`Kurangi ${product.name}`}
+                                  onClick={() => updateQty(product.id, -1)}
+                                >
+                                  <IconMinus size={13} />
+                                </button>
+                                <span>{qty}</span>
+                                <button
+                                  type="button"
+                                  aria-label={`Tambah ${product.name}`}
+                                  onClick={() => updateQty(product.id, 1)}
+                                >
+                                  <IconPlus size={13} />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </article>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+
+            {totalItems > 0 && (
+              <div className="cw-to-dock">
+                <button type="button" className="cw-to-dock__btn" onClick={openReview}>
+                  <span>
+                    <strong>{totalItems} item</strong> ·{' '}
+                    {tableNumber ? `Meja ${tableNumber}` : 'Scan / Pilih Meja'}
+                  </span>
+                  <strong>{formatIDR(totals.total)} →</strong>
+                </button>
+              </div>
+            )}
+          </main>
+        )}
+      </div>
+
+      <dialog
+        ref={tableDialogRef}
+        className="cw-to-dialog"
+        aria-labelledby="to-scan-title"
+        onClose={() => {
+          stopCamera();
+          setTableModalOpen(false);
+        }}
+      >
+        <div className="cw-to-dialog__box">
+          <div className="cw-to-dialog__head">
+            <div>
+              <h2 id="to-scan-title">Scan QR Meja</h2>
+              <p>Arahkan kamera ke stiker QR di meja Semampire atau pilih nomor meja.</p>
+            </div>
+            <button
+              type="button"
+              className="cw-to-dialog__close"
+              aria-label="Tutup scan QR"
+              onClick={() => {
+                stopCamera();
+                setTableModalOpen(false);
+              }}
+            >
+              <IconClose size={18} />
+            </button>
+          </div>
+
+          <div className="cw-to-scanner">
+            {cameraActive ? (
+              <div className="cw-to-scanner__frame">
+                <video ref={videoRef} playsInline muted className="cw-to-scanner__video" />
+                <span className="cw-to-scanner__reticle" aria-hidden="true" />
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="cw-to-scanner__start"
+                onClick={startQrCamera}
+              >
+                <IconQrCode size={22} />
+                <span>Buka Kamera untuk Scan QR Meja</span>
+              </button>
+            )}
+            {cameraStatus && (
+              <p className="cw-to-scanner__status" role="status">
+                {cameraStatus}
+              </p>
+            )}
+          </div>
+
+          <div className="cw-to-table-picker">
+            <p className="cw-to-table-picker__label">Atau pilih nomor meja secara manual:</p>
+            <div className="cw-to-table-grid">
+              {tables.map((t) => {
+                const active = tableNumber === t.number;
+                return (
+                  <button
+                    key={t.number}
+                    type="button"
+                    className={`cw-to-table-chip${active ? ' cw-to-table-chip--active' : ''}`}
+                    onClick={() => selectTableNumber(t.number)}
+                  >
+                    <strong>Meja {t.number}</strong>
+                    <span>{t.area}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </dialog>
+
+      <dialog
+        ref={checkoutDialogRef}
+        className="cw-to-dialog"
+        aria-labelledby="to-dialog-title"
+        onClose={() => setSheetStep('closed')}
+      >
+        <div className="cw-to-dialog__box">
+          <div className="cw-to-dialog__head">
+            <div>
+              <p className="cw-to-dialog__eyebrow">Meja {tableNumber}</p>
+              <h1 id="to-dialog-title" className="cw-to-dialog__title">
+                {sheetStep === 'qris' ? 'Bayar dengan QRIS' : 'Konfirmasi Pesanan'}
+              </h1>
+            </div>
+            <button
+              type="button"
+              className="cw-to-dialog__close"
+              aria-label="Tutup"
+              disabled={submitting}
+              onClick={() => setSheetStep('closed')}
+            >
+              <IconClose size={18} />
+            </button>
+          </div>
+
+          {submitError && (
+            <p className="cw-pos-error" role="alert">
+              {submitError}
+            </p>
+          )}
+
+          {sheetStep === 'review' && (
+            <div className="cw-to-review">
+              <ul className="cw-to-review__items" role="list">
+                {liveCart.map((item) => {
+                  const isEditing = editingNoteId === item.id;
+                  return (
+                    <li key={item.id} className="cw-to-review__item">
+                      <div className="cw-to-review__row">
+                        <div>
+                          <p className="cw-to-review__name">{item.name}</p>
+                          <p className="cw-to-review__price">{formatIDR(item.price * item.qty)}</p>
+                          {item.note && !isEditing && (
+                            <p className="cw-to-review__note">{item.note}</p>
+                          )}
+                        </div>
+                        <div className="cw-to-stepper">
+                          <button
+                            type="button"
+                            aria-label={`Kurangi ${item.name}`}
+                            onClick={() => updateQty(item.id, -1)}
+                          >
+                            {item.qty === 1 ? <IconTrash size={13} /> : <IconMinus size={13} />}
+                          </button>
+                          <span>{item.qty}</span>
+                          <button
+                            type="button"
+                            aria-label={`Tambah ${item.name}`}
+                            onClick={() => updateQty(item.id, 1)}
+                          >
+                            <IconPlus size={13} />
+                          </button>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        className="cw-to-note-btn"
+                        onClick={() => setEditingNoteId(isEditing ? null : item.id)}
+                      >
+                        {item.note ? 'Ubah catatan' : '+ Catatan (Less Ice / Less Sugar)'}
+                      </button>
+
+                      {isEditing && (
+                        <div className="cw-to-note-box">
+                          <div className="cw-to-note-chips">
+                            {QUICK_NOTES.map((preset) => (
+                              <button
+                                key={preset}
+                                type="button"
+                                onClick={() =>
+                                  updateNote(
+                                    item.id,
+                                    item.note ? `${item.note}, ${preset}` : preset
+                                  )
+                                }
+                              >
+                                {preset}
+                              </button>
+                            ))}
+                          </div>
+                          <input
+                            type="text"
+                            placeholder="Catatan untuk barista..."
+                            value={item.note}
+                            onChange={(e) => updateNote(item.id, e.target.value)}
+                            maxLength={60}
+                          />
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+
+              <div className="cw-field">
+                <label htmlFor="to-customer-name" className="cw-field__label">
+                  Nama Anda (opsional)
+                </label>
+                <input
+                  id="to-customer-name"
+                  type="text"
+                  className="cw-input"
+                  placeholder={`Mis. Budi (Meja ${tableNumber})`}
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                  maxLength={40}
+                />
+              </div>
+
+              <div className="cw-to-pay-choice" role="group" aria-label="Metode bayar">
+                <button
+                  type="button"
+                  aria-pressed={payMethod === 'qris'}
+                  onClick={() => setPayMethod('qris')}
+                >
+                  <IconQrCode size={18} />
+                  <span>
+                    <strong>QRIS Langsung</strong>
+                    <small>Scan &amp; bayar dari HP tanpa ke kasir</small>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={payMethod === 'pay_at_counter'}
+                  onClick={() => setPayMethod('pay_at_counter')}
+                >
+                  <span>
+                    <strong>Bayar di Kasir</strong>
+                    <small>Pesan dulu, bayar tunai/kartu di kasir</small>
+                  </span>
+                </button>
+              </div>
+
+              <dl className="cw-to-totals">
+                <div>
+                  <dt>Subtotal</dt>
+                  <dd>{formatIDR(totals.subtotal)}</dd>
+                </div>
+                <div>
+                  <dt>PB1 (10%)</dt>
+                  <dd>{formatIDR(totals.tax)}</dd>
+                </div>
+                <div className="cw-to-totals__grand">
+                  <dt>Total Bayar</dt>
+                  <dd>{formatIDR(totals.total)}</dd>
+                </div>
+              </dl>
+
+              <button
+                type="button"
+                className="cw-to-btn-primary"
+                disabled={liveCart.length === 0 || submitting}
+                onClick={handleProceedPayment}
+              >
+                {submitting
+                  ? 'Mengirim Pesanan...'
+                  : payMethod === 'qris'
+                    ? `Bayar QRIS · ${formatIDR(totals.total)}`
+                    : `Kirim Pesanan ke Barista · ${formatIDR(totals.total)}`}
+              </button>
+            </div>
+          )}
+
+          {sheetStep === 'qris' && (
+            <div className="cw-to-qris">
+              <div className="cw-to-qris-card">
+                <p className="cw-to-qris__merchant">SEMAMPIRE COFFEE · MEJA {tableNumber}</p>
+                <p className="cw-to-qris__amount">{formatIDR(totals.total)}</p>
+
+                <div className="cw-to-qris__code">
+                  <QrCodeSvg
+                    value={qrisPayload}
+                    size={210}
+                    darkColor="#09090b"
+                    label={`QRIS Dinamis sebesar ${formatIDR(totals.total)}`}
+                  />
+                </div>
+
+                <p className="cw-to-qris__timer" role="status" aria-live="polite">
+                  Berlaku {formatCountdown(qrisCountdown)} · Nominal otomatis terkunci
+                </p>
+              </div>
+
+              <button
+                type="button"
+                className="cw-to-btn-primary"
+                disabled={submitting}
+                onClick={handleSimulateQrisPaid}
+              >
+                <IconCheck size={17} />
+                <span>{submitting ? 'Memproses...' : 'Simulasi Bayar QRIS Berhasil'}</span>
+              </button>
+
+              <button
+                type="button"
+                className="cw-btn cw-btn--subtle"
+                disabled={submitting}
+                onClick={() => setSheetStep('review')}
+              >
+                Kembali ke Pesanan
+              </button>
+            </div>
+          )}
+        </div>
+      </dialog>
+    </div>
+  );
+}

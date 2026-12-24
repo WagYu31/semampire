@@ -1,0 +1,2464 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { resolveModifiers } from '../src/utils/modifiers.js';
+import {
+  ensureSchemaAndSeed,
+  ensureSchemaReady,
+  getDefaultCmsSettings,
+  getRecipeDeductions,
+  hashPin,
+  pool,
+  verifyPin,
+} from './db.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const UPLOADS_DIR = path.resolve(__dirname, '../public/uploads');
+
+const PORT = Number(process.env.API_PORT || 4000);
+const SESSION_COOKIE = 'cw_pos_session';
+const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours shift session
+const CUSTOMER_COOKIE = 'sm_cust_session';
+const CUSTOMER_SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days customer member session
+const MAX_BODY_BYTES = 256 * 1024;
+const MAX_UPLOAD_BODY_BYTES = 7 * 1024 * 1024;
+const MAX_UPLOAD_DECODED_BYTES = 5 * 1024 * 1024;
+
+// Connected SSE clients (authenticated POS screens)
+const sseClients = new Set();
+
+function broadcastSse(type, payload = {}) {
+  const msg = `event: pos\ndata: ${JSON.stringify({ type, payload, ts: Date.now() })}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(msg);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
+function getCorsHeaders(req) {
+  const origin = req.headers.origin || '';
+  if (
+    /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$/.test(origin)
+  ) {
+    return {
+      'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Credentials': 'true',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+      Vary: 'Origin',
+    };
+  }
+  return {};
+}
+
+function isSecureRequest(req) {
+  return (
+    process.env.VERCEL === '1' ||
+    String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https'
+  );
+}
+
+function buildCookie(req, name, value, maxAgeSec) {
+  const secure = isSecureRequest(req) ? '; Secure' : '';
+  return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax${secure}; Max-Age=${maxAgeSec}`;
+}
+
+function sendJson(req, res, status, data, extraHeaders = {}) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...getCorsHeaders(req),
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function parseCookies(req) {
+  const header = req.headers.cookie || '';
+  const out = {};
+  for (const pair of header.split(';')) {
+    const idx = pair.indexOf('=');
+    if (idx <= 0) continue;
+    const k = pair.slice(0, idx).trim();
+    const v = pair.slice(idx + 1).trim();
+    out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function readBody(req, maxBytes = MAX_BODY_BYTES) {
+  // Handle pre-parsed bodies in serverless runtimes (e.g. Vercel Node.js Functions)
+  if (req.body !== undefined) {
+    if (typeof req.body === 'object' && req.body !== null && !Buffer.isBuffer(req.body)) {
+      return Promise.resolve(req.body);
+    }
+    if (typeof req.body === 'string') {
+      const trimmed = req.body.trim();
+      if (!trimmed) return Promise.resolve({});
+      try {
+        return Promise.resolve(JSON.parse(trimmed));
+      } catch {
+        return Promise.reject(Object.assign(new Error('Invalid JSON body'), { status: 400 }));
+      }
+    }
+  }
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(Object.assign(new Error('Payload too large'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(Object.assign(new Error('Invalid JSON body'), { status: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function slugifyText(input) {
+  return (
+    String(input || '')
+      .toLowerCase()
+      .normalize('NFKD')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 64) || `item-${Date.now().toString(36)}`
+  );
+}
+
+const MIME_BY_EXT = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+};
+
+const EXT_BY_MIME = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+};
+
+async function loadCmsSettingsMap() {
+  const defaults = getDefaultCmsSettings();
+  const { rows } = await pool.query('SELECT key, value FROM site_settings');
+  const map = { ...defaults };
+  for (const r of rows) {
+    if (r.key && r.value !== null && r.value !== undefined) {
+      map[r.key] = r.value;
+    }
+  }
+  return map;
+}
+
+async function getSessionUser(req) {
+  const cookies = parseCookies(req);
+  const authHeader = req.headers.authorization || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const token = cookies[SESSION_COOKIE] || bearer;
+  if (!token) return null;
+
+  const { rows } = await pool.query(
+    `SELECT s.token, u.id, u.username, u.display_name, u.role, u.outlet_slug, u.active
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token = $1 AND s.expires_at > NOW() AND u.active = TRUE`,
+    [token]
+  );
+  return rows[0] || null;
+}
+
+async function getSessionCustomer(req) {
+  const cookies = parseCookies(req);
+  const token = cookies[CUSTOMER_COOKIE];
+  if (!token) return null;
+  const { rows } = await pool.query(
+    `SELECT c.id, c.phone, c.name, c.points, c.created_at
+     FROM customer_sessions cs
+     JOIN customers c ON c.id = cs.customer_id
+     WHERE cs.token = $1 AND cs.expires_at > NOW()`,
+    [token]
+  );
+  return rows[0] || null;
+}
+
+function normalizePhone(raw) {
+  let digits = String(raw || '').replace(/\D/g, '');
+  if (digits.startsWith('62')) digits = `0${digits.slice(2)}`;
+  return digits.slice(0, 15);
+}
+
+function resolveUserOutlet(user, requested, allowAll = false) {
+  const assigned = user?.outlet_slug || 'all';
+  if (assigned === 'blok-m' || assigned === 'subud') return assigned;
+  return allowAll ? normalizeOutletFilter(requested) : normalizeOutletSlug(requested);
+}
+
+function requireBranchMatch(user, targetOutlet, req, res) {
+  const assigned = user?.outlet_slug || 'all';
+  if ((assigned === 'blok-m' || assigned === 'subud') && targetOutlet !== assigned) {
+    const label = assigned === 'subud' ? 'Wisma Subud' : 'Blok M';
+    sendJson(req, res, 403, { error: `Akses ditolak: akun Anda khusus cabang ${label}.` });
+    return false;
+  }
+  return true;
+}
+
+function requireRole(user, allowedRoles, req, res) {
+  if (!user) {
+    sendJson(req, res, 401, { error: 'Silakan login terlebih dahulu.' });
+    return false;
+  }
+  if (!allowedRoles.includes(user.role)) {
+    sendJson(req, res, 403, { error: 'Hak akses tidak mencukupi untuk fitur ini.' });
+    return false;
+  }
+  return true;
+}
+
+function normalizeOutletSlug(raw) {
+  return String(raw || '').trim().toLowerCase() === 'subud' ? 'subud' : 'blok-m';
+}
+
+function normalizeOutletFilter(raw) {
+  const v = String(raw || '').trim().toLowerCase();
+  if (v === 'blok-m' || v === 'subud') return v;
+  return 'all';
+}
+
+function formatOrderRow(row, items, includeHpp) {
+  const base = {
+    id: row.id,
+    orderNumber: row.order_number,
+    outletSlug: row.outlet_slug || 'blok-m',
+    shiftId: row.shift_id || null,
+    source: row.source,
+    tableNumber: row.table_number,
+    orderType: row.order_type,
+    customerName: row.customer_name,
+    status: row.status,
+    subtotal: row.subtotal,
+    discount: row.discount,
+    tax: row.tax,
+    total: row.total,
+    voidReason: row.void_reason || '',
+    voidedAt: row.voided_at || null,
+    payment: {
+      method: row.payment_method,
+      label: row.payment_label,
+      paid: row.payment_paid,
+      ...(row.payment_meta || {}),
+    },
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    items: items.map((it) => ({
+      id: it.product_id,
+      name: it.product_name,
+      qty: it.qty,
+      price: it.unit_price,
+      note: it.note,
+      modifiers: Array.isArray(it.modifiers) ? it.modifiers : [],
+      ...(includeHpp ? { hpp: it.unit_hpp } : {}),
+    })),
+  };
+  if (includeHpp) base.totalHpp = row.total_hpp;
+  return base;
+}
+
+function validateAndFormatPayment(payment, total, source) {
+  const payMethod = ['qris', 'edc_bca', 'cash', 'split'].includes(payment?.method)
+    ? payment.method
+    : 'qris';
+  const payPaid = payment?.paid !== false;
+  const payMeta = {};
+  let payLabel = String(payment?.label || '').trim().slice(0, 48);
+
+  if (payMethod === 'split' && payPaid) {
+    const rawSplits = Array.isArray(payment?.splits) ? payment.splits : [];
+    const cleanSplits = rawSplits
+      .map((s) => ({
+        method: ['qris', 'edc_bca', 'cash'].includes(s?.method) ? s.method : null,
+        amount: Math.max(0, Math.round(Number(s?.amount) || 0)),
+      }))
+      .filter((s) => s.method && s.amount > 0);
+    const sum = cleanSplits.reduce((acc, s) => acc + s.amount, 0);
+    if (cleanSplits.length < 2 || sum < total) {
+      throw Object.assign(
+        new Error('Split Bill butuh minimal 2 metode bayar dengan total >= tagihan.'),
+        { status: 400 }
+      );
+    }
+    payMeta.splits = cleanSplits;
+    if (sum > total) payMeta.change = sum - total;
+    const methodNames = { qris: 'QRIS', edc_bca: 'EDC', cash: 'Tunai' };
+    if (!payLabel) {
+      payLabel = `Split (${cleanSplits.map((s) => methodNames[s.method]).join(' + ')})`;
+    }
+  } else if (payMethod === 'cash' && payPaid) {
+    const received = Math.round(Number(payment?.cashReceived) || 0);
+    if (received < total) {
+      throw Object.assign(new Error('Uang tunai diterima kurang dari total tagihan.'), {
+        status: 400,
+      });
+    }
+    payMeta.cashReceived = received;
+    payMeta.change = received - total;
+  }
+
+  if (payment?.approvalCode) payMeta.approvalCode = String(payment.approvalCode).slice(0, 24);
+  if (payment?.traceNo) payMeta.traceNo = String(payment.traceNo).slice(0, 24);
+  if (payment?.rrn) payMeta.rrn = String(payment.rrn).slice(0, 24);
+  if (payment?.channelLabel) payMeta.channelLabel = String(payment.channelLabel).slice(0, 24);
+  if (payment?.refId) payMeta.refId = String(payment.refId).slice(0, 32);
+  if (payment?.simulated) payMeta.simulated = true;
+
+  if (!payLabel) {
+    payLabel =
+      payMethod === 'qris'
+        ? source === 'table'
+          ? 'QRIS Meja'
+          : 'QRIS Dinamis'
+        : payMethod === 'edc_bca'
+          ? 'EDC BCA'
+          : payMethod === 'split'
+            ? 'Split Bill'
+            : payPaid
+              ? 'Tunai'
+              : 'Bayar di Kasir';
+  }
+
+  return { payMethod, payPaid, payMeta, payLabel };
+}
+
+function accumulatePaymentBreakdown(orderRows) {
+  const totals = { qris: 0, edc_bca: 0, cash: 0 };
+  for (const o of orderRows) {
+    if (!o.payment_paid || ['voided', 'refunded', 'open_bill'].includes(o.status)) continue;
+    if (o.payment_method === 'split' && Array.isArray(o.payment_meta?.splits)) {
+      let remaining = Number(o.total) || 0;
+      for (const s of o.payment_meta.splits) {
+        const slice = Math.min(remaining, Math.max(0, Number(s.amount) || 0));
+        if (s.method in totals) totals[s.method] += slice;
+        remaining = Math.max(0, remaining - slice);
+      }
+    } else if (o.payment_method in totals) {
+      totals[o.payment_method] += Number(o.total) || 0;
+    }
+  }
+  return totals;
+}
+
+async function computeShiftSummary(shiftRow) {
+  const [orderRes, eventRes] = await Promise.all([
+    pool.query(
+      'SELECT status, total, payment_method, payment_paid, payment_meta FROM orders WHERE shift_id = $1',
+      [shiftRow.id]
+    ),
+    pool.query(
+      `SELECT e.id, e.type, e.amount, e.note, e.created_at, u.display_name AS actor_name
+       FROM shift_cash_events e
+       LEFT JOIN users u ON u.id = e.created_by
+       WHERE e.shift_id = $1
+       ORDER BY e.created_at DESC`,
+      [shiftRow.id]
+    ),
+  ]);
+
+  const paidOrders = orderRes.rows.filter(
+    (o) => o.payment_paid && !['voided', 'refunded', 'open_bill'].includes(o.status)
+  );
+  const voidCount = orderRes.rows.filter((o) => ['voided', 'refunded'].includes(o.status)).length;
+  const openBillCount = orderRes.rows.filter((o) => o.status === 'open_bill').length;
+  const breakdown = accumulatePaymentBreakdown(orderRes.rows);
+
+  const cashIn = eventRes.rows
+    .filter((e) => e.type === 'in')
+    .reduce((acc, e) => acc + Number(e.amount || 0), 0);
+  const cashOut = eventRes.rows
+    .filter((e) => e.type === 'out')
+    .reduce((acc, e) => acc + Number(e.amount || 0), 0);
+
+  const expectedCash = Number(shiftRow.opening_cash || 0) + breakdown.cash + cashIn - cashOut;
+
+  return {
+    id: shiftRow.id,
+    outletSlug: shiftRow.outlet_slug,
+    status: shiftRow.status,
+    cashierName: shiftRow.cashier_name || 'Kasir',
+    openingCash: Number(shiftRow.opening_cash || 0),
+    cashSales: breakdown.cash,
+    qrisSales: breakdown.qris,
+    edcSales: breakdown.edc_bca,
+    totalSales: breakdown.cash + breakdown.qris + breakdown.edc_bca,
+    totalOrders: paidOrders.length,
+    voidCount,
+    openBillCount,
+    cashIn,
+    cashOut,
+    expectedCash: shiftRow.status === 'closed' && shiftRow.expected_cash !== null ? Number(shiftRow.expected_cash) : expectedCash,
+    closingCash: shiftRow.closing_cash !== null ? Number(shiftRow.closing_cash) : null,
+    cashDiff: shiftRow.cash_diff !== null ? Number(shiftRow.cash_diff) : null,
+    notes: shiftRow.notes || '',
+    openedAt: shiftRow.opened_at,
+    closedAt: shiftRow.closed_at,
+    events: eventRes.rows,
+  };
+}
+
+async function createOrderTx(
+  client,
+  {
+    source,
+    outletSlug,
+    openBill = false,
+    tableNumber,
+    orderType,
+    customerName,
+    customerId = null,
+    idempotencyKey = '',
+    items,
+    discountInput,
+    taxEnabled,
+    payment,
+    cashierUserId,
+  }
+) {
+  const cleanIdemKey = String(idempotencyKey || '').trim().slice(0, 80) || null;
+  if (cleanIdemKey) {
+    const { rows: existingOrders } = await client.query(
+      'SELECT * FROM orders WHERE idempotency_key = $1',
+      [cleanIdemKey]
+    );
+    if (existingOrders[0]) {
+      const { rows: existingItems } = await client.query(
+        'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id ASC',
+        [existingOrders[0].id]
+      );
+      return { orderRow: existingOrders[0], itemRows: existingItems, deduplicated: true };
+    }
+  }
+
+  if (!Array.isArray(items) || items.length === 0) {
+    throw Object.assign(new Error('Keranjang pesanan kosong.'), { status: 400 });
+  }
+
+  // Resolve outlet slug (table orders honor explicit outletSlug, or auto-detect from table area)
+  const explicitOutlet =
+    String(outletSlug || '').trim().toLowerCase() === 'subud'
+      ? 'subud'
+      : String(outletSlug || '').trim().toLowerCase() === 'blok-m'
+        ? 'blok-m'
+        : '';
+  let resolvedOutlet = explicitOutlet || 'blok-m';
+  const cleanTable = String(tableNumber || '').trim().slice(0, 12);
+  if (source === 'table' && !explicitOutlet && cleanTable) {
+    const { rows: tblRows } = await client.query(
+      'SELECT area FROM cafe_tables WHERE table_number = $1',
+      [cleanTable]
+    );
+    if (tblRows[0]?.area && /subud/i.test(tblRows[0].area)) {
+      resolvedOutlet = 'subud';
+    }
+  }
+
+  // Attach active open shift for this outlet if one exists
+  const { rows: shiftRows } = await client.query(
+    "SELECT id FROM shifts WHERE outlet_slug = $1 AND status = 'open' ORDER BY opened_at DESC LIMIT 1",
+    [resolvedOutlet]
+  );
+  const activeShiftId = shiftRows[0]?.id || null;
+
+  // Lock referenced products from PostgreSQL so server controls prices, HPP, & stock
+  const productIds = [...new Set(items.map((i) => Number(i.id)).filter(Number.isInteger))];
+  if (productIds.length === 0) {
+    throw Object.assign(new Error('Item produk tidak valid.'), { status: 400 });
+  }
+
+  const { rows: catalogRows } = await client.query(
+    'SELECT product_id, name, category_slug, price, hpp, stock_qty, is_available FROM product_catalog WHERE product_id = ANY($1::int[]) FOR UPDATE',
+    [productIds]
+  );
+  const catalogById = new Map(catalogRows.map((r) => [r.product_id, r]));
+
+  const normalizedItems = [];
+  let subtotal = 0;
+  let totalHpp = 0;
+  const ingredientTotals = new Map();
+
+  for (const raw of items) {
+    const pid = Number(raw.id);
+    const qty = Math.floor(Number(raw.qty));
+    if (!Number.isInteger(qty) || qty <= 0 || qty > 99) {
+      throw Object.assign(new Error('Jumlah item tidak valid.'), { status: 400 });
+    }
+    const prod = catalogById.get(pid);
+    if (!prod) {
+      throw Object.assign(new Error(`Produk ID ${pid} tidak ditemukan.`), { status: 400 });
+    }
+    if (!prod.is_available) {
+      throw Object.assign(new Error(`Menu "${prod.name}" sedang habis.`), { status: 409 });
+    }
+    if (prod.stock_qty !== null && prod.stock_qty < qty) {
+      throw Object.assign(new Error(`Stok "${prod.name}" tersisa ${prod.stock_qty} porsi.`), { status: 409 });
+    }
+
+    const mod = resolveModifiers(raw.modifiers);
+    const unitPrice = prod.price + mod.priceDelta;
+    const unitHpp = prod.hpp + mod.hppDelta;
+    const customNote = String(raw.note || '').trim().slice(0, 80);
+    const combinedNote = [mod.summary, customNote].filter(Boolean).join(' · ').slice(0, 140);
+
+    subtotal += unitPrice * qty;
+    totalHpp += unitHpp * qty;
+    normalizedItems.push({
+      productId: prod.product_id,
+      name: prod.name,
+      categorySlug: prod.category_slug,
+      qty,
+      unitPrice,
+      unitHpp,
+      note: combinedNote,
+      modifiers: mod.list,
+    });
+
+    // Aggregate raw ingredient recipe usage
+    for (const d of getRecipeDeductions(prod.name, prod.category_slug, qty)) {
+      ingredientTotals.set(d.sku, (ingredientTotals.get(d.sku) || 0) + d.amount);
+    }
+  }
+
+  // Only cashier orders can apply manual discount
+  const safeDiscount =
+    source === 'kasir'
+      ? Math.max(0, Math.min(subtotal, Math.round(Number(discountInput) || 0)))
+      : 0;
+  const taxable = subtotal - safeDiscount;
+  const tax = taxEnabled === false ? 0 : Math.round(taxable * 0.1);
+  const total = taxable + tax;
+
+  const isOpenBill = source === 'kasir' && Boolean(openBill);
+  const { payMethod, payPaid, payMeta, payLabel } = isOpenBill
+    ? { payMethod: 'cash', payPaid: false, payMeta: {}, payLabel: 'Open Bill' }
+    : validateAndFormatPayment(payment, total, source);
+
+  // Generate sequential daily order number safely inside transaction
+  const now = new Date();
+  const datePart = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
+  const prefix = `SM-${datePart}-`;
+  const { rows: seqRows } = await client.query(
+    'SELECT COUNT(*)::int AS cnt FROM orders WHERE order_number LIKE $1',
+    [`${prefix}%`]
+  );
+  const orderNumber = `${prefix}${String(seqRows[0].cnt + 1).padStart(3, '0')}`;
+  const orderId = crypto.randomUUID();
+
+  const status = isOpenBill ? 'open_bill' : source === 'table' ? 'new' : 'completed';
+  const finalTable = source === 'table' ? cleanTable || '01' : cleanTable;
+  const cleanOrderType = orderType === 'takeaway' && source === 'kasir' ? 'takeaway' : 'dine-in';
+  const cleanCustomer = String(customerName || '').trim().slice(0, 60);
+
+  const { rows: insertedOrders } = await client.query(
+    `INSERT INTO orders (
+       id, order_number, outlet_slug, shift_id, source, table_number, order_type, customer_name, customer_id, idempotency_key, status,
+       subtotal, discount, tax, total, total_hpp,
+       payment_method, payment_label, payment_paid, payment_meta, cashier_user_id
+     )
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+     RETURNING *`,
+    [
+      orderId,
+      orderNumber,
+      resolvedOutlet,
+      activeShiftId,
+      source,
+      finalTable,
+      cleanOrderType,
+      cleanCustomer,
+      customerId || null,
+      cleanIdemKey,
+      status,
+      subtotal,
+      safeDiscount,
+      tax,
+      total,
+      totalHpp,
+      payMethod,
+      payLabel,
+      payPaid,
+      JSON.stringify(payMeta),
+      cashierUserId || null,
+    ]
+  );
+
+  // Award loyalty points immediately when a logged-in member pays online (1 poin / Rp 10.000)
+  if (customerId && payPaid && total > 0) {
+    const earnedPoints = Math.max(1, Math.floor(total / 10000));
+    await client.query('UPDATE customers SET points = points + $1 WHERE id = $2', [
+      earnedPoints,
+      customerId,
+    ]);
+  }
+
+  const insertedItems = [];
+  for (const it of normalizedItems) {
+    const { rows } = await client.query(
+      `INSERT INTO order_items (order_id, product_id, product_name, qty, unit_price, unit_hpp, note, modifiers)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb)
+       RETURNING *`,
+      [orderId, it.productId, it.name, it.qty, it.unitPrice, it.unitHpp, it.note, JSON.stringify(it.modifiers)]
+    );
+    insertedItems.push(rows[0]);
+
+    // Decrement limited portion stock if enabled
+    const prod = catalogById.get(it.productId);
+    if (prod.stock_qty !== null) {
+      const nextStock = Math.max(0, prod.stock_qty - it.qty);
+      await client.query(
+        'UPDATE product_catalog SET stock_qty = $1, is_available = CASE WHEN $1 <= 0 THEN FALSE ELSE is_available END, updated_at = NOW() WHERE product_id = $2',
+        [nextStock, it.productId]
+      );
+    }
+  }
+
+  // Deduct estimated raw ingredients & record movement
+  for (const [sku, amount] of ingredientTotals.entries()) {
+    const { rows: ingRows } = await client.query(
+      'UPDATE ingredients SET stock_qty = GREATEST(0, stock_qty - $1), updated_at = NOW() WHERE sku = $2 RETURNING id',
+      [amount, sku]
+    );
+    if (ingRows[0]) {
+      await client.query(
+        'INSERT INTO stock_movements (ingredient_id, type, qty_delta, note, created_by) VALUES ($1, $2, $3, $4, $5)',
+        [ingRows[0].id, 'sale', -amount, `Penjualan ${orderNumber}`, cashierUserId || null]
+      );
+    }
+  }
+
+  return { orderRow: insertedOrders[0], itemRows: insertedItems };
+}
+
+function getDateRangeFilter(range) {
+  if (range === 'today') return "created_at >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Jakarta') AT TIME ZONE 'Asia/Jakarta'";
+  if (range === '7d') return "created_at >= NOW() - INTERVAL '7 days'";
+  if (range === '30d') return "created_at >= NOW() - INTERVAL '30 days'";
+  return 'TRUE';
+}
+
+function getExpenseRangeFilter(range) {
+  if (range === 'today') return "expense_date >= (NOW() AT TIME ZONE 'Asia/Jakarta')::date";
+  if (range === '7d') return "expense_date >= ((NOW() AT TIME ZONE 'Asia/Jakarta')::date - INTERVAL '6 days')";
+  if (range === '30d') return "expense_date >= ((NOW() AT TIME ZONE 'Asia/Jakarta')::date - INTERVAL '29 days')";
+  return 'TRUE';
+}
+
+const GOOGLE_REVIEWS_CACHE = new Map();
+const GOOGLE_REVIEWS_TTL_MS = 60 * 60 * 1000;
+const OUTLET_PLACES = {
+  'semampire-blok-m': {
+    envPlaceId: 'GOOGLE_PLACE_ID_BLOK_M',
+    textQuery: 'Semampire Blok M Jl Palatehan II Melawai Jakarta Selatan',
+  },
+  'semampire-subud': {
+    envPlaceId: 'GOOGLE_PLACE_ID_SUBUD',
+    textQuery: 'Semampire Subud Wisma Subud Cilandak Jakarta Selatan',
+  },
+};
+
+async function fetchGooglePlaceReviews(slug) {
+  const cfg = OUTLET_PLACES[slug];
+  if (!cfg) return null;
+
+  const apiKey = (process.env.GOOGLE_PLACES_API_KEY || '').trim();
+  if (!apiKey) {
+    return { connected: false, reason: 'missing_api_key', reviews: [] };
+  }
+
+  const cached = GOOGLE_REVIEWS_CACHE.get(slug);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.payload;
+  }
+
+  const explicitPlaceId = (process.env[cfg.envPlaceId] || '').trim();
+  let place = null;
+
+  if (explicitPlaceId) {
+    const resp = await fetch(
+      `https://places.googleapis.com/v1/places/${encodeURIComponent(explicitPlaceId)}?languageCode=id`,
+      {
+        headers: {
+          'X-Goog-Api-Key': apiKey,
+          'X-Goog-FieldMask': 'id,displayName,rating,userRatingCount,googleMapsUri,reviews',
+        },
+      }
+    );
+    if (!resp.ok) throw new Error(`Google Places HTTP ${resp.status}`);
+    place = await resp.json();
+  } else {
+    const resp = await fetch('https://places.googleapis.com/v1/places:searchText', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': apiKey,
+        'X-Goog-FieldMask':
+          'places.id,places.displayName,places.rating,places.userRatingCount,places.googleMapsUri,places.reviews',
+      },
+      body: JSON.stringify({
+        textQuery: cfg.textQuery,
+        languageCode: 'id',
+        maxResultCount: 1,
+      }),
+    });
+    if (!resp.ok) throw new Error(`Google Places Search HTTP ${resp.status}`);
+    const data = await resp.json();
+    place = data.places?.[0] || null;
+  }
+
+  if (!place) {
+    return { connected: false, reason: 'place_not_found', reviews: [] };
+  }
+
+  const payload = {
+    connected: true,
+    placeId: place.id || explicitPlaceId || '',
+    placeName: place.displayName?.text || '',
+    rating: typeof place.rating === 'number' ? place.rating : null,
+    userRatingCount: typeof place.userRatingCount === 'number' ? place.userRatingCount : 0,
+    googleMapsUri: place.googleMapsUri || '',
+    reviews: (place.reviews || []).slice(0, 5).map((r) => ({
+      author: r.authorAttribution?.displayName || 'Pengunjung Google',
+      authorPhoto: r.authorAttribution?.photoUri || '',
+      authorUrl: r.authorAttribution?.uri || '',
+      rating: r.rating || 5,
+      relativeTime: r.relativePublishTimeDescription || '',
+      text: r.text?.text || r.originalText?.text || '',
+    })),
+  };
+
+  GOOGLE_REVIEWS_CACHE.set(slug, { payload, expiresAt: Date.now() + GOOGLE_REVIEWS_TTL_MS });
+  return payload;
+}
+
+export async function handleRequest(req, res) {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const { pathname, searchParams } = url;
+  const method = req.method;
+
+  if (method === 'OPTIONS') {
+    res.writeHead(204, { ...getCorsHeaders(req) });
+    return res.end();
+  }
+
+  // Static uploaded images (local disk first in dev, PostgreSQL uploaded_assets in serverless/Neon)
+  const uploadGetMatch = pathname.match(/^\/uploads\/([a-zA-Z0-9._-]+)$/);
+  if (method === 'GET' && uploadGetMatch) {
+    const safeName = path.basename(uploadGetMatch[1]);
+    const filePath = path.join(UPLOADS_DIR, safeName);
+    const ext = path.extname(safeName).toLowerCase();
+    const mime = MIME_BY_EXT[ext];
+    if (!mime) {
+      return sendJson(req, res, 404, { error: 'File tidak ditemukan.' });
+    }
+    let buf = null;
+    let resolvedMime = mime;
+    if (fs.existsSync(filePath)) {
+      buf = fs.readFileSync(filePath);
+    } else {
+      const { rows } = await pool.query(
+        'SELECT mime, data FROM uploaded_assets WHERE filename = $1',
+        [safeName]
+      );
+      if (rows[0]) {
+        buf = rows[0].data;
+        resolvedMime = rows[0].mime || mime;
+      }
+    }
+    if (!buf) {
+      return sendJson(req, res, 404, { error: 'File tidak ditemukan.' });
+    }
+    res.writeHead(200, {
+      'Content-Type': resolvedMime,
+      'Cache-Control': 'public, max-age=31536000, s-maxage=31536000, immutable',
+      ...getCorsHeaders(req),
+    });
+    return res.end(buf);
+  }
+
+  // Health check
+  if (method === 'GET' && pathname === '/api/health') {
+    await pool.query('SELECT 1');
+    return sendJson(req, res, 200, { ok: true, database: 'postgresql' });
+  }
+
+  // --- AUTH ---
+  if (method === 'POST' && pathname === '/api/auth/login') {
+    const body = await readBody(req);
+    const username = String(body.username || '').trim().toLowerCase();
+    const pin = String(body.pin || '').trim();
+    if (!username || !pin) {
+      return sendJson(req, res, 400, { error: 'Username dan PIN wajib diisi.' });
+    }
+    const { rows } = await pool.query(
+      'SELECT id, username, display_name, role, outlet_slug, pin_hash, active FROM users WHERE LOWER(username) = $1',
+      [username]
+    );
+    const user = rows[0];
+    if (!user || !user.active || !verifyPin(pin, user.pin_hash)) {
+      return sendJson(req, res, 401, { error: 'Username atau PIN salah.' });
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+    await pool.query(
+      'INSERT INTO sessions (token, user_id, expires_at) VALUES ($1, $2, $3)',
+      [token, user.id, expiresAt]
+    );
+    const cookie = buildCookie(req, SESSION_COOKIE, token, Math.floor(SESSION_TTL_MS / 1000));
+    return sendJson(
+      req,
+      res,
+      200,
+      {
+        user: {
+          id: user.id,
+          username: user.username,
+          displayName: user.display_name,
+          role: user.role,
+          outletSlug: user.outlet_slug || 'all',
+        },
+      },
+      { 'Set-Cookie': cookie }
+    );
+  }
+
+  if (method === 'POST' && pathname === '/api/auth/logout') {
+    const cookies = parseCookies(req);
+    if (cookies[SESSION_COOKIE]) {
+      await pool.query('DELETE FROM sessions WHERE token = $1', [cookies[SESSION_COOKIE]]);
+    }
+    return sendJson(
+      req,
+      res,
+      200,
+      { ok: true },
+      { 'Set-Cookie': buildCookie(req, SESSION_COOKIE, '', 0) }
+    );
+  }
+
+  if (method === 'GET' && pathname === '/api/auth/me') {
+    const user = await getSessionUser(req);
+    if (!user) return sendJson(req, res, 200, { user: null });
+    return sendJson(req, res, 200, {
+      user: {
+        id: user.id,
+        username: user.username,
+        displayName: user.display_name,
+        role: user.role,
+        outletSlug: user.outlet_slug || 'all',
+      },
+    });
+  }
+
+  // --- PUBLIC ENDPOINTS FOR CUSTOMER WEBSITE & TABLE ORDERING ---
+  if (method === 'GET' && pathname === '/api/public/cms') {
+    const [settings, prodRes] = await Promise.all([
+      loadCmsSettingsMap(),
+      pool.query(
+        'SELECT product_id, slug, name, category_slug, price, description, image_url, stock_qty, is_available FROM product_catalog ORDER BY name ASC'
+      ),
+    ]);
+    return sendJson(
+      req,
+      res,
+      200,
+      {
+        landing: settings.landing,
+        outlets: settings.outlets,
+        journal: settings.journal,
+        products: prodRes.rows,
+      },
+      { 'Cache-Control': 'public, max-age=0, s-maxage=15, stale-while-revalidate=60' }
+    );
+  }
+
+  if (method === 'POST' && pathname === '/api/public/inquiries') {
+    const body = await readBody(req);
+    const name = String(body.name || '').trim().slice(0, 120);
+    const contact = String(body.contact || '').trim().slice(0, 160);
+    const topic = String(body.topic || 'general').trim().slice(0, 40);
+    const topicLabel = String(body.topicLabel || 'Pertanyaan Umum').trim().slice(0, 80);
+    const eventDate = String(body.date || '').trim().slice(0, 40);
+    const guests = String(body.guests || '').trim().slice(0, 60);
+    const message = String(body.message || '').trim().slice(0, 2000);
+    if (!name || !contact) {
+      return sendJson(req, res, 400, { error: 'Nama dan kontak wajib diisi.' });
+    }
+    const { rows } = await pool.query(
+      `INSERT INTO contact_inquiries (topic, topic_label, name, contact, event_date, guests, message)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING *`,
+      [topic, topicLabel, name, contact, eventDate, guests, message]
+    );
+    broadcastSse('new-inquiry', { id: rows[0].id, name });
+    return sendJson(req, res, 201, { inquiry: rows[0] });
+  }
+
+  // Fast combined catalog + tables endpoint for /order (CDN-cacheable at Edge, zero cookies read)
+  if (method === 'GET' && pathname === '/api/public/order-catalog') {
+    const [menuRes, tablesRes] = await Promise.all([
+      pool.query(
+        'SELECT product_id, slug, name, category_slug, price, description, image_url, stock_qty, is_available FROM product_catalog ORDER BY name ASC'
+      ),
+      pool.query(
+        'SELECT table_number AS number, area FROM cafe_tables WHERE active = TRUE ORDER BY table_number ASC'
+      ),
+    ]);
+    return sendJson(
+      req,
+      res,
+      200,
+      { products: menuRes.rows, tables: tablesRes.rows },
+      { 'Cache-Control': 'public, max-age=0, s-maxage=15, stale-while-revalidate=60' }
+    );
+  }
+
+  if (method === 'GET' && pathname === '/api/public/menu') {
+    const { rows } = await pool.query(
+      'SELECT product_id, slug, name, category_slug, price, description, image_url, stock_qty, is_available FROM product_catalog ORDER BY name ASC'
+    );
+    return sendJson(
+      req,
+      res,
+      200,
+      { products: rows },
+      { 'Cache-Control': 'public, max-age=0, s-maxage=15, stale-while-revalidate=60' }
+    );
+  }
+
+  if (method === 'GET' && pathname === '/api/public/tables') {
+    const { rows } = await pool.query(
+      'SELECT table_number AS number, area FROM cafe_tables WHERE active = TRUE ORDER BY table_number ASC'
+    );
+    return sendJson(
+      req,
+      res,
+      200,
+      { tables: rows },
+      { 'Cache-Control': 'public, max-age=0, s-maxage=30, stale-while-revalidate=120' }
+    );
+  }
+
+  // --- ISOLATED CUSTOMER MEMBER AUTH & ORDER HISTORY (/api/customer/*) ---
+  if (method === 'GET' && pathname === '/api/customer/me') {
+    const cust = await getSessionCustomer(req);
+    if (!cust) return sendJson(req, res, 200, { customer: null });
+    const { rows: cntRows } = await pool.query(
+      "SELECT COUNT(*)::int AS cnt FROM orders WHERE customer_id = $1 AND status NOT IN ('voided', 'refunded')",
+      [cust.id]
+    );
+    return sendJson(req, res, 200, {
+      customer: {
+        id: cust.id,
+        phone: cust.phone,
+        name: cust.name,
+        points: cust.points,
+        totalOrders: cntRows[0]?.cnt || 0,
+      },
+    });
+  }
+
+  if (method === 'POST' && pathname === '/api/customer/register') {
+    const body = await readBody(req);
+    const phone = normalizePhone(body.phone);
+    const name = String(body.name || '').trim().slice(0, 60);
+    const pin = String(body.pin || '').trim();
+    if (phone.length < 9 || !name || !/^\d{4,6}$/.test(pin)) {
+      return sendJson(req, res, 400, {
+        error: 'Masukkan No. WhatsApp (min 9 digit), Nama, dan PIN 4–6 digit.',
+      });
+    }
+    const { rows: dup } = await pool.query('SELECT id FROM customers WHERE phone = $1', [phone]);
+    if (dup[0]) {
+      return sendJson(req, res, 409, {
+        error: 'Nomor WhatsApp ini sudah terdaftar. Silakan masuk menggunakan PIN Anda.',
+      });
+    }
+    const { rows } = await pool.query(
+      'INSERT INTO customers (phone, name, pin_hash) VALUES ($1, $2, $3) RETURNING id, phone, name, points',
+      [phone, name, hashPin(pin)]
+    );
+    const cust = rows[0];
+    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + CUSTOMER_SESSION_TTL_MS);
+    await pool.query(
+      'INSERT INTO customer_sessions (token, customer_id, expires_at) VALUES ($1, $2, $3)',
+      [token, cust.id, expiresAt]
+    );
+    const cookie = buildCookie(req, CUSTOMER_COOKIE, token, Math.floor(CUSTOMER_SESSION_TTL_MS / 1000));
+    return sendJson(
+      req,
+      res,
+      201,
+      { customer: { id: cust.id, phone: cust.phone, name: cust.name, points: cust.points, totalOrders: 0 } },
+      { 'Set-Cookie': cookie }
+    );
+  }
+
+  if (method === 'POST' && pathname === '/api/customer/login') {
+    const body = await readBody(req);
+    const phone = normalizePhone(body.phone);
+    const pin = String(body.pin || '').trim();
+    if (phone.length < 9 || !pin) {
+      return sendJson(req, res, 400, { error: 'Nomor WhatsApp dan PIN wajib diisi.' });
+    }
+    const { rows } = await pool.query(
+      'SELECT id, phone, name, points, pin_hash FROM customers WHERE phone = $1',
+      [phone]
+    );
+    const cust = rows[0];
+    if (!cust || !verifyPin(pin, cust.pin_hash)) {
+      return sendJson(req, res, 401, { error: 'Nomor WhatsApp atau PIN salah.' });
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + CUSTOMER_SESSION_TTL_MS);
+    await pool.query(
+      'INSERT INTO customer_sessions (token, customer_id, expires_at) VALUES ($1, $2, $3)',
+      [token, cust.id, expiresAt]
+    );
+    const { rows: cntRows } = await pool.query(
+      "SELECT COUNT(*)::int AS cnt FROM orders WHERE customer_id = $1 AND status NOT IN ('voided', 'refunded')",
+      [cust.id]
+    );
+    const cookie = buildCookie(req, CUSTOMER_COOKIE, token, Math.floor(CUSTOMER_SESSION_TTL_MS / 1000));
+    return sendJson(
+      req,
+      res,
+      200,
+      {
+        customer: {
+          id: cust.id,
+          phone: cust.phone,
+          name: cust.name,
+          points: cust.points,
+          totalOrders: cntRows[0]?.cnt || 0,
+        },
+      },
+      { 'Set-Cookie': cookie }
+    );
+  }
+
+  if (method === 'POST' && pathname === '/api/customer/logout') {
+    const cookies = parseCookies(req);
+    if (cookies[CUSTOMER_COOKIE]) {
+      await pool.query('DELETE FROM customer_sessions WHERE token = $1', [cookies[CUSTOMER_COOKIE]]);
+    }
+    return sendJson(
+      req,
+      res,
+      200,
+      { ok: true },
+      { 'Set-Cookie': buildCookie(req, CUSTOMER_COOKIE, '', 0) }
+    );
+  }
+
+  if (method === 'GET' && pathname === '/api/customer/orders') {
+    const cust = await getSessionCustomer(req);
+    if (!cust) return sendJson(req, res, 401, { error: 'Silakan masuk sebagai member terlebih dahulu.' });
+    const { rows: oRows } = await pool.query(
+      'SELECT * FROM orders WHERE customer_id = $1 ORDER BY created_at DESC LIMIT 50',
+      [cust.id]
+    );
+    const orderIds = oRows.map((o) => o.id);
+    const itemsByOrder = new Map();
+    if (orderIds.length > 0) {
+      const { rows: iRows } = await pool.query(
+        'SELECT * FROM order_items WHERE order_id = ANY($1::text[]) ORDER BY id ASC',
+        [orderIds]
+      );
+      for (const it of iRows) {
+        if (!itemsByOrder.has(it.order_id)) itemsByOrder.set(it.order_id, []);
+        itemsByOrder.get(it.order_id).push(it);
+      }
+    }
+    return sendJson(req, res, 200, {
+      orders: oRows.map((o) => formatOrderRow(o, itemsByOrder.get(o.id) || [], false)),
+    });
+  }
+
+  if (method === 'POST' && pathname === '/api/public/orders') {
+    const body = await readBody(req);
+    const cust = await getSessionCustomer(req);
+    const idempotencyKey = String(body.idempotencyKey || req.headers['idempotency-key'] || '').trim().slice(0, 80);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { orderRow, itemRows, deduplicated } = await createOrderTx(client, {
+        source: 'table',
+        outletSlug: body.outletSlug || '',
+        tableNumber: body.tableNumber,
+        orderType: 'dine-in',
+        customerName: body.customerName || cust?.name || '',
+        customerId: cust?.id || null,
+        idempotencyKey,
+        items: body.items,
+        discountInput: 0,
+        taxEnabled: true,
+        payment: body.payment,
+        cashierUserId: null,
+      });
+      await client.query('COMMIT');
+      const formatted = formatOrderRow(orderRow, itemRows, false);
+      if (!deduplicated) {
+        broadcastSse('new-table-order', {
+          orderId: formatted.id,
+          outletSlug: formatted.outletSlug,
+          tableNumber: formatted.tableNumber,
+          orderNumber: formatted.orderNumber,
+        });
+      }
+      return sendJson(req, res, deduplicated ? 200 : 201, { order: formatted, deduplicated: Boolean(deduplicated) });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      // Concurrent identical double-tap race on unique idempotency_key -> return existing order cleanly
+      if (err?.code === '23505' && idempotencyKey) {
+        const { rows: existing } = await pool.query('SELECT * FROM orders WHERE idempotency_key = $1', [idempotencyKey]);
+        if (existing[0]) {
+          const { rows: existingItems } = await pool.query(
+            'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id ASC',
+            [existing[0].id]
+          );
+          return sendJson(req, res, 200, {
+            order: formatOrderRow(existing[0], existingItems, false),
+            deduplicated: true,
+          });
+        }
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/public/orders/batch') {
+    const rawIds = String(searchParams.get('ids') || '');
+    const ids = rawIds
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => /^[a-zA-Z0-9-]{8,64}$/.test(s))
+      .slice(0, 30);
+    if (ids.length === 0) return sendJson(req, res, 200, { orders: [] });
+    const { rows: oRows } = await pool.query(
+      'SELECT * FROM orders WHERE id = ANY($1::text[]) ORDER BY created_at DESC',
+      [ids]
+    );
+    const orderIds = oRows.map((o) => o.id);
+    const itemsByOrder = new Map();
+    if (orderIds.length > 0) {
+      const { rows: iRows } = await pool.query(
+        'SELECT * FROM order_items WHERE order_id = ANY($1::text[]) ORDER BY id ASC',
+        [orderIds]
+      );
+      for (const it of iRows) {
+        if (!itemsByOrder.has(it.order_id)) itemsByOrder.set(it.order_id, []);
+        itemsByOrder.get(it.order_id).push(it);
+      }
+    }
+    return sendJson(req, res, 200, {
+      orders: oRows.map((o) => formatOrderRow(o, itemsByOrder.get(o.id) || [], false)),
+    });
+  }
+
+  const googleReviewsMatch = pathname.match(/^\/api\/public\/google-reviews\/([^/]+)$/);
+  if (method === 'GET' && googleReviewsMatch) {
+    const slug = decodeURIComponent(googleReviewsMatch[1]);
+    if (!OUTLET_PLACES[slug]) {
+      return sendJson(req, res, 404, { error: 'Outlet tidak ditemukan.' });
+    }
+    try {
+      const payload = await fetchGooglePlaceReviews(slug);
+      return sendJson(req, res, 200, payload);
+    } catch (err) {
+      return sendJson(req, res, 200, {
+        connected: false,
+        reason: 'fetch_error',
+        error: err.message,
+        reviews: [],
+      });
+    }
+  }
+
+  const publicOrderMatch = pathname.match(/^\/api\/public\/orders\/([^/]+)$/);
+  if (method === 'GET' && publicOrderMatch) {
+    const orderId = decodeURIComponent(publicOrderMatch[1]);
+    const { rows: oRows } = await pool.query('SELECT * FROM orders WHERE id = $1', [orderId]);
+    if (!oRows[0]) return sendJson(req, res, 404, { error: 'Pesanan tidak ditemukan.' });
+    const { rows: iRows } = await pool.query('SELECT * FROM order_items WHERE order_id = $1 ORDER BY id ASC', [orderId]);
+    return sendJson(req, res, 200, { order: formatOrderRow(oRows[0], iRows, false) });
+  }
+
+  // --- AUTHENTICATED POS & BACKOFFICE ROUTES ---
+  const user = await getSessionUser(req);
+
+  // Real-time SSE stream for Kasir / Manager / Owner (on Vercel Serverless, return 204 so client uses fast polling)
+  if (method === 'GET' && pathname === '/api/events') {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    if (process.env.VERCEL === '1') {
+      res.writeHead(204, { 'Cache-Control': 'no-store', ...getCorsHeaders(req) });
+      return res.end();
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      ...getCorsHeaders(req),
+    });
+    res.write(`event: connected\ndata: ${JSON.stringify({ role: user.role })}\n\n`);
+    sseClients.add(res);
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(keepAlive);
+      }
+    }, 25000);
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      sseClients.delete(res);
+    });
+    return;
+  }
+
+  // Products catalog (includes HPP only for owner)
+  if (method === 'GET' && pathname === '/api/products') {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    const cols =
+      user.role === 'owner'
+        ? 'product_id, slug, name, category_slug, price, hpp, description, image_url, stock_qty, is_available, updated_at'
+        : 'product_id, slug, name, category_slug, price, description, image_url, stock_qty, is_available, updated_at';
+    const { rows } = await pool.query(`SELECT ${cols} FROM product_catalog ORDER BY name ASC`);
+    return sendJson(req, res, 200, { products: rows });
+  }
+
+  // --- ADMIN CMS ROUTES (Manager + Owner Only) ---
+  if (method === 'GET' && pathname === '/api/admin/overview') {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const [settings, prodRes, inqRes, revRes] = await Promise.all([
+      loadCmsSettingsMap(),
+      pool.query(
+        user.role === 'owner'
+          ? 'SELECT product_id, slug, name, category_slug, price, hpp, description, image_url, stock_qty, is_available, updated_at FROM product_catalog ORDER BY product_id ASC'
+          : 'SELECT product_id, slug, name, category_slug, price, description, image_url, stock_qty, is_available, updated_at FROM product_catalog ORDER BY product_id ASC'
+      ),
+      pool.query('SELECT * FROM contact_inquiries ORDER BY created_at DESC LIMIT 100'),
+      pool.query(
+        "SELECT COUNT(*)::int AS orders_today, COALESCE(SUM(total), 0)::int AS revenue_today FROM orders WHERE payment_paid = TRUE AND status NOT IN ('voided', 'refunded', 'open_bill') AND created_at >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Jakarta') AT TIME ZONE 'Asia/Jakarta'"
+      ),
+    ]);
+    return sendJson(req, res, 200, {
+      landing: settings.landing,
+      outlets: settings.outlets,
+      journal: settings.journal,
+      products: prodRes.rows,
+      inquiries: inqRes.rows,
+      stats: {
+        ordersToday: revRes.rows[0]?.orders_today || 0,
+        revenueToday: user.role === 'owner' ? revRes.rows[0]?.revenue_today || 0 : null,
+        newInquiries: inqRes.rows.filter((i) => i.status === 'new').length,
+        activeProducts: prodRes.rows.filter((p) => p.is_available).length,
+        totalProducts: prodRes.rows.length,
+        totalOutlets: Array.isArray(settings.outlets) ? settings.outlets.length : 0,
+        totalJournal: Array.isArray(settings.journal) ? settings.journal.length : 0,
+      },
+    });
+  }
+
+  const adminSettingsMatch = pathname.match(/^\/api\/admin\/settings\/(landing|outlets|journal)$/);
+  if (method === 'PUT' && adminSettingsMatch) {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const key = adminSettingsMatch[1];
+    const body = await readBody(req);
+    if (!body || typeof body.value !== 'object' || body.value === null) {
+      return sendJson(req, res, 400, { error: 'Nilai pengaturan tidak valid.' });
+    }
+    if ((key === 'outlets' || key === 'journal') && !Array.isArray(body.value)) {
+      return sendJson(req, res, 400, { error: `Data ${key} harus berupa daftar.` });
+    }
+    await pool.query(
+      `INSERT INTO site_settings (key, value, updated_by, updated_at)
+       VALUES ($1, $2::jsonb, $3, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+      [key, JSON.stringify(body.value), user.id]
+    );
+    broadcastSse('cms-updated', { key });
+    return sendJson(req, res, 200, { ok: true, key, value: body.value });
+  }
+
+  if (method === 'POST' && pathname === '/api/admin/products') {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const body = await readBody(req);
+    const name = String(body.name || '').trim().slice(0, 100);
+    const categorySlug = ['coffee', 'non-coffee', 'pastry'].includes(body.categorySlug)
+      ? body.categorySlug
+      : 'coffee';
+    const price = Math.max(0, Math.round(Number(body.price) || 0));
+    const hpp = Math.max(0, Math.round(Number(body.hpp) || Math.round(price * 0.4)));
+    const description = String(body.description || '').trim().slice(0, 400);
+    const imageUrl = String(body.imageUrl || '/images/menu-kopi-susu.jpg').trim().slice(0, 300);
+    const stockQty =
+      body.stockQty === null || body.stockQty === '' || body.stockQty === undefined
+        ? null
+        : Math.max(0, Math.floor(Number(body.stockQty)));
+    const isAvailable = body.isAvailable !== false;
+    if (!name || price <= 0) {
+      return sendJson(req, res, 400, { error: 'Nama menu dan harga (> 0) wajib diisi.' });
+    }
+    const { rows: maxRows } = await pool.query(
+      'SELECT COALESCE(MAX(product_id), 1020)::int AS max_id FROM product_catalog'
+    );
+    const nextId = maxRows[0].max_id + 1;
+    const slug = `${slugifyText(name)}-${nextId}`;
+    const { rows } = await pool.query(
+      `INSERT INTO product_catalog (product_id, slug, name, category_slug, price, hpp, description, image_url, stock_qty, is_available)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       RETURNING *`,
+      [nextId, slug, name, categorySlug, price, hpp, description, imageUrl, stockQty, isAvailable]
+    );
+    broadcastSse('catalog-updated', { productId: nextId });
+    return sendJson(req, res, 201, { product: rows[0] });
+  }
+
+  const adminProdMatch = pathname.match(/^\/api\/admin\/products\/(\d+)$/);
+  if (method === 'PATCH' && adminProdMatch) {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const pid = Number(adminProdMatch[1]);
+    const body = await readBody(req);
+    const { rows: existingRows } = await pool.query(
+      'SELECT * FROM product_catalog WHERE product_id = $1',
+      [pid]
+    );
+    const cur = existingRows[0];
+    if (!cur) return sendJson(req, res, 404, { error: 'Menu tidak ditemukan.' });
+
+    const name = body.name !== undefined ? String(body.name).trim().slice(0, 100) : cur.name;
+    const categorySlug = ['coffee', 'non-coffee', 'pastry'].includes(body.categorySlug)
+      ? body.categorySlug
+      : cur.category_slug;
+    const price = body.price !== undefined ? Math.max(0, Math.round(Number(body.price) || 0)) : cur.price;
+    const hpp =
+      user.role === 'owner' && body.hpp !== undefined
+        ? Math.max(0, Math.round(Number(body.hpp) || 0))
+        : cur.hpp;
+    const description =
+      body.description !== undefined ? String(body.description).trim().slice(0, 400) : cur.description;
+    const imageUrl =
+      body.imageUrl !== undefined ? String(body.imageUrl).trim().slice(0, 300) : cur.image_url;
+    const stockQty =
+      body.stockQty === undefined
+        ? cur.stock_qty
+        : body.stockQty === null || body.stockQty === ''
+          ? null
+          : Math.max(0, Math.floor(Number(body.stockQty)));
+    const isAvailable = typeof body.isAvailable === 'boolean' ? body.isAvailable : cur.is_available;
+
+    if (!name || price <= 0) {
+      return sendJson(req, res, 400, { error: 'Nama menu dan harga (> 0) wajib valid.' });
+    }
+    const { rows } = await pool.query(
+      `UPDATE product_catalog
+       SET name = $1, category_slug = $2, price = $3, hpp = $4, description = $5, image_url = $6, stock_qty = $7, is_available = $8, updated_at = NOW()
+       WHERE product_id = $9
+       RETURNING *`,
+      [name, categorySlug, price, hpp, description, imageUrl, stockQty, isAvailable, pid]
+    );
+    broadcastSse('catalog-updated', { productId: pid });
+    return sendJson(req, res, 200, { product: rows[0] });
+  }
+
+  if (method === 'DELETE' && adminProdMatch) {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const pid = Number(adminProdMatch[1]);
+    const { rowCount } = await pool.query('DELETE FROM product_catalog WHERE product_id = $1', [pid]);
+    if (rowCount === 0) return sendJson(req, res, 404, { error: 'Menu tidak ditemukan.' });
+    broadcastSse('catalog-updated', { productId: pid });
+    return sendJson(req, res, 200, { ok: true });
+  }
+
+  if (method === 'POST' && pathname === '/api/admin/upload-image') {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const body = await readBody(req, MAX_UPLOAD_BODY_BYTES);
+    const dataUrl = String(body.dataUrl || '');
+    const m = dataUrl.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/);
+    if (!m) {
+      return sendJson(req, res, 400, {
+        error: 'Format gambar harus JPG, PNG, atau WebP.',
+      });
+    }
+    const mime = m[1];
+    const ext = EXT_BY_MIME[mime];
+    const buf = Buffer.from(m[2].replace(/\s+/g, ''), 'base64');
+    if (buf.length === 0 || buf.length > MAX_UPLOAD_DECODED_BYTES) {
+      return sendJson(req, res, 400, { error: 'Ukuran gambar maksimal 5 MB.' });
+    }
+    const filename = `semampire-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ext}`;
+    // Store permanently in PostgreSQL (works on Vercel Serverless read-only filesystem & Neon)
+    await pool.query(
+      'INSERT INTO uploaded_assets (filename, mime, data) VALUES ($1, $2, $3) ON CONFLICT (filename) DO UPDATE SET mime = EXCLUDED.mime, data = EXCLUDED.data',
+      [filename, mime, buf]
+    );
+    // Also mirror to local public/uploads when running in writable dev environment
+    try {
+      fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+      fs.writeFileSync(path.join(UPLOADS_DIR, filename), buf);
+    } catch {
+      // Ignore read-only filesystem on Vercel Serverless
+    }
+    return sendJson(req, res, 201, { url: `/uploads/${filename}` });
+  }
+
+  if (method === 'GET' && pathname === '/api/admin/inquiries') {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const { rows } = await pool.query('SELECT * FROM contact_inquiries ORDER BY created_at DESC LIMIT 100');
+    return sendJson(req, res, 200, { inquiries: rows });
+  }
+
+  const adminInqMatch = pathname.match(/^\/api\/admin\/inquiries\/(\d+)$/);
+  if (method === 'PATCH' && adminInqMatch) {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const id = Number(adminInqMatch[1]);
+    const body = await readBody(req);
+    const nextStatus = ['new', 'in_progress', 'done'].includes(body.status) ? body.status : null;
+    const adminNote = body.adminNote !== undefined ? String(body.adminNote).slice(0, 500) : null;
+    const { rows } = await pool.query(
+      `UPDATE contact_inquiries
+       SET status = COALESCE($1, status),
+           admin_note = COALESCE($2, admin_note),
+           updated_at = NOW()
+       WHERE id = $3
+       RETURNING *`,
+      [nextStatus, adminNote, id]
+    );
+    if (!rows[0]) return sendJson(req, res, 404, { error: 'Pesan tidak ditemukan.' });
+    return sendJson(req, res, 200, { inquiry: rows[0] });
+  }
+
+  if (method === 'DELETE' && adminInqMatch) {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const id = Number(adminInqMatch[1]);
+    await pool.query('DELETE FROM contact_inquiries WHERE id = $1', [id]);
+    return sendJson(req, res, 200, { ok: true });
+  }
+
+  // Update product stock & sold-out toggle (Manager + Owner)
+  const stockMatch = pathname.match(/^\/api\/products\/(\d+)\/stock$/);
+  if (method === 'PATCH' && stockMatch) {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const pid = Number(stockMatch[1]);
+    const body = await readBody(req);
+    const stockQty =
+      body.stockQty === null || body.stockQty === '' ? null : Math.max(0, Math.floor(Number(body.stockQty)));
+    const isAvailable = typeof body.isAvailable === 'boolean' ? body.isAvailable : true;
+    const { rows } = await pool.query(
+      'UPDATE product_catalog SET stock_qty = $1, is_available = $2, updated_at = NOW() WHERE product_id = $3 RETURNING *',
+      [stockQty, isAvailable, pid]
+    );
+    if (!rows[0]) return sendJson(req, res, 404, { error: 'Produk tidak ditemukan.' });
+    broadcastSse('catalog-updated', { productId: pid });
+    return sendJson(req, res, 200, { product: rows[0] });
+  }
+
+  // Update product price & HPP (Owner ONLY)
+  const pricingMatch = pathname.match(/^\/api\/products\/(\d+)\/pricing$/);
+  if (method === 'PATCH' && pricingMatch) {
+    if (!requireRole(user, ['owner'], req, res)) return;
+    const pid = Number(pricingMatch[1]);
+    const body = await readBody(req);
+    const price = Math.max(0, Math.round(Number(body.price)));
+    const hpp = Math.max(0, Math.round(Number(body.hpp)));
+    if (!Number.isFinite(price) || !Number.isFinite(hpp)) {
+      return sendJson(req, res, 400, { error: 'Harga dan HPP harus berupa angka valid.' });
+    }
+    const { rows } = await pool.query(
+      'UPDATE product_catalog SET price = $1, hpp = $2, updated_at = NOW() WHERE product_id = $3 RETURNING *',
+      [price, hpp, pid]
+    );
+    if (!rows[0]) return sendJson(req, res, 404, { error: 'Produk tidak ditemukan.' });
+    broadcastSse('catalog-updated', { productId: pid });
+    return sendJson(req, res, 200, { product: rows[0] });
+  }
+
+  // Orders list & create (Kasir + Manager + Owner; branch-locked accounts strictly scoped)
+  if (method === 'GET' && pathname === '/api/orders') {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    const outletFilter = resolveUserOutlet(user, searchParams.get('outlet'), true);
+    const { rows: oRows } =
+      outletFilter === 'all'
+        ? await pool.query('SELECT * FROM orders ORDER BY created_at DESC LIMIT 250')
+        : await pool.query(
+            'SELECT * FROM orders WHERE outlet_slug = $1 ORDER BY created_at DESC LIMIT 250',
+            [outletFilter]
+          );
+    const orderIds = oRows.map((o) => o.id);
+    const itemsByOrder = new Map();
+    if (orderIds.length > 0) {
+      const { rows: iRows } = await pool.query(
+        'SELECT * FROM order_items WHERE order_id = ANY($1::text[]) ORDER BY id ASC',
+        [orderIds]
+      );
+      for (const it of iRows) {
+        if (!itemsByOrder.has(it.order_id)) itemsByOrder.set(it.order_id, []);
+        itemsByOrder.get(it.order_id).push(it);
+      }
+    }
+    const includeHpp = user.role === 'owner';
+    return sendJson(req, res, 200, {
+      orders: oRows.map((o) => formatOrderRow(o, itemsByOrder.get(o.id) || [], includeHpp)),
+    });
+  }
+
+  if (method === 'POST' && pathname === '/api/orders') {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    const body = await readBody(req);
+    const enforcedOutlet = resolveUserOutlet(user, body.outletSlug, false);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { orderRow, itemRows } = await createOrderTx(client, {
+        source: 'kasir',
+        outletSlug: enforcedOutlet,
+        openBill: Boolean(body.openBill),
+        tableNumber: body.tableNumber || '',
+        orderType: body.orderType,
+        customerName: body.customerName,
+        items: body.items,
+        discountInput: body.discount,
+        taxEnabled: body.taxEnabled,
+        payment: body.payment,
+        cashierUserId: user.id,
+      });
+      await client.query('COMMIT');
+      const formatted = formatOrderRow(orderRow, itemRows, user.role === 'owner');
+      broadcastSse('orders-updated', { orderId: formatted.id });
+      return sendJson(req, res, 201, { order: formatted });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  // Settle Open Bill or Unpaid Order (supports single method & Split Bill)
+  const orderSettleMatch = pathname.match(/^\/api\/orders\/([^/]+)\/settle$/);
+  if (method === 'POST' && orderSettleMatch) {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    const orderId = decodeURIComponent(orderSettleMatch[1]);
+    const body = await readBody(req);
+    const { rows: existing } = await pool.query('SELECT * FROM orders WHERE id = $1', [orderId]);
+    const cur = existing[0];
+    if (!cur) return sendJson(req, res, 404, { error: 'Pesanan tidak ditemukan.' });
+    if (!requireBranchMatch(user, cur.outlet_slug || 'blok-m', req, res)) return;
+    if (['voided', 'refunded'].includes(cur.status)) {
+      return sendJson(req, res, 409, { error: 'Pesanan yang sudah di-void tidak bisa dibayar.' });
+    }
+    const { payMethod, payMeta, payLabel } = validateAndFormatPayment(
+      { ...(body.payment || {}), paid: true },
+      cur.total,
+      cur.source
+    );
+    let shiftId = cur.shift_id;
+    if (!shiftId) {
+      const { rows: sRows } = await pool.query(
+        "SELECT id FROM shifts WHERE outlet_slug = $1 AND status = 'open' ORDER BY opened_at DESC LIMIT 1",
+        [cur.outlet_slug || 'blok-m']
+      );
+      shiftId = sRows[0]?.id || null;
+    }
+    const { rows: updated } = await pool.query(
+      `UPDATE orders
+       SET status = 'completed',
+           payment_method = $1,
+           payment_label = $2,
+           payment_paid = TRUE,
+           payment_meta = $3::jsonb,
+           shift_id = COALESCE(shift_id, $4),
+           updated_at = NOW()
+       WHERE id = $5
+       RETURNING *`,
+      [payMethod, payLabel, JSON.stringify(payMeta), shiftId, orderId]
+    );
+    const { rows: iRows } = await pool.query(
+      'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id ASC',
+      [orderId]
+    );
+    const formatted = formatOrderRow(updated[0], iRows, user.role === 'owner');
+    broadcastSse('orders-updated', { orderId, settled: true });
+    return sendJson(req, res, 200, { order: formatted });
+  }
+
+  // Void or Refund Order (Owner/Manager directly, OR Kasir with Manager/Owner PIN)
+  const orderVoidMatch = pathname.match(/^\/api\/orders\/([^/]+)\/void$/);
+  if (method === 'POST' && orderVoidMatch) {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    const orderId = decodeURIComponent(orderVoidMatch[1]);
+    const body = await readBody(req);
+    const nextStatus = body.type === 'refunded' ? 'refunded' : 'voided';
+    const reason = String(body.reason || '').trim().slice(0, 160);
+    if (!reason) {
+      return sendJson(req, res, 400, { error: 'Alasan void / refund wajib diisi.' });
+    }
+
+    let approverId = user.id;
+    if (user.role === 'kasir') {
+      const managerPin = String(body.managerPin || '').trim();
+      if (!managerPin) {
+        return sendJson(req, res, 403, { error: 'PIN Owner atau Kepala Cafe diperlukan untuk void/refund.' });
+      }
+      const { rows: managers } = await pool.query(
+        "SELECT id, pin_hash FROM users WHERE role IN ('manager', 'owner') AND active = TRUE"
+      );
+      const matched = managers.find((m) => verifyPin(managerPin, m.pin_hash));
+      if (!matched) {
+        return sendJson(req, res, 403, { error: 'PIN otorisasi Owner / Kepala Cafe salah.' });
+      }
+      approverId = matched.id;
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: existing } = await client.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
+      const cur = existing[0];
+      if (!cur) throw Object.assign(new Error('Pesanan tidak ditemukan.'), { status: 404 });
+      if (
+        (user.outlet_slug === 'blok-m' || user.outlet_slug === 'subud') &&
+        (cur.outlet_slug || 'blok-m') !== user.outlet_slug
+      ) {
+        throw Object.assign(new Error('Akses ditolak: pesanan milik cabang lain.'), { status: 403 });
+      }
+      if (['voided', 'refunded'].includes(cur.status)) {
+        throw Object.assign(new Error('Transaksi ini sudah dibatalkan sebelumnya.'), { status: 409 });
+      }
+      await client.query(
+        `UPDATE orders
+         SET status = $1, payment_paid = FALSE, void_reason = $2, voided_by = $3, voided_at = NOW(), updated_at = NOW()
+         WHERE id = $4`,
+        [nextStatus, reason, approverId, orderId]
+      );
+      // Restore limited portion stock if applicable
+      const { rows: items } = await client.query('SELECT product_id, qty FROM order_items WHERE order_id = $1', [orderId]);
+      for (const it of items) {
+        await client.query(
+          'UPDATE product_catalog SET stock_qty = stock_qty + $1, is_available = TRUE, updated_at = NOW() WHERE product_id = $2 AND stock_qty IS NOT NULL',
+          [it.qty, it.product_id]
+        );
+      }
+      await client.query('COMMIT');
+      broadcastSse('orders-updated', { orderId, status: nextStatus });
+      return sendJson(req, res, 200, { ok: true, status: nextStatus });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  // --- SHIFTS & CASH DRAWER (Buka / Tutup Shift, Kas Masuk/Keluar) ---
+  if (method === 'GET' && pathname === '/api/shifts/current') {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    const outlet = resolveUserOutlet(user, searchParams.get('outlet'), false);
+    const { rows } = await pool.query(
+      `SELECT s.*, u.display_name AS cashier_name
+       FROM shifts s
+       LEFT JOIN users u ON u.id = s.user_id
+       WHERE s.outlet_slug = $1 AND s.status = 'open'
+       ORDER BY s.opened_at DESC
+       LIMIT 1`,
+      [outlet]
+    );
+    if (!rows[0]) return sendJson(req, res, 200, { shift: null });
+    const summary = await computeShiftSummary(rows[0]);
+    return sendJson(req, res, 200, { shift: summary });
+  }
+
+  if (method === 'GET' && pathname === '/api/shifts') {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    const outletFilter = resolveUserOutlet(user, searchParams.get('outlet'), true);
+    const { rows } =
+      outletFilter === 'all'
+        ? await pool.query(
+            `SELECT s.*, u.display_name AS cashier_name
+             FROM shifts s
+             LEFT JOIN users u ON u.id = s.user_id
+             ORDER BY s.opened_at DESC
+             LIMIT 40`
+          )
+        : await pool.query(
+            `SELECT s.*, u.display_name AS cashier_name
+             FROM shifts s
+             LEFT JOIN users u ON u.id = s.user_id
+             WHERE s.outlet_slug = $1
+             ORDER BY s.opened_at DESC
+             LIMIT 40`,
+            [outletFilter]
+          );
+    const list = await Promise.all(rows.map((r) => computeShiftSummary(r)));
+    return sendJson(req, res, 200, { shifts: list });
+  }
+
+  if (method === 'POST' && pathname === '/api/shifts/open') {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    const body = await readBody(req);
+    const outlet = resolveUserOutlet(user, body.outletSlug, false);
+    const openingCash = Math.max(0, Math.round(Number(body.openingCash) || 0));
+    const notes = String(body.notes || '').trim().slice(0, 200);
+    const { rows: existing } = await pool.query(
+      "SELECT id FROM shifts WHERE outlet_slug = $1 AND status = 'open' LIMIT 1",
+      [outlet]
+    );
+    if (existing[0]) {
+      return sendJson(req, res, 409, { error: 'Masih ada shift aktif di outlet ini. Tutup shift terlebih dahulu.' });
+    }
+    const { rows } = await pool.query(
+      `INSERT INTO shifts (outlet_slug, user_id, opening_cash, notes)
+       VALUES ($1, $2, $3, $4)
+       RETURNING *`,
+      [outlet, user.id, openingCash, notes]
+    );
+    const summary = await computeShiftSummary({ ...rows[0], cashier_name: user.display_name });
+    broadcastSse('shift-updated', { shiftId: summary.id, outletSlug: outlet });
+    return sendJson(req, res, 201, { shift: summary });
+  }
+
+  const shiftCashMatch = pathname.match(/^\/api\/shifts\/(\d+)\/cash$/);
+  if (method === 'POST' && shiftCashMatch) {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    const shiftId = Number(shiftCashMatch[1]);
+    const body = await readBody(req);
+    const type = body.type === 'out' ? 'out' : 'in';
+    const amount = Math.round(Number(body.amount) || 0);
+    const note = String(body.note || '').trim().slice(0, 140);
+    if (amount <= 0 || !note) {
+      return sendJson(req, res, 400, { error: 'Nominal (> 0) dan keterangan kas wajib diisi.' });
+    }
+    const { rows: sRows } = await pool.query(
+      "SELECT s.*, u.display_name AS cashier_name FROM shifts s LEFT JOIN users u ON u.id = s.user_id WHERE s.id = $1 AND s.status = 'open'",
+      [shiftId]
+    );
+    if (!sRows[0]) return sendJson(req, res, 404, { error: 'Shift aktif tidak ditemukan.' });
+    if (!requireBranchMatch(user, sRows[0].outlet_slug || 'blok-m', req, res)) return;
+    await pool.query(
+      'INSERT INTO shift_cash_events (shift_id, type, amount, note, created_by) VALUES ($1,$2,$3,$4,$5)',
+      [shiftId, type, amount, note, user.id]
+    );
+    const summary = await computeShiftSummary(sRows[0]);
+    broadcastSse('shift-updated', { shiftId });
+    return sendJson(req, res, 201, { shift: summary });
+  }
+
+  const shiftCloseMatch = pathname.match(/^\/api\/shifts\/(\d+)\/close$/);
+  if (method === 'POST' && shiftCloseMatch) {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    const shiftId = Number(shiftCloseMatch[1]);
+    const body = await readBody(req);
+    const closingCash = Math.max(0, Math.round(Number(body.closingCash) || 0));
+    const notes = String(body.notes || '').trim().slice(0, 240);
+    const { rows: sRows } = await pool.query(
+      "SELECT s.*, u.display_name AS cashier_name FROM shifts s LEFT JOIN users u ON u.id = s.user_id WHERE s.id = $1 AND s.status = 'open'",
+      [shiftId]
+    );
+    if (!sRows[0]) return sendJson(req, res, 404, { error: 'Shift aktif tidak ditemukan.' });
+    if (!requireBranchMatch(user, sRows[0].outlet_slug || 'blok-m', req, res)) return;
+    const live = await computeShiftSummary(sRows[0]);
+    const cashDiff = closingCash - live.expectedCash;
+    const { rows: closed } = await pool.query(
+      `UPDATE shifts
+       SET status = 'closed',
+           expected_cash = $1,
+           closing_cash = $2,
+           cash_diff = $3,
+           notes = CASE WHEN $4 = '' THEN notes ELSE $4 END,
+           closed_at = NOW()
+       WHERE id = $5
+       RETURNING *`,
+      [live.expectedCash, closingCash, cashDiff, notes, shiftId]
+    );
+    const summary = await computeShiftSummary({ ...closed[0], cashier_name: sRows[0].cashier_name });
+    broadcastSse('shift-updated', { shiftId, closed: true });
+    return sendJson(req, res, 200, { shift: summary });
+  }
+
+  const orderStatusMatch = pathname.match(/^\/api\/orders\/([^/]+)\/status$/);
+  if (method === 'PATCH' && orderStatusMatch) {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    const orderId = decodeURIComponent(orderStatusMatch[1]);
+    const body = await readBody(req);
+    if (!['new', 'preparing', 'ready', 'completed'].includes(body.status)) {
+      return sendJson(req, res, 400, { error: 'Status tidak valid.' });
+    }
+    const { rows: found } = await pool.query('SELECT outlet_slug FROM orders WHERE id = $1', [orderId]);
+    if (!found[0]) return sendJson(req, res, 404, { error: 'Pesanan tidak ditemukan.' });
+    if (!requireBranchMatch(user, found[0].outlet_slug || 'blok-m', req, res)) return;
+    await pool.query(
+      'UPDATE orders SET status = $1, updated_at = NOW() WHERE id = $2',
+      [body.status, orderId]
+    );
+    broadcastSse('order-status-updated', { orderId, status: body.status });
+    return sendJson(req, res, 200, { ok: true, status: body.status });
+  }
+
+  const orderPayMatch = pathname.match(/^\/api\/orders\/([^/]+)\/pay$/);
+  if (method === 'PATCH' && orderPayMatch) {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    const orderId = decodeURIComponent(orderPayMatch[1]);
+    const { rows: found } = await pool.query(
+      'SELECT outlet_slug, payment_paid, customer_id, total FROM orders WHERE id = $1',
+      [orderId]
+    );
+    if (!found[0]) return sendJson(req, res, 404, { error: 'Pesanan tidak ditemukan.' });
+    if (!requireBranchMatch(user, found[0].outlet_slug || 'blok-m', req, res)) return;
+    await pool.query(
+      "UPDATE orders SET payment_paid = TRUE, payment_label = 'Tunai (Lunas di Kasir)', updated_at = NOW() WHERE id = $1",
+      [orderId]
+    );
+    if (!found[0].payment_paid && found[0].customer_id && Number(found[0].total) > 0) {
+      const earned = Math.max(1, Math.floor(Number(found[0].total) / 10000));
+      await pool.query('UPDATE customers SET points = points + $1 WHERE id = $2', [
+        earned,
+        found[0].customer_id,
+      ]);
+    }
+    broadcastSse('order-status-updated', { orderId, paid: true });
+    return sendJson(req, res, 200, { ok: true });
+  }
+
+  // --- TABLES (Manager + Owner) ---
+  if (method === 'POST' && pathname === '/api/tables') {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const body = await readBody(req);
+    const num = String(body.number || '').trim().slice(0, 10);
+    const area = String(body.area || 'Indoor').trim().slice(0, 20);
+    if (!num) return sendJson(req, res, 400, { error: 'Nomor meja wajib diisi.' });
+    await pool.query(
+      'INSERT INTO cafe_tables (table_number, area, active) VALUES ($1, $2, TRUE) ON CONFLICT (table_number) DO UPDATE SET area = EXCLUDED.area, active = TRUE',
+      [num, area]
+    );
+    broadcastSse('tables-updated');
+    return sendJson(req, res, 201, { ok: true });
+  }
+
+  const tableDelMatch = pathname.match(/^\/api\/tables\/([^/]+)$/);
+  if (method === 'DELETE' && tableDelMatch) {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const num = decodeURIComponent(tableDelMatch[1]);
+    await pool.query('DELETE FROM cafe_tables WHERE table_number = $1', [num]);
+    broadcastSse('tables-updated');
+    return sendJson(req, res, 200, { ok: true });
+  }
+
+  // --- INGREDIENTS & STOCK MOVEMENTS (Manager + Owner) ---
+  if (method === 'GET' && pathname === '/api/ingredients') {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const { rows: ingredients } = await pool.query('SELECT * FROM ingredients ORDER BY category ASC, name ASC');
+    const { rows: movements } = await pool.query(
+      `SELECT m.id, m.type, m.qty_delta, m.note, m.created_at, i.name AS ingredient_name, i.unit, u.display_name AS actor_name
+       FROM stock_movements m
+       JOIN ingredients i ON i.id = m.ingredient_id
+       LEFT JOIN users u ON u.id = m.created_by
+       ORDER BY m.created_at DESC
+       LIMIT 40`
+    );
+    return sendJson(req, res, 200, { ingredients, movements });
+  }
+
+  if (method === 'POST' && pathname === '/api/ingredients') {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const body = await readBody(req);
+    const name = String(body.name || '').trim().slice(0, 60);
+    const unit = String(body.unit || 'gram').trim().slice(0, 16);
+    const category = String(body.category || 'Bahan Baku').trim().slice(0, 30);
+    const stockQty = Math.max(0, Number(body.stockQty) || 0);
+    const minStock = Math.max(0, Number(body.minStock) || 0);
+    const unitCost = Math.max(0, Math.round(Number(body.unitCost) || 0));
+    if (!name) return sendJson(req, res, 400, { error: 'Nama bahan baku wajib diisi.' });
+    const sku = `ING-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const { rows } = await pool.query(
+      `INSERT INTO ingredients (sku, name, category, unit, stock_qty, min_stock, unit_cost)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [sku, name, category, unit, stockQty, minStock, unitCost]
+    );
+    return sendJson(req, res, 201, { ingredient: rows[0] });
+  }
+
+  const ingAdjustMatch = pathname.match(/^\/api\/ingredients\/(\d+)\/adjust$/);
+  if (method === 'POST' && ingAdjustMatch) {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const id = Number(ingAdjustMatch[1]);
+    const body = await readBody(req);
+    const type = ['in', 'out', 'waste'].includes(body.type) ? body.type : 'in';
+    const qty = Math.abs(Number(body.qty) || 0);
+    const note = String(body.note || '').trim().slice(0, 100);
+    if (qty <= 0) return sendJson(req, res, 400, { error: 'Jumlah perubahan harus lebih dari 0.' });
+    const delta = type === 'in' ? qty : -qty;
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        'UPDATE ingredients SET stock_qty = GREATEST(0, stock_qty + $1), updated_at = NOW() WHERE id = $2 RETURNING *',
+        [delta, id]
+      );
+      if (!rows[0]) {
+        throw Object.assign(new Error('Bahan baku tidak ditemukan.'), { status: 404 });
+      }
+      await client.query(
+        'INSERT INTO stock_movements (ingredient_id, type, qty_delta, note, created_by) VALUES ($1,$2,$3,$4,$5)',
+        [id, type, delta, note || (type === 'in' ? 'Stok masuk' : type === 'waste' ? 'Waste / rusak' : 'Pemakaian'), user.id]
+      );
+      await client.query('COMMIT');
+      broadcastSse('stock-updated');
+      return sendJson(req, res, 200, { ingredient: rows[0] });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  // --- OPERATIONAL EXPENSES (Manager can record, Owner can view/delete) ---
+  if (method === 'GET' && pathname === '/api/expenses') {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const outletFilter = normalizeOutletFilter(searchParams.get('outlet'));
+    const { rows } =
+      outletFilter === 'all'
+        ? await pool.query(
+            `SELECT e.*, u.display_name AS actor_name
+             FROM expenses e
+             LEFT JOIN users u ON u.id = e.created_by
+             ORDER BY e.expense_date DESC, e.created_at DESC
+             LIMIT 100`
+          )
+        : await pool.query(
+            `SELECT e.*, u.display_name AS actor_name
+             FROM expenses e
+             LEFT JOIN users u ON u.id = e.created_by
+             WHERE e.outlet_slug = $1
+             ORDER BY e.expense_date DESC, e.created_at DESC
+             LIMIT 100`,
+            [outletFilter]
+          );
+    return sendJson(req, res, 200, { expenses: rows });
+  }
+
+  if (method === 'POST' && pathname === '/api/expenses') {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const body = await readBody(req);
+    const outletSlug = normalizeOutletSlug(body.outletSlug);
+    const category = String(body.category || 'Lainnya').trim().slice(0, 40);
+    const description = String(body.description || '').trim().slice(0, 120);
+    const amount = Math.round(Number(body.amount) || 0);
+    const expenseDate = /^\d{4}-\d{2}-\d{2}$/.test(String(body.expenseDate || ''))
+      ? body.expenseDate
+      : new Date().toISOString().slice(0, 10);
+    if (!description || amount <= 0) {
+      return sendJson(req, res, 400, { error: 'Keterangan dan nominal biaya wajib diisi.' });
+    }
+    const { rows } = await pool.query(
+      'INSERT INTO expenses (outlet_slug, expense_date, category, description, amount, created_by) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *',
+      [outletSlug, expenseDate, category, description, amount, user.id]
+    );
+    return sendJson(req, res, 201, { expense: rows[0] });
+  }
+
+  const expDelMatch = pathname.match(/^\/api\/expenses\/(\d+)$/);
+  if (method === 'DELETE' && expDelMatch) {
+    if (!requireRole(user, ['owner'], req, res)) return;
+    await pool.query('DELETE FROM expenses WHERE id = $1', [Number(expDelMatch[1])]);
+    return sendJson(req, res, 200, { ok: true });
+  }
+
+  // --- OWNER PROFIT & LOSS REPORT (Power BI-grade P&L, Trends, Peak Hours, Mix & Multi-Outlet) ---
+  if (method === 'GET' && pathname === '/api/reports/profit') {
+    if (!requireRole(user, ['owner'], req, res)) return;
+    const range = searchParams.get('range') || 'today';
+    const outletFilter = normalizeOutletFilter(searchParams.get('outlet'));
+    const orderFilter = getDateRangeFilter(range);
+    const expFilter = getExpenseRangeFilter(range);
+    const outletParams = outletFilter === 'all' ? [] : [outletFilter];
+    const outletSql = outletFilter === 'all' ? '' : ' AND outlet_slug = $1';
+    const outletSqlPrefixed = outletFilter === 'all' ? '' : ' AND o.outlet_slug = $1';
+
+    // Previous period filter for Power BI period-over-period delta badges
+    let prevOrderFilter = null;
+    let prevExpFilter = null;
+    if (range === 'today') {
+      prevOrderFilter =
+        "created_at >= (date_trunc('day', NOW() AT TIME ZONE 'Asia/Jakarta') - INTERVAL '1 day') AT TIME ZONE 'Asia/Jakarta' AND created_at < date_trunc('day', NOW() AT TIME ZONE 'Asia/Jakarta') AT TIME ZONE 'Asia/Jakarta'";
+      prevExpFilter = "expense_date = ((NOW() AT TIME ZONE 'Asia/Jakarta')::date - INTERVAL '1 day')";
+    } else if (range === '7d') {
+      prevOrderFilter =
+        "created_at >= NOW() - INTERVAL '14 days' AND created_at < NOW() - INTERVAL '7 days'";
+      prevExpFilter =
+        "expense_date >= ((NOW() AT TIME ZONE 'Asia/Jakarta')::date - INTERVAL '13 days') AND expense_date < ((NOW() AT TIME ZONE 'Asia/Jakarta')::date - INTERVAL '6 days')";
+    } else if (range === '30d') {
+      prevOrderFilter =
+        "created_at >= NOW() - INTERVAL '60 days' AND created_at < NOW() - INTERVAL '30 days'";
+      prevExpFilter =
+        "expense_date >= ((NOW() AT TIME ZONE 'Asia/Jakarta')::date - INTERVAL '59 days') AND expense_date < ((NOW() AT TIME ZONE 'Asia/Jakarta')::date - INTERVAL '29 days')";
+    }
+
+    const [
+      ordersRes,
+      expRowsRes,
+      topMenusRes,
+      categoryMixRes,
+      byOutletOrdersRes,
+      byOutletExpRes,
+      prevOrdersRes,
+      prevExpRes,
+    ] = await Promise.all([
+      pool.query(
+        `SELECT status, outlet_slug, subtotal, discount, tax, total, total_hpp, payment_method, payment_paid, payment_meta,
+                to_char(created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD') AS jkt_day,
+                EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Jakarta')::int AS jkt_hour
+         FROM orders
+         WHERE ${orderFilter}${outletSql}
+         ORDER BY created_at ASC`,
+        outletParams
+      ),
+      pool.query(
+        `SELECT category, outlet_slug, amount, to_char(expense_date, 'YYYY-MM-DD') AS exp_day
+         FROM expenses
+         WHERE ${expFilter}${outletSql}`,
+        outletParams
+      ),
+      pool.query(
+        `SELECT
+           oi.product_name AS name,
+           SUM(oi.qty)::int AS qty_sold,
+           SUM(oi.qty * oi.unit_price)::bigint AS revenue,
+           SUM(oi.qty * oi.unit_hpp)::bigint AS hpp,
+           SUM(oi.qty * (oi.unit_price - oi.unit_hpp))::bigint AS gross_profit
+         FROM order_items oi
+         JOIN orders o ON o.id = oi.order_id
+         WHERE o.payment_paid = TRUE
+           AND o.status NOT IN ('voided', 'refunded', 'open_bill')
+           AND ${orderFilter.replace(/created_at/g, 'o.created_at')}${outletSqlPrefixed}
+         GROUP BY oi.product_name
+         ORDER BY gross_profit DESC
+         LIMIT 10`,
+        outletParams
+      ),
+      pool.query(
+        `SELECT
+           COALESCE(pc.category_slug, 'coffee') AS category_slug,
+           SUM(oi.qty)::int AS qty_sold,
+           SUM(oi.qty * oi.unit_price)::bigint AS revenue,
+           SUM(oi.qty * oi.unit_hpp)::bigint AS hpp,
+           SUM(oi.qty * (oi.unit_price - oi.unit_hpp))::bigint AS gross_profit
+         FROM order_items oi
+         JOIN orders o ON o.id = oi.order_id
+         LEFT JOIN product_catalog pc ON pc.product_id = oi.product_id
+         WHERE o.payment_paid = TRUE
+           AND o.status NOT IN ('voided', 'refunded', 'open_bill')
+           AND ${orderFilter.replace(/created_at/g, 'o.created_at')}${outletSqlPrefixed}
+         GROUP BY COALESCE(pc.category_slug, 'coffee')
+         ORDER BY revenue DESC`,
+        outletParams
+      ),
+      pool.query(
+        `SELECT
+           outlet_slug,
+           COUNT(*)::int AS paid_orders,
+           COALESCE(SUM(subtotal - discount), 0)::bigint AS net_sales,
+           COALESCE(SUM(total_hpp), 0)::bigint AS total_hpp,
+           COALESCE(SUM(total), 0)::bigint AS total_collected
+         FROM orders
+         WHERE payment_paid = TRUE
+           AND status NOT IN ('voided', 'refunded', 'open_bill')
+           AND ${orderFilter}
+         GROUP BY outlet_slug`
+      ),
+      pool.query(
+        `SELECT outlet_slug, COALESCE(SUM(amount), 0)::bigint AS total_expenses
+         FROM expenses
+         WHERE ${expFilter}
+         GROUP BY outlet_slug`
+      ),
+      prevOrderFilter
+        ? pool.query(
+            `SELECT
+               COUNT(*)::int AS paid_orders,
+               COALESCE(SUM(subtotal - discount), 0)::bigint AS net_sales,
+               COALESCE(SUM(total_hpp), 0)::bigint AS total_hpp
+             FROM orders
+             WHERE payment_paid = TRUE
+               AND status NOT IN ('voided', 'refunded', 'open_bill')
+               AND ${prevOrderFilter}${outletSql}`,
+            outletParams
+          )
+        : Promise.resolve({ rows: [] }),
+      prevExpFilter
+        ? pool.query(
+            `SELECT COALESCE(SUM(amount), 0)::bigint AS total_expenses FROM expenses WHERE ${prevExpFilter}${outletSql}`,
+            outletParams
+          )
+        : Promise.resolve({ rows: [] }),
+    ]);
+
+    const paidOrders = ordersRes.rows.filter(
+      (o) => o.payment_paid && !['voided', 'refunded', 'open_bill'].includes(o.status)
+    );
+    const voidOrders = ordersRes.rows.filter((o) => ['voided', 'refunded'].includes(o.status));
+    const grossSales = paidOrders.reduce((acc, o) => acc + Number(o.subtotal || 0), 0);
+    const totalDiscount = paidOrders.reduce((acc, o) => acc + Number(o.discount || 0), 0);
+    const netSales = grossSales - totalDiscount;
+    const totalTax = paidOrders.reduce((acc, o) => acc + Number(o.tax || 0), 0);
+    const totalCollected = paidOrders.reduce((acc, o) => acc + Number(o.total || 0), 0);
+    const totalHpp = paidOrders.reduce((acc, o) => acc + Number(o.total_hpp || 0), 0);
+    const grossProfit = netSales - totalHpp;
+    const totalExpenses = expRowsRes.rows.reduce((acc, e) => acc + Number(e.amount || 0), 0);
+    const netProfit = grossProfit - totalExpenses;
+    const grossMarginPct = netSales > 0 ? Number(((grossProfit / netSales) * 100).toFixed(1)) : 0;
+    const netMarginPct = netSales > 0 ? Number(((netProfit / netSales) * 100).toFixed(1)) : 0;
+    const avgOrderValue = paidOrders.length > 0 ? Math.round(netSales / paidOrders.length) : 0;
+    const cogsRatioPct = netSales > 0 ? Number(((totalHpp / netSales) * 100).toFixed(1)) : 0;
+    const expenseRatioPct = netSales > 0 ? Number(((totalExpenses / netSales) * 100).toFixed(1)) : 0;
+    const breakEvenPct =
+      totalExpenses > 0 ? Math.round((grossProfit / totalExpenses) * 100) : grossProfit > 0 ? 100 : 0;
+    const paymentBreakdown = accumulatePaymentBreakdown(paidOrders);
+
+    // Build timeSeries (hourly for 'today', daily for '7d'/'30d'/'all')
+    const shortDayLabel = (isoDay) => {
+      const parts = String(isoDay).split('-');
+      if (parts.length !== 3) return isoDay;
+      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+      return `${Number(parts[2])} ${months[Number(parts[1]) - 1] || parts[1]}`;
+    };
+
+    const timeMap = new Map();
+    if (range === 'today') {
+      for (let h = 7; h <= 23; h += 1) {
+        const key = String(h).padStart(2, '0');
+        timeMap.set(key, {
+          key,
+          label: `${key}:00`,
+          netSales: 0,
+          totalHpp: 0,
+          grossProfit: 0,
+          expenses: 0,
+          netProfit: 0,
+          orders: 0,
+        });
+      }
+      for (const o of paidOrders) {
+        const h = Math.max(7, Math.min(23, Number(o.jkt_hour) || 7));
+        const key = String(h).padStart(2, '0');
+        const b = timeMap.get(key);
+        const ns = Number(o.subtotal || 0) - Number(o.discount || 0);
+        const hpp = Number(o.total_hpp || 0);
+        b.netSales += ns;
+        b.totalHpp += hpp;
+        b.grossProfit += ns - hpp;
+        b.orders += 1;
+      }
+      // Spread today's daily expense smoothly on the latest active/closing bucket or evenly so netProfit reflects cost
+      const activeBuckets = [...timeMap.values()].filter((b) => b.orders > 0);
+      if (totalExpenses > 0 && activeBuckets.length > 0) {
+        const perBucket = Math.round(totalExpenses / activeBuckets.length);
+        for (const b of activeBuckets) b.expenses += perBucket;
+      }
+      for (const b of timeMap.values()) b.netProfit = b.grossProfit - b.expenses;
+    } else {
+      const daysBack = range === '7d' ? 7 : range === '30d' ? 30 : 0;
+      if (daysBack > 0) {
+        const nowJkt = new Date(Date.now() + 7 * 3600 * 1000);
+        for (let i = daysBack - 1; i >= 0; i -= 1) {
+          const d = new Date(nowJkt.getTime() - i * 86400000);
+          const key = d.toISOString().slice(0, 10);
+          timeMap.set(key, {
+            key,
+            label: shortDayLabel(key),
+            netSales: 0,
+            totalHpp: 0,
+            grossProfit: 0,
+            expenses: 0,
+            netProfit: 0,
+            orders: 0,
+          });
+        }
+      }
+      const ensureDay = (key) => {
+        if (!timeMap.has(key)) {
+          timeMap.set(key, {
+            key,
+            label: shortDayLabel(key),
+            netSales: 0,
+            totalHpp: 0,
+            grossProfit: 0,
+            expenses: 0,
+            netProfit: 0,
+            orders: 0,
+          });
+        }
+        return timeMap.get(key);
+      };
+      for (const o of paidOrders) {
+        const b = ensureDay(o.jkt_day);
+        const ns = Number(o.subtotal || 0) - Number(o.discount || 0);
+        const hpp = Number(o.total_hpp || 0);
+        b.netSales += ns;
+        b.totalHpp += hpp;
+        b.grossProfit += ns - hpp;
+        b.orders += 1;
+      }
+      for (const e of expRowsRes.rows) {
+        const b = ensureDay(e.exp_day);
+        b.expenses += Number(e.amount || 0);
+      }
+      for (const b of timeMap.values()) b.netProfit = b.grossProfit - b.expenses;
+    }
+
+    const timeSeries = [...timeMap.values()].sort((a, b) => a.key.localeCompare(b.key));
+
+    // Peak Hours (07:00 - 23:00 WIB)
+    const hourBuckets = Array.from({ length: 17 }, (_, idx) => {
+      const h = idx + 7;
+      return { hour: h, label: `${String(h).padStart(2, '0')}:00`, orders: 0, netSales: 0 };
+    });
+    for (const o of paidOrders) {
+      const h = Number(o.jkt_hour);
+      if (h >= 7 && h <= 23) {
+        const b = hourBuckets[h - 7];
+        b.orders += 1;
+        b.netSales += Number(o.subtotal || 0) - Number(o.discount || 0);
+      }
+    }
+
+    // Expense breakdown by category
+    const expCatMap = new Map();
+    for (const e of expRowsRes.rows) {
+      const cat = e.category || 'Lainnya';
+      expCatMap.set(cat, (expCatMap.get(cat) || 0) + Number(e.amount || 0));
+    }
+    const expenseBreakdown = [...expCatMap.entries()]
+      .map(([category, amount]) => ({ category, amount }))
+      .sort((a, b) => b.amount - a.amount);
+
+    // By-outlet complete P&L (with expenses & netProfit)
+    const expByOutletMap = new Map(
+      byOutletExpRes.rows.map((r) => [r.outlet_slug, Number(r.total_expenses || 0)])
+    );
+    const byOutletMap = new Map(byOutletOrdersRes.rows.map((r) => [r.outlet_slug, r]));
+    const outletSlugs = [...new Set(['blok-m', 'subud', ...byOutletMap.keys(), ...expByOutletMap.keys()])];
+    const byOutlet = outletSlugs.map((slug) => {
+      const row = byOutletMap.get(slug);
+      const oNet = Number(row?.net_sales || 0);
+      const oHpp = Number(row?.total_hpp || 0);
+      const oGross = oNet - oHpp;
+      const oExp = expByOutletMap.get(slug) || 0;
+      return {
+        outletSlug: slug,
+        paidOrders: Number(row?.paid_orders || 0),
+        netSales: oNet,
+        totalHpp: oHpp,
+        grossProfit: oGross,
+        expenses: oExp,
+        netProfit: oGross - oExp,
+        totalCollected: Number(row?.total_collected || 0),
+      };
+    });
+
+    // Period-over-period comparison
+    let prevPeriod = null;
+    if (prevOrdersRes.rows[0]) {
+      const pNetSales = Number(prevOrdersRes.rows[0].net_sales || 0);
+      const pHpp = Number(prevOrdersRes.rows[0].total_hpp || 0);
+      const pGross = pNetSales - pHpp;
+      const pExp = Number(prevExpRes.rows[0]?.total_expenses || 0);
+      prevPeriod = {
+        paidOrders: Number(prevOrdersRes.rows[0].paid_orders || 0),
+        netSales: pNetSales,
+        grossProfit: pGross,
+        netProfit: pGross - pExp,
+      };
+    }
+
+    return sendJson(req, res, 200, {
+      range,
+      outlet: outletFilter,
+      paidOrders: paidOrders.length,
+      voidCount: voidOrders.length,
+      voidAmount: voidOrders.reduce((acc, o) => acc + Number(o.total || 0), 0),
+      grossSales,
+      totalDiscount,
+      netSales,
+      totalTax,
+      totalCollected,
+      totalHpp,
+      grossProfit,
+      grossMarginPct,
+      totalExpenses,
+      netProfit,
+      netMarginPct,
+      avgOrderValue,
+      cogsRatioPct,
+      expenseRatioPct,
+      breakEvenPct,
+      prevPeriod,
+      paymentBreakdown,
+      timeSeries,
+      hourlySales: hourBuckets,
+      categoryMix: categoryMixRes.rows.map((c) => ({
+        categorySlug: c.category_slug,
+        qtySold: c.qty_sold,
+        revenue: Number(c.revenue),
+        hpp: Number(c.hpp),
+        grossProfit: Number(c.gross_profit),
+      })),
+      expenseBreakdown,
+      byOutlet,
+      topMenus: topMenusRes.rows.map((m) => ({
+        name: m.name,
+        qtySold: m.qty_sold,
+        revenue: Number(m.revenue),
+        hpp: Number(m.hpp),
+        grossProfit: Number(m.gross_profit),
+      })),
+    });
+  }
+
+  // --- OWNER STAFF / ROLE MANAGEMENT ---
+  if (method === 'GET' && pathname === '/api/users') {
+    if (!requireRole(user, ['owner'], req, res)) return;
+    const { rows } = await pool.query(
+      'SELECT id, username, display_name, role, outlet_slug, active, created_at FROM users ORDER BY id ASC'
+    );
+    return sendJson(req, res, 200, { users: rows });
+  }
+
+  if (method === 'POST' && pathname === '/api/users') {
+    if (!requireRole(user, ['owner'], req, res)) return;
+    const body = await readBody(req);
+    const username = String(body.username || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+    const displayName = String(body.displayName || '').trim().slice(0, 50);
+    const role = ['kasir', 'manager', 'owner'].includes(body.role) ? body.role : 'kasir';
+    const rawOutlet = String(body.outletSlug || '').trim().toLowerCase();
+    // Kasir accounts are strictly locked to a specific branch (blok-m or subud)
+    const outletSlug =
+      role === 'kasir'
+        ? rawOutlet === 'subud'
+          ? 'subud'
+          : 'blok-m'
+        : ['all', 'blok-m', 'subud'].includes(rawOutlet)
+          ? rawOutlet
+          : 'all';
+    const pin = String(body.pin || '').trim();
+    if (!username || !displayName || !/^\d{4,6}$/.test(pin)) {
+      return sendJson(req, res, 400, { error: 'Username, nama, dan PIN 4–6 digit wajib diisi.' });
+    }
+    const { rows } = await pool.query(
+      'INSERT INTO users (username, display_name, role, outlet_slug, pin_hash) VALUES ($1,$2,$3,$4,$5) RETURNING id, username, display_name, role, outlet_slug, active, created_at',
+      [username, displayName, role, outletSlug, hashPin(pin)]
+    );
+    return sendJson(req, res, 201, { user: rows[0] });
+  }
+
+  const userPatchMatch = pathname.match(/^\/api\/users\/(\d+)$/);
+  if (method === 'PATCH' && userPatchMatch) {
+    if (!requireRole(user, ['owner'], req, res)) return;
+    const targetId = Number(userPatchMatch[1]);
+    const body = await readBody(req);
+    if (body.active === false && targetId === user.id) {
+      return sendJson(req, res, 400, { error: 'Tidak dapat menonaktifkan akun Anda sendiri.' });
+    }
+    if (body.outletSlug !== undefined) {
+      const { rows: targetRows } = await pool.query('SELECT role FROM users WHERE id = $1', [targetId]);
+      const targetRole = targetRows[0]?.role;
+      const rawOutlet = String(body.outletSlug || '').trim().toLowerCase();
+      const nextOutlet =
+        targetRole === 'kasir'
+          ? rawOutlet === 'subud'
+            ? 'subud'
+            : 'blok-m'
+          : ['all', 'blok-m', 'subud'].includes(rawOutlet)
+            ? rawOutlet
+            : 'all';
+      await pool.query('UPDATE users SET outlet_slug = $1 WHERE id = $2', [nextOutlet, targetId]);
+    }
+    if (body.pin) {
+      const pin = String(body.pin).trim();
+      if (!/^\d{4,6}$/.test(pin)) {
+        return sendJson(req, res, 400, { error: 'PIN baru harus 4–6 digit angka.' });
+      }
+      await pool.query('UPDATE users SET pin_hash = $1 WHERE id = $2', [hashPin(pin), targetId]);
+    }
+    if (typeof body.active === 'boolean') {
+      await pool.query('UPDATE users SET active = $1 WHERE id = $2', [body.active, targetId]);
+      if (!body.active) {
+        await pool.query('DELETE FROM sessions WHERE user_id = $1', [targetId]);
+      }
+    }
+    const { rows } = await pool.query(
+      'SELECT id, username, display_name, role, outlet_slug, active, created_at FROM users WHERE id = $1',
+      [targetId]
+    );
+    return sendJson(req, res, 200, { user: rows[0] });
+  }
+
+  return sendJson(req, res, 404, { error: 'Endpoint tidak ditemukan.' });
+}
+
+export async function handleApiRequest(req, res) {
+  try {
+    await ensureSchemaReady();
+    await handleRequest(req, res);
+  } catch (err) {
+    const status = err?.status || (err?.code === '23505' ? 409 : 500);
+    const message =
+      err?.code === '23505'
+        ? 'Data sudah ada (duplikat).'
+        : status >= 500
+          ? 'Terjadi kesalahan pada server database.'
+          : err.message;
+    if (status >= 500) console.error('[Semampire POS API]', err);
+    if (!res.headersSent) sendJson(req, res, status, { error: message });
+  }
+}
+
+async function start() {
+  const server = http.createServer(handleApiRequest);
+  try {
+    await ensureSchemaAndSeed();
+    server.listen(PORT, () => {
+      console.log(`Semampire POS API listening on http://localhost:${PORT} (PostgreSQL connected)`);
+    });
+  } catch (err) {
+    console.error('[Semampire POS API] Gagal konek ke PostgreSQL:', err.message);
+    console.error('Pastikan DATABASE_URL benar atau container Docker jalan: docker compose up -d');
+    process.exit(1);
+  }
+}
+
+const isDirectEntry =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectEntry) {
+  start();
+}

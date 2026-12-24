@@ -1,0 +1,2337 @@
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import '../styles/pos.css';
+import '../styles/admin.css';
+import {
+  IconBookOpen,
+  IconCheck,
+  IconClose,
+  IconCoffee,
+  IconDownload,
+  IconEdit,
+  IconExternalLink,
+  IconInbox,
+  IconLayout,
+  IconLogOut,
+  IconMapPin,
+  IconPackage,
+  IconPlus,
+  IconQrCode,
+  IconReceipt,
+  IconRefresh,
+  IconSearch,
+  IconTrash,
+  IconTrendingUp,
+  IconUpload,
+  IconUsersOutline,
+} from '../components/Icons';
+import { usePageTitle } from '../components/Layout';
+import {
+  PosInventoryView,
+  PosLoginGate,
+  PosProfitView,
+  PosShiftView,
+  PosUsersView,
+  PosVoidDialog,
+  ROLE_LABELS,
+} from '../components/PosBackoffice';
+import { ProductThumb } from '../components/ProductThumb';
+import { QrCodeSvg } from '../components/QrCodeSvg';
+import { useCms } from '../context/CmsContext';
+import { siteConfig } from '../data/site';
+import { downloadCsv, OUTLET_LABELS, OUTLETS } from '../utils/modifiers';
+import {
+  buildTableOrderUrl,
+  CATEGORY_LABELS,
+  formatIDR,
+  ORDER_STATUS_META,
+} from '../utils/pos';
+import { posApi } from '../utils/posApi';
+import { buildQrSvgString } from '../utils/qr';
+
+const INQUIRY_STATUS_LABELS = {
+  new: 'Baru',
+  in_progress: 'Diproses',
+  done: 'Selesai',
+};
+
+const EMPTY_PRODUCT_FORM = {
+  productId: null,
+  name: '',
+  categorySlug: 'coffee',
+  price: 30000,
+  hpp: 12000,
+  stockQty: '',
+  isAvailable: true,
+  description: '',
+  imageUrl: '/images/menu-kopi-susu.jpg',
+};
+
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function formatDateTime(iso) {
+  try {
+    return new Intl.DateTimeFormat('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(new Date(iso));
+  } catch {
+    return iso || '';
+  }
+}
+
+const TAB_META = {
+  inbox: { label: 'Inbox & Ringkasan', group: 'Operasional' },
+  orders: { label: 'Transaksi & Antrean', group: 'Manajemen Kasir & POS' },
+  shifts: { label: 'Shift & Kas Laci', group: 'Manajemen Kasir & POS' },
+  profit: { label: 'Grafik BI & Laba Rugi', group: 'Manajemen Kasir & POS' },
+  inventory: { label: 'Stok Bahan & Porsi', group: 'Manajemen Kasir & POS' },
+  tables: { label: 'QR Meja', group: 'Manajemen Kasir & POS' },
+  staff: { label: 'Akun Staf & Kasir', group: 'Manajemen Kasir & POS' },
+  landing: { label: 'Konten Landing Page', group: 'Manajemen Konten' },
+  menu: { label: 'Menu & Foto', group: 'Manajemen Konten' },
+  outlets: { label: 'Lokasi & Jam Buka', group: 'Manajemen Konten' },
+  journal: { label: 'Journal & Cerita', group: 'Manajemen Konten' },
+};
+
+export function AdminPage() {
+  usePageTitle('Admin Studio');
+  const navigate = useNavigate();
+  const prefersReduced = useReducedMotion();
+  const { refreshCms } = useCms();
+
+  const [authChecked, setAuthChecked] = useState(false);
+  const [currentUser, setCurrentUser] = useState(null);
+  const [dbError, setDbError] = useState('');
+
+  const [activeTab, setActiveTab] = useState('inbox');
+  const [loading, setLoading] = useState(false);
+  const [toast, setToast] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [uploadingKey, setUploadingKey] = useState('');
+
+  const [stats, setStats] = useState(null);
+  const [landingDraft, setLandingDraft] = useState(null);
+  const [outletsDraft, setOutletsDraft] = useState([]);
+  const [journalDraft, setJournalDraft] = useState([]);
+  const [productsList, setProductsList] = useState([]);
+  const [inquiries, setInquiries] = useState([]);
+  const [orders, setOrders] = useState([]);
+  const [tables, setTables] = useState([]);
+
+  // Filters, QR Meja & modal state
+  const [inqFilter, setInqFilter] = useState('all');
+  const [orderFilter, setOrderFilter] = useState('all');
+  const [orderOutletFilter, setOrderOutletFilter] = useState('all');
+  const [voidTargetOrder, setVoidTargetOrder] = useState(null);
+  const [openShiftsCount, setOpenShiftsCount] = useState(0);
+  const [qrBaseOrigin, setQrBaseOrigin] = useState(() =>
+    typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5173'
+  );
+  const [newTableNo, setNewTableNo] = useState('');
+  const [newTableArea, setNewTableArea] = useState('Blok M Slow Bar');
+  const [menuQuery, setMenuQuery] = useState('');
+  const [menuCat, setMenuCat] = useState('all');
+  const [productModalOpen, setProductModalOpen] = useState(false);
+  const [productForm, setProductForm] = useState(EMPTY_PRODUCT_FORM);
+  const productDialogRef = useRef(null);
+
+  const showToast = useCallback((msg) => {
+    setErrorMsg('');
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? '' : cur)), 3200);
+  }, []);
+
+  const checkHealthAndSession = useCallback(async () => {
+    try {
+      await posApi.health();
+      setDbError('');
+      const { user } = await posApi.me();
+      setCurrentUser(user || null);
+    } catch {
+      setDbError('Database PostgreSQL Docker / server API belum aktif.');
+      setCurrentUser(null);
+    } finally {
+      setAuthChecked(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    checkHealthAndSession();
+  }, [checkHealthAndSession]);
+
+  const canAccessAdmin = currentUser?.role === 'owner' || currentUser?.role === 'manager';
+  const isOwner = currentUser?.role === 'owner';
+
+  const loadAdminData = useCallback(async () => {
+    if (!canAccessAdmin) return;
+    setLoading(true);
+    setErrorMsg('');
+    try {
+      const [data, ordersRes, tablesRes, shiftsRes] = await Promise.all([
+        posApi.getAdminOverview(),
+        posApi.getOrders('all'),
+        posApi.publicTables(),
+        posApi.getShifts('all'),
+      ]);
+      setStats(data.stats);
+      setLandingDraft(data.landing);
+      setOutletsDraft(Array.isArray(data.outlets) ? data.outlets : []);
+      setJournalDraft(Array.isArray(data.journal) ? data.journal : []);
+      setProductsList(Array.isArray(data.products) ? data.products : []);
+      setInquiries(Array.isArray(data.inquiries) ? data.inquiries : []);
+      setOrders(Array.isArray(ordersRes.orders) ? ordersRes.orders : []);
+      setTables(Array.isArray(tablesRes.tables) ? tablesRes.tables : []);
+      setOpenShiftsCount(
+        (shiftsRes.shifts || []).filter((s) => s.status === 'open').length
+      );
+    } catch (err) {
+      setErrorMsg(err.message || 'Gagal memuat data admin.');
+    } finally {
+      setLoading(false);
+    }
+  }, [canAccessAdmin]);
+
+  useEffect(() => {
+    if (canAccessAdmin) loadAdminData();
+  }, [canAccessAdmin, loadAdminData]);
+
+  // Real-time SSE sync for cashier orders, table orders, and contact inquiries
+  useEffect(() => {
+    if (!canAccessAdmin) return undefined;
+    return posApi.subscribeEvents(() => {
+      loadAdminData();
+    });
+  }, [canAccessAdmin, loadAdminData]);
+
+  // Prevent non-owner from staying on owner-only tabs when switching accounts
+  useEffect(() => {
+    if (!isOwner && (activeTab === 'profit' || activeTab === 'staff')) {
+      setActiveTab('inbox');
+    }
+  }, [isOwner, activeTab]);
+
+  useEffect(() => {
+    const dlg = productDialogRef.current;
+    if (!dlg) return;
+    if (productModalOpen && !dlg.open) dlg.showModal();
+    else if (!productModalOpen && dlg.open) dlg.close();
+  }, [productModalOpen]);
+
+  // Light-dismiss fallback for browsers without native <dialog closedby="any"> (e.g. Safari)
+  useEffect(() => {
+    const dlg = productDialogRef.current;
+    if (!dlg || 'closedBy' in HTMLDialogElement.prototype) return undefined;
+    let pressedOutside = false;
+    const isOutside = (e) => {
+      const r = dlg.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    const onDown = (e) => {
+      pressedOutside = isOutside(e);
+    };
+    const onUp = (e) => {
+      if (pressedOutside && isOutside(e)) dlg.close();
+    };
+    dlg.addEventListener('pointerdown', onDown);
+    dlg.addEventListener('pointerup', onUp);
+    return () => {
+      dlg.removeEventListener('pointerdown', onDown);
+      dlg.removeEventListener('pointerup', onUp);
+    };
+  }, [authChecked, currentUser]);
+
+  const handleLogout = async () => {
+    try {
+      await posApi.logout();
+    } catch {
+      // ignore
+    }
+    setCurrentUser(null);
+  };
+
+  const handleUploadFile = async (file, key, onUrl) => {
+    if (!file) return;
+    setUploadingKey(key);
+    setErrorMsg('');
+    try {
+      const dataUrl = await fileToDataUrl(file);
+      const { url } = await posApi.uploadAdminImage(dataUrl, file.name);
+      onUrl(url);
+      showToast('Foto berhasil diupload.');
+    } catch (err) {
+      setErrorMsg(err.message || 'Gagal upload gambar (pastikan JPG/PNG/WebP maks 5 MB).');
+    } finally {
+      setUploadingKey('');
+    }
+  };
+
+  // --- Save handlers ---
+  const handleSaveLanding = async (e) => {
+    e.preventDefault();
+    if (!landingDraft) return;
+    setSaving(true);
+    setErrorMsg('');
+    try {
+      await posApi.saveAdminSetting('landing', landingDraft);
+      await refreshCms();
+      showToast('Konten Landing Page berhasil dipublikasikan!');
+    } catch (err) {
+      setErrorMsg(err.message || 'Gagal menyimpan Landing Page.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveOutlets = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    setErrorMsg('');
+    try {
+      await posApi.saveAdminSetting('outlets', outletsDraft);
+      await refreshCms();
+      await loadAdminData();
+      showToast('Data Lokasi & Jam Buka berhasil diperbarui!');
+    } catch (err) {
+      setErrorMsg(err.message || 'Gagal menyimpan Lokasi.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveJournal = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    setErrorMsg('');
+    try {
+      await posApi.saveAdminSetting('journal', journalDraft);
+      await refreshCms();
+      await loadAdminData();
+      showToast('Daftar Journal / Cerita berhasil diperbarui!');
+    } catch (err) {
+      setErrorMsg(err.message || 'Gagal menyimpan Journal.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openCreateProduct = () => {
+    setProductForm(EMPTY_PRODUCT_FORM);
+    setProductModalOpen(true);
+  };
+
+  const openEditProduct = (p) => {
+    setProductForm({
+      productId: p.product_id,
+      name: p.name || '',
+      categorySlug: p.category_slug || 'coffee',
+      price: p.price || 0,
+      hpp: p.hpp ?? Math.round((p.price || 0) * 0.4),
+      stockQty: p.stock_qty === null || p.stock_qty === undefined ? '' : String(p.stock_qty),
+      isAvailable: p.is_available !== false,
+      description: p.description || '',
+      imageUrl: p.image_url || '/images/menu-kopi-susu.jpg',
+    });
+    setProductModalOpen(true);
+  };
+
+  const handleSaveProduct = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    setErrorMsg('');
+    try {
+      const payload = {
+        name: productForm.name.trim(),
+        categorySlug: productForm.categorySlug,
+        price: Number(productForm.price),
+        hpp: isOwner ? Number(productForm.hpp) : undefined,
+        stockQty: productForm.stockQty === '' ? null : Number(productForm.stockQty),
+        isAvailable: productForm.isAvailable,
+        description: productForm.description.trim(),
+        imageUrl: productForm.imageUrl.trim() || '/images/menu-kopi-susu.jpg',
+      };
+      if (productForm.productId) {
+        await posApi.updateAdminProduct(productForm.productId, payload);
+        showToast(`Menu "${payload.name}" diperbarui.`);
+      } else {
+        await posApi.createAdminProduct(payload);
+        showToast(`Menu baru "${payload.name}" ditambahkan.`);
+      }
+      setProductModalOpen(false);
+      await Promise.all([loadAdminData(), refreshCms()]);
+    } catch (err) {
+      setErrorMsg(err.message || 'Gagal menyimpan menu.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteProduct = async (p) => {
+    if (!window.confirm(`Hapus menu "${p.name}" dari katalog website & kasir?`)) return;
+    setErrorMsg('');
+    try {
+      await posApi.deleteAdminProduct(p.product_id);
+      await Promise.all([loadAdminData(), refreshCms()]);
+      showToast(`Menu "${p.name}" dihapus.`);
+    } catch (err) {
+      setErrorMsg(err.message || 'Gagal menghapus menu.');
+    }
+  };
+
+  const handleInquiryStatus = async (inq, nextStatus) => {
+    try {
+      const { inquiry } = await posApi.updateInquiry(inq.id, { status: nextStatus });
+      setInquiries((prev) => prev.map((x) => (x.id === inq.id ? inquiry : x)));
+      setStats((s) =>
+        s
+          ? {
+              ...s,
+              newInquiries: inquiries.reduce(
+                (acc, x) => acc + ((x.id === inq.id ? nextStatus : x.status) === 'new' ? 1 : 0),
+                0
+              ),
+            }
+          : s
+      );
+      showToast(`Status pesan ${inq.name} diubah ke ${INQUIRY_STATUS_LABELS[nextStatus]}.`);
+    } catch (err) {
+      setErrorMsg(err.message || 'Gagal memperbarui status pesan.');
+    }
+  };
+
+  const handleDeleteInquiry = async (inq) => {
+    if (!window.confirm(`Hapus pesan dari ${inq.name}?`)) return;
+    try {
+      await posApi.deleteInquiry(inq.id);
+      setInquiries((prev) => prev.filter((x) => x.id !== inq.id));
+      showToast('Pesan dihapus.');
+    } catch (err) {
+      setErrorMsg(err.message || 'Gagal menghapus pesan.');
+    }
+  };
+
+  const filteredProducts = useMemo(() => {
+    const q = menuQuery.trim().toLowerCase();
+    return productsList.filter((p) => {
+      if (menuCat !== 'all' && p.category_slug !== menuCat) return false;
+      if (q && !p.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [productsList, menuCat, menuQuery]);
+
+  const filteredInquiries = useMemo(
+    () => (inqFilter === 'all' ? inquiries : inquiries.filter((i) => i.status === inqFilter)),
+    [inquiries, inqFilter]
+  );
+
+  // POS & Cashier stats + filters for unified Admin monitoring
+  const outletScopedOrders = useMemo(
+    () =>
+      orderOutletFilter === 'all'
+        ? orders
+        : orders.filter((o) => (o.outletSlug || 'blok-m') === orderOutletFilter),
+    [orders, orderOutletFilter]
+  );
+
+  const activeOrdersCount = useMemo(
+    () =>
+      outletScopedOrders.filter(
+        (o) => !['completed', 'voided', 'refunded'].includes(o.status)
+      ).length,
+    [outletScopedOrders]
+  );
+
+  const orderStats = useMemo(() => {
+    const paid = outletScopedOrders.filter(
+      (o) => o.payment?.paid !== false && !['voided', 'refunded', 'open_bill'].includes(o.status)
+    );
+    let qrisTotal = 0;
+    let edcTotal = 0;
+    let cashTotal = 0;
+    for (const o of paid) {
+      if (o.payment?.method === 'split' && Array.isArray(o.payment?.splits)) {
+        let rem = Number(o.total) || 0;
+        for (const s of o.payment.splits) {
+          const slice = Math.min(rem, Number(s.amount) || 0);
+          if (s.method === 'qris') qrisTotal += slice;
+          else if (s.method === 'edc_bca') edcTotal += slice;
+          else if (s.method === 'cash') cashTotal += slice;
+          rem = Math.max(0, rem - slice);
+        }
+      } else if (o.payment?.method === 'qris') qrisTotal += Number(o.total) || 0;
+      else if (o.payment?.method === 'edc_bca') edcTotal += Number(o.total) || 0;
+      else cashTotal += Number(o.total) || 0;
+    }
+    return {
+      count: paid.length,
+      revenue: paid.reduce((sum, o) => sum + Number(o.total || 0), 0),
+      qrisTotal,
+      edcTotal,
+      cashTotal,
+    };
+  }, [outletScopedOrders]);
+
+  const filteredOrders = useMemo(() => {
+    if (orderFilter === 'all') return outletScopedOrders;
+    if (orderFilter === 'active') {
+      return outletScopedOrders.filter(
+        (o) => !['completed', 'voided', 'refunded'].includes(o.status)
+      );
+    }
+    if (orderFilter === 'voided') {
+      return outletScopedOrders.filter((o) => o.status === 'voided' || o.status === 'refunded');
+    }
+    return outletScopedOrders.filter((o) => o.payment?.method === orderFilter);
+  }, [outletScopedOrders, orderFilter]);
+
+  const handleExportOrdersCsv = () => {
+    downloadCsv(
+      `semampire-transaksi-${orderOutletFilter}.csv`,
+      ['No Order', 'Cabang', 'Waktu', 'Pelanggan', 'Meja/Tipe', 'Status', 'Pembayaran', 'Subtotal', 'Diskon', 'PB1', 'Total', 'Catatan Void'],
+      filteredOrders.map((o) => [
+        o.orderNumber,
+        OUTLET_LABELS[o.outletSlug] || o.outletSlug || 'Blok M',
+        o.createdAt,
+        o.customerName || 'Pelanggan',
+        o.tableNumber ? `Meja ${o.tableNumber}` : o.orderType,
+        o.status,
+        o.payment?.label || o.payment?.method,
+        o.subtotal,
+        o.discount,
+        o.tax,
+        o.total,
+        o.voidReason || '',
+      ])
+    );
+  };
+
+  const inventoryProducts = useMemo(
+    () =>
+      productsList.map((p) => ({
+        id: p.product_id,
+        name: p.name,
+        price: Number(p.price) || 0,
+        hpp: Number(p.hpp) || 0,
+        catLabel: CATEGORY_LABELS[p.category_slug] || p.category_slug,
+        thumbnail: p.image_url || '/images/menu-kopi-susu.jpg',
+        stockQty: p.stock_qty ?? null,
+        isAvailable: p.is_available !== false,
+      })),
+    [productsList]
+  );
+
+  const handleOrderStatus = async (order, nextStatus) => {
+    try {
+      await posApi.updateOrderStatus(order.id, nextStatus);
+      showToast(`Order ${order.orderNumber} → ${ORDER_STATUS_META[nextStatus]?.label || nextStatus}`);
+      loadAdminData();
+    } catch (err) {
+      setErrorMsg(err.message || 'Gagal memperbarui status order.');
+    }
+  };
+
+  const handleMarkPaid = async (order) => {
+    try {
+      await posApi.markOrderPaid(order.id);
+      showToast(`Order ${order.orderNumber} ditandai LUNAS.`);
+      loadAdminData();
+    } catch (err) {
+      setErrorMsg(err.message || 'Gagal menandai lunas.');
+    }
+  };
+
+  const handleAddTable = async (e) => {
+    e.preventDefault();
+    const num = (newTableNo.trim() || String(tables.length + 1).padStart(2, '0')).toUpperCase();
+    try {
+      await posApi.addTable({ number: num, area: newTableArea });
+      setNewTableNo('');
+      showToast(`Meja ${num} ditambahkan.`);
+      loadAdminData();
+    } catch (err) {
+      setErrorMsg(err.message || 'Gagal menambahkan meja.');
+    }
+  };
+
+  const handleRemoveTable = async (num) => {
+    if (!window.confirm(`Hapus Meja ${num}?`)) return;
+    try {
+      await posApi.deleteTable(num);
+      showToast(`Meja ${num} dihapus.`);
+      loadAdminData();
+    } catch (err) {
+      setErrorMsg(err.message || 'Gagal menghapus meja.');
+    }
+  };
+
+  const handleDownloadTableQr = (tableNumber) => {
+    const url = buildTableOrderUrl(tableNumber, qrBaseOrigin);
+    const svgStr = buildQrSvgString(url, { darkColor: '#09090b' });
+    const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+    const dlUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = dlUrl;
+    a.download = `semampire-meja-${tableNumber}.svg`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(dlUrl), 1000);
+  };
+
+  // --- Auth screens ---
+  if (!authChecked) {
+    return (
+      <div className="sm-adm-loading">
+        <p>Menghubungkan ke Semampire Admin...</p>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <PosLoginGate
+        mode="admin"
+        dbError={dbError}
+        onRetryHealth={checkHealthAndSession}
+        onLoginSuccess={(u) => {
+          if (u?.role === 'kasir') {
+            navigate('/kasir', { replace: true });
+            return;
+          }
+          setCurrentUser(u);
+        }}
+      />
+    );
+  }
+
+  if (!canAccessAdmin) {
+    return (
+      <div className="cw-pos-login">
+        <div className="cw-pos-login__card" style={{ textAlign: 'center' }}>
+          <img
+            src={siteConfig.logoWide}
+            alt="Semampire"
+            width="160"
+            height="41"
+            className="cw-pos-login__logo"
+            style={{ margin: '0 auto 14px' }}
+          />
+          <h1 style={{ margin: '0 0 8px' }}>Akses Khusus Admin</h1>
+          <p style={{ color: 'var(--cw-text-muted)', marginBottom: 20 }}>
+            Akun <strong>{currentUser.displayName}</strong> ({ROLE_LABELS[currentUser.role]}) hanya
+            memiliki akses operasional Kasir. Masuk sebagai <strong>Owner</strong> atau{' '}
+            <strong>Kepala Cafe</strong> untuk mengelola konten website.
+          </p>
+          <div style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap' }}>
+            <Link to="/kasir" className="cw-btn">
+              Buka Mesin Kasir
+            </Link>
+            <button type="button" className="cw-btn cw-btn--outline" onClick={handleLogout}>
+              Ganti Akun
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const newInqCount = inquiries.filter((i) => i.status === 'new').length;
+  const userInitial = (currentUser.displayName || currentUser.username || 'A').slice(0, 1).toUpperCase();
+  const activeTabInfo = TAB_META[activeTab] || TAB_META.inbox;
+
+  return (
+    <div className="sm-adm">
+      {/* Executive Obsidian Sidebar */}
+      <aside className="sm-adm-sidebar" aria-label="Sidebar Admin CMS">
+        <div className="sm-adm-sidebar__brand">
+          <div className="sm-adm-brand-row">
+            <img src={siteConfig.logoWide} alt="Semampire" width="132" height="34" />
+            <span className="sm-adm-studio-tag">CMS</span>
+          </div>
+          <div className="sm-adm-brand-meta">
+            <span className="sm-adm-live-dot">PostgreSQL Live</span>
+            <span className="sm-adm-role-pill">{ROLE_LABELS[currentUser.role]}</span>
+          </div>
+        </div>
+
+        <nav className="sm-adm-nav" aria-label="Menu utama admin">
+          <div className="sm-adm-nav-group">
+            <p className="sm-adm-nav-group__label">Operasional</p>
+            <button
+              type="button"
+              aria-current={activeTab === 'inbox' ? 'page' : undefined}
+              className={`sm-adm-nav__btn${activeTab === 'inbox' ? ' sm-adm-nav__btn--active' : ''}`}
+              onClick={() => setActiveTab('inbox')}
+            >
+              <span className="sm-adm-nav__left">
+                <span className="sm-adm-nav__icon">
+                  <IconInbox size={17} />
+                </span>
+                <span className="sm-adm-nav__label">Inbox &amp; Ringkasan</span>
+              </span>
+              {newInqCount > 0 ? (
+                <span className="sm-adm-badge">{newInqCount}</span>
+              ) : (
+                <span className="sm-adm-count">{inquiries.length}</span>
+              )}
+            </button>
+          </div>
+
+          <div className="sm-adm-nav-group">
+            <p className="sm-adm-nav-group__label">Manajemen Kasir &amp; POS</p>
+            <button
+              type="button"
+              aria-current={activeTab === 'orders' ? 'page' : undefined}
+              className={`sm-adm-nav__btn${activeTab === 'orders' ? ' sm-adm-nav__btn--active' : ''}`}
+              onClick={() => setActiveTab('orders')}
+            >
+              <span className="sm-adm-nav__left">
+                <span className="sm-adm-nav__icon">
+                  <IconReceipt size={17} />
+                </span>
+                <span className="sm-adm-nav__label">Transaksi &amp; Antrean</span>
+              </span>
+              {activeOrdersCount > 0 ? (
+                <span className="sm-adm-badge">{activeOrdersCount}</span>
+              ) : (
+                <span className="sm-adm-count">{orders.length}</span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              aria-current={activeTab === 'shifts' ? 'page' : undefined}
+              className={`sm-adm-nav__btn${activeTab === 'shifts' ? ' sm-adm-nav__btn--active' : ''}`}
+              onClick={() => setActiveTab('shifts')}
+            >
+              <span className="sm-adm-nav__left">
+                <span className="sm-adm-nav__icon">
+                  <IconCheck size={17} />
+                </span>
+                <span className="sm-adm-nav__label">Shift &amp; Kas Laci</span>
+              </span>
+              {openShiftsCount > 0 && <span className="sm-adm-badge">{openShiftsCount}</span>}
+            </button>
+
+            {isOwner && (
+              <button
+                type="button"
+                aria-current={activeTab === 'profit' ? 'page' : undefined}
+                className={`sm-adm-nav__btn${activeTab === 'profit' ? ' sm-adm-nav__btn--active' : ''}`}
+                onClick={() => setActiveTab('profit')}
+              >
+                <span className="sm-adm-nav__left">
+                  <span className="sm-adm-nav__icon">
+                    <IconTrendingUp size={17} />
+                  </span>
+                  <span className="sm-adm-nav__label">Grafik BI &amp; Laba Rugi</span>
+                </span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              aria-current={activeTab === 'inventory' ? 'page' : undefined}
+              className={`sm-adm-nav__btn${activeTab === 'inventory' ? ' sm-adm-nav__btn--active' : ''}`}
+              onClick={() => setActiveTab('inventory')}
+            >
+              <span className="sm-adm-nav__left">
+                <span className="sm-adm-nav__icon">
+                  <IconPackage size={17} />
+                </span>
+                <span className="sm-adm-nav__label">Stok Bahan &amp; Porsi</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              aria-current={activeTab === 'tables' ? 'page' : undefined}
+              className={`sm-adm-nav__btn${activeTab === 'tables' ? ' sm-adm-nav__btn--active' : ''}`}
+              onClick={() => setActiveTab('tables')}
+            >
+              <span className="sm-adm-nav__left">
+                <span className="sm-adm-nav__icon">
+                  <IconQrCode size={17} />
+                </span>
+                <span className="sm-adm-nav__label">QR Meja</span>
+              </span>
+              <span className="sm-adm-count">{tables.length}</span>
+            </button>
+
+            {isOwner && (
+              <button
+                type="button"
+                aria-current={activeTab === 'staff' ? 'page' : undefined}
+                className={`sm-adm-nav__btn${activeTab === 'staff' ? ' sm-adm-nav__btn--active' : ''}`}
+                onClick={() => setActiveTab('staff')}
+              >
+                <span className="sm-adm-nav__left">
+                  <span className="sm-adm-nav__icon">
+                    <IconUsersOutline size={17} />
+                  </span>
+                  <span className="sm-adm-nav__label">Akun Staf &amp; Kasir</span>
+                </span>
+              </button>
+            )}
+          </div>
+
+          <div className="sm-adm-nav-group">
+            <p className="sm-adm-nav-group__label">Manajemen Konten</p>
+            <button
+              type="button"
+              aria-current={activeTab === 'landing' ? 'page' : undefined}
+              className={`sm-adm-nav__btn${activeTab === 'landing' ? ' sm-adm-nav__btn--active' : ''}`}
+              onClick={() => setActiveTab('landing')}
+            >
+              <span className="sm-adm-nav__left">
+                <span className="sm-adm-nav__icon">
+                  <IconLayout size={17} />
+                </span>
+                <span className="sm-adm-nav__label">Konten Landing Page</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              aria-current={activeTab === 'menu' ? 'page' : undefined}
+              className={`sm-adm-nav__btn${activeTab === 'menu' ? ' sm-adm-nav__btn--active' : ''}`}
+              onClick={() => setActiveTab('menu')}
+            >
+              <span className="sm-adm-nav__left">
+                <span className="sm-adm-nav__icon">
+                  <IconCoffee size={17} />
+                </span>
+                <span className="sm-adm-nav__label">Menu &amp; Foto</span>
+              </span>
+              <span className="sm-adm-count">{productsList.length}</span>
+            </button>
+
+            <button
+              type="button"
+              aria-current={activeTab === 'outlets' ? 'page' : undefined}
+              className={`sm-adm-nav__btn${activeTab === 'outlets' ? ' sm-adm-nav__btn--active' : ''}`}
+              onClick={() => setActiveTab('outlets')}
+            >
+              <span className="sm-adm-nav__left">
+                <span className="sm-adm-nav__icon">
+                  <IconMapPin size={17} />
+                </span>
+                <span className="sm-adm-nav__label">Lokasi &amp; Jam Buka</span>
+              </span>
+              <span className="sm-adm-count">{outletsDraft.length}</span>
+            </button>
+
+            <button
+              type="button"
+              aria-current={activeTab === 'journal' ? 'page' : undefined}
+              className={`sm-adm-nav__btn${activeTab === 'journal' ? ' sm-adm-nav__btn--active' : ''}`}
+              onClick={() => setActiveTab('journal')}
+            >
+              <span className="sm-adm-nav__left">
+                <span className="sm-adm-nav__icon">
+                  <IconBookOpen size={17} />
+                </span>
+                <span className="sm-adm-nav__label">Journal &amp; Cerita</span>
+              </span>
+              <span className="sm-adm-count">{journalDraft.length}</span>
+            </button>
+          </div>
+        </nav>
+
+        <div className="sm-adm-sidebar__foot">
+          <div className="sm-adm-shortcuts">
+            <a href="/" target="_blank" rel="noopener noreferrer" className="sm-adm-shortcut">
+              <IconExternalLink size={14} />
+              <span>Website</span>
+            </a>
+            <Link to="/kasir" className="sm-adm-shortcut">
+              <IconReceipt size={14} />
+              <span>Kasir POS</span>
+            </Link>
+          </div>
+
+          <div className="sm-adm-user-card">
+            <div className="sm-adm-avatar" aria-hidden="true">
+              {userInitial}
+            </div>
+            <div className="sm-adm-user-meta">
+              <strong>{currentUser.displayName}</strong>
+              <span>@{currentUser.username}</span>
+            </div>
+            <button
+              type="button"
+              className="sm-adm-logout-btn"
+              aria-label="Keluar dari Admin CMS"
+              onClick={handleLogout}
+            >
+              <IconLogOut size={16} />
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Right Workspace Column */}
+      <div className="sm-adm-shell">
+        <header className="sm-adm-topbar">
+          <div className="sm-adm-crumb">
+            <span>Semampire Studio</span>
+            <span aria-hidden="true">/</span>
+            <span>{activeTabInfo.group}</span>
+            <span aria-hidden="true">/</span>
+            <strong>{activeTabInfo.label}</strong>
+          </div>
+          <div className="sm-adm-topbar__actions">
+            <span className="sm-adm-sync-pill">Sinkron ke Web &amp; POS</span>
+            <button
+              type="button"
+              className="sm-adm-icon-btn"
+              onClick={loadAdminData}
+              aria-label="Muat ulang data admin"
+            >
+              <IconRefresh size={14} />
+              <span>Refresh</span>
+            </button>
+            <a href="/" target="_blank" rel="noopener noreferrer" className="sm-adm-icon-btn">
+              <span>Lihat Web</span>
+              <IconExternalLink size={13} />
+            </a>
+          </div>
+        </header>
+
+        <main className="sm-adm-main">
+          {toast && (
+            <div className="sm-adm-toast" role="status" aria-live="polite">
+              <IconCheck size={16} />
+              <span>{toast}</span>
+            </div>
+          )}
+          {errorMsg && (
+            <div className="sm-adm-error" role="alert">
+              <span>{errorMsg}</span>
+              <button type="button" onClick={() => setErrorMsg('')} aria-label="Tutup error">
+                <IconClose size={15} />
+              </button>
+            </div>
+          )}
+
+          {loading && !landingDraft ? (
+            <p className="sm-adm-muted">Memuat data Semampire CMS...</p>
+          ) : null}
+
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={activeTab}
+              initial={prefersReduced ? false : { opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={prefersReduced ? undefined : { opacity: 0, y: -4 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+            >
+              {/* TAB 1: OVERVIEW & INBOX PESAN / BOOKING */}
+              {activeTab === 'inbox' && (
+                <section className="sm-adm-section">
+                  <header className="sm-adm-head">
+                    <div>
+                      <p className="sm-adm-eyebrow">Operasional &amp; Pesan Masuk</p>
+                      <h1>Inbox Pesan &amp; Booking Event</h1>
+                      <p className="sm-adm-head__desc">
+                        Pantau permintaan booking trailer, reservasi Wisma Subud, dan ringkasan performa outlet.
+                      </p>
+                    </div>
+                  </header>
+
+                  {stats && (
+                    <div className="sm-adm-kpis">
+                      <div className="sm-adm-kpi sm-adm-kpi--accent">
+                        <div className="sm-adm-kpi__top">
+                          <span>Pesan Baru</span>
+                          <span className="sm-adm-kpi__icon">
+                            <IconInbox size={16} />
+                          </span>
+                        </div>
+                        <strong>{newInqCount}</strong>
+                        <small>Menunggu tindak lanjut dari /kontak</small>
+                      </div>
+                      <div className="sm-adm-kpi">
+                        <div className="sm-adm-kpi__top">
+                          <span>Katalog Menu Aktif</span>
+                          <span className="sm-adm-kpi__icon">
+                            <IconCoffee size={16} />
+                          </span>
+                        </div>
+                        <strong>
+                          {stats.activeProducts} / {stats.totalProducts}
+                        </strong>
+                        <small>Live di website, QR meja &amp; kasir</small>
+                      </div>
+                      <div className="sm-adm-kpi">
+                        <div className="sm-adm-kpi__top">
+                          <span>Lokasi &amp; Cerita</span>
+                          <span className="sm-adm-kpi__icon">
+                            <IconMapPin size={16} />
+                          </span>
+                        </div>
+                        <strong>
+                          {stats.totalOutlets} Spot · {stats.totalJournal} Cerita
+                        </strong>
+                        <small>Halaman profil &amp; editorial publik</small>
+                      </div>
+                      {isOwner && stats.revenueToday !== null && (
+                        <div className="sm-adm-kpi">
+                          <div className="sm-adm-kpi__top">
+                            <span>Omzet Kasir Hari Ini</span>
+                            <span className="sm-adm-kpi__icon">
+                              <IconReceipt size={16} />
+                            </span>
+                          </div>
+                          <strong>{formatIDR(stats.revenueToday)}</strong>
+                          <small>{stats.ordersToday} transaksi tercatat</small>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="sm-adm-filter-bar">
+                    {['all', 'new', 'in_progress', 'done'].map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        className={`sm-adm-chip${inqFilter === st ? ' sm-adm-chip--active' : ''}`}
+                        onClick={() => setInqFilter(st)}
+                      >
+                        {st === 'all' ? `Semua (${inquiries.length})` : INQUIRY_STATUS_LABELS[st]}
+                      </button>
+                    ))}
+                  </div>
+
+                  {filteredInquiries.length === 0 ? (
+                    <div className="sm-adm-empty">
+                      <div className="sm-adm-empty__icon">
+                        <IconInbox size={20} />
+                      </div>
+                      <p>Belum ada pesan atau permintaan booking pada filter ini.</p>
+                      <span>Semua formulir yang dikirim pengunjung dari halaman /kontak otomatis masuk ke sini secara real-time.</span>
+                    </div>
+                  ) : (
+                    <ul className="sm-adm-inq-list" role="list">
+                      {filteredInquiries.map((inq) => (
+                        <li key={inq.id} className="sm-adm-inq-card">
+                          <div className="sm-adm-inq-card__top">
+                            <div className="sm-adm-inq-card__meta">
+                              <span className={`sm-adm-status sm-adm-status--${inq.status}`}>
+                                {INQUIRY_STATUS_LABELS[inq.status] || inq.status}
+                              </span>
+                              <span className="sm-adm-topic-tag">{inq.topic_label}</span>
+                              <time>{formatDateTime(inq.created_at)}</time>
+                            </div>
+                            <button
+                              type="button"
+                              className="sm-adm-icon-del"
+                              aria-label={`Hapus pesan ${inq.name}`}
+                              onClick={() => handleDeleteInquiry(inq)}
+                            >
+                              <IconTrash size={15} />
+                            </button>
+                          </div>
+
+                          <h3>{inq.name}</h3>
+                          <p className="sm-adm-inq-contact">Kontak: <strong>{inq.contact}</strong></p>
+
+                          {(inq.event_date || inq.guests) && (
+                            <div className="sm-adm-inq-event">
+                              {inq.event_date && <span>Tanggal: <b>{inq.event_date}</b></span>}
+                              {inq.guests && <span>Estimasi: <b>{inq.guests}</b></span>}
+                            </div>
+                          )}
+
+                          {inq.message && <p className="sm-adm-inq-msg">{inq.message}</p>}
+
+                          <div className="sm-adm-inq-actions">
+                            {inq.status !== 'in_progress' && (
+                              <button
+                                type="button"
+                                className="sm-adm-btn-ghost"
+                                onClick={() => handleInquiryStatus(inq, 'in_progress')}
+                              >
+                                Tandai Diproses
+                              </button>
+                            )}
+                            {inq.status !== 'done' && (
+                              <button
+                                type="button"
+                                className="sm-adm-btn-primary"
+                                onClick={() => handleInquiryStatus(inq, 'done')}
+                              >
+                                <IconCheck size={14} /> Selesai
+                              </button>
+                            )}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              )}
+
+              {/* TAB POS 1: TRANSAKSI & ANTREAN KASIR / MEJA */}
+              {activeTab === 'orders' && (
+                <section className="sm-adm-section">
+                  <header className="sm-adm-head">
+                    <div>
+                      <p className="sm-adm-eyebrow">Live Monitor Kasir &amp; QR Meja</p>
+                      <h1>Transaksi &amp; Antrean Pesanan</h1>
+                      <p className="sm-adm-head__desc">
+                        Pantau penjualan Blok M &amp; Wisma Subud, Open Bill, Split Bill, Void/Refund, dan ekspor CSV secara real-time.
+                      </p>
+                    </div>
+                    <div className="sm-adm-head__actions">
+                      <button
+                        type="button"
+                        className="sm-adm-btn-ghost"
+                        disabled={filteredOrders.length === 0}
+                        onClick={handleExportOrdersCsv}
+                      >
+                        <IconDownload size={14} /> Export CSV
+                      </button>
+                      <Link to="/kasir" className="sm-adm-btn-primary">
+                        <IconReceipt size={15} />
+                        <span>Buka Layar Kasir POS</span>
+                      </Link>
+                    </div>
+                  </header>
+
+                  <div className="sm-adm-kpis">
+                    <div className="sm-adm-kpi sm-adm-kpi--accent">
+                      <div className="sm-adm-kpi__top">
+                        <span>Total Omzet Lunas</span>
+                        <span className="sm-adm-kpi__icon">
+                          <IconTrendingUp size={16} />
+                        </span>
+                      </div>
+                      <strong>{formatIDR(orderStats.revenue)}</strong>
+                      <small>{orderStats.count} transaksi tercatat</small>
+                    </div>
+                    <div className="sm-adm-kpi">
+                      <div className="sm-adm-kpi__top">
+                        <span>QRIS Dinamis</span>
+                        <span className="sm-adm-kpi__icon">
+                          <IconQrCode size={16} />
+                        </span>
+                      </div>
+                      <strong>{formatIDR(orderStats.qrisTotal)}</strong>
+                      <small>Scan kasir &amp; QR meja</small>
+                    </div>
+                    <div className="sm-adm-kpi">
+                      <div className="sm-adm-kpi__top">
+                        <span>EDC BCA</span>
+                        <span className="sm-adm-kpi__icon">
+                          <IconReceipt size={16} />
+                        </span>
+                      </div>
+                      <strong>{formatIDR(orderStats.edcTotal)}</strong>
+                      <small>Debit / Kartu Kredit</small>
+                    </div>
+                    <div className="sm-adm-kpi">
+                      <div className="sm-adm-kpi__top">
+                        <span>Tunai &amp; Antrean</span>
+                        <span className="sm-adm-kpi__icon">
+                          <IconCoffee size={16} />
+                        </span>
+                      </div>
+                      <strong>{formatIDR(orderStats.cashTotal)}</strong>
+                      <small>{activeOrdersCount} pesanan masih diproses</small>
+                    </div>
+                  </div>
+
+                  <div className="sm-adm-toolbar">
+                    <div className="sm-adm-filter-bar">
+                      {[
+                        { id: 'all', label: 'Semua Cabang' },
+                        ...OUTLETS.map((o) => ({ id: o.slug, label: o.short })),
+                      ].map((o) => (
+                        <button
+                          key={o.id}
+                          type="button"
+                          className={`sm-adm-chip${orderOutletFilter === o.id ? ' sm-adm-chip--active' : ''}`}
+                          onClick={() => setOrderOutletFilter(o.id)}
+                        >
+                          {o.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="sm-adm-filter-bar">
+                      {[
+                        { id: 'all', label: `Semua (${outletScopedOrders.length})` },
+                        { id: 'active', label: `Antrean / Open Bill (${activeOrdersCount})` },
+                        { id: 'qris', label: 'QRIS' },
+                        { id: 'edc_bca', label: 'EDC BCA' },
+                        { id: 'cash', label: 'Tunai' },
+                        { id: 'split', label: 'Split' },
+                        { id: 'voided', label: 'Void / Refund' },
+                      ].map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          className={`sm-adm-chip${orderFilter === f.id ? ' sm-adm-chip--active' : ''}`}
+                          onClick={() => setOrderFilter(f.id)}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {filteredOrders.length === 0 ? (
+                    <div className="sm-adm-empty">
+                      <div className="sm-adm-empty__icon">
+                        <IconReceipt size={20} />
+                      </div>
+                      <p>Belum ada transaksi untuk filter ini.</p>
+                      <span>Transaksi dari layar /kasir dan pesanan pelanggan dari QR meja otomatis muncul di sini.</span>
+                    </div>
+                  ) : (
+                    <div className="cw-pos-table-wrap">
+                      <table className="cw-pos-table">
+                        <thead>
+                          <tr>
+                            <th scope="col">Order</th>
+                            <th scope="col">Waktu</th>
+                            <th scope="col">Item &amp; Pelanggan</th>
+                            <th scope="col">Pembayaran</th>
+                            <th scope="col">Total</th>
+                            <th scope="col">Status &amp; Aksi</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {filteredOrders.map((order) => {
+                            const statusMeta = ORDER_STATUS_META[order.status] || { label: order.status };
+                            const isPaid = order.payment?.paid !== false;
+                            const isVoided = order.status === 'voided' || order.status === 'refunded';
+                            return (
+                              <tr key={order.id} className={isVoided ? 'cw-pos-row-void' : undefined}>
+                                <td>
+                                  <strong>{order.orderNumber}</strong>
+                                  <div className="cw-pos-muted">
+                                    {OUTLET_LABELS[order.outletSlug] || 'Blok M'} ·{' '}
+                                    {order.tableNumber ? `Meja ${order.tableNumber}` : order.orderType === 'takeaway' ? 'Takeaway' : 'Kasir'}
+                                  </div>
+                                </td>
+                                <td className="cw-pos-tabular">{formatDateTime(order.createdAt)}</td>
+                                <td>
+                                  <div className="sm-adm-order-items">
+                                    <strong>{order.customerName || 'Pelanggan'}</strong>
+                                    <small>
+                                      {order.items
+                                        .map((it) => `${it.qty}× ${it.name}${it.note ? ` (${it.note})` : ''}`)
+                                        .join(', ')}
+                                    </small>
+                                    {order.voidReason && (
+                                      <small className="cw-pos-diff-neg">Alasan: {order.voidReason}</small>
+                                    )}
+                                  </div>
+                                </td>
+                                <td>
+                                  <span
+                                    className={`sm-adm-pay-tag ${isVoided ? 'cw-pos-badge--void' : isPaid ? 'sm-adm-pay-tag--paid' : 'sm-adm-pay-tag--unpaid'}`}
+                                  >
+                                    {isVoided
+                                      ? statusMeta.label
+                                      : `${order.payment?.label || order.payment?.method} · ${isPaid ? 'Lunas' : 'Belum Lunas'}`}
+                                  </span>
+                                  {(order.payment?.approvalCode || order.payment?.refId) && (
+                                    <div className="cw-pos-muted">
+                                      Ref: {order.payment.approvalCode || order.payment.refId}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="cw-pos-tabular">
+                                  <strong>{formatIDR(order.total)}</strong>
+                                </td>
+                                <td>
+                                  <div className="sm-adm-order-actions">
+                                    <span className={`sm-adm-status sm-adm-status--${order.status === 'completed' ? 'done' : order.status === 'new' || isVoided ? 'new' : 'in_progress'}`}>
+                                      {statusMeta.label}
+                                    </span>
+                                    {!isPaid && !isVoided && (
+                                      <button
+                                        type="button"
+                                        className="sm-adm-pill-btn sm-adm-pill-btn--accent"
+                                        onClick={() => handleMarkPaid(order)}
+                                      >
+                                        Tandai Lunas
+                                      </button>
+                                    )}
+                                    {order.status === 'new' && (
+                                      <button
+                                        type="button"
+                                        className="sm-adm-pill-btn"
+                                        onClick={() => handleOrderStatus(order, 'preparing')}
+                                      >
+                                        Mulai Racik
+                                      </button>
+                                    )}
+                                    {order.status === 'preparing' && (
+                                      <button
+                                        type="button"
+                                        className="sm-adm-pill-btn"
+                                        onClick={() => handleOrderStatus(order, 'ready')}
+                                      >
+                                        Siap Diantar
+                                      </button>
+                                    )}
+                                    {order.status === 'ready' && (
+                                      <button
+                                        type="button"
+                                        className="sm-adm-pill-btn sm-adm-pill-btn--accent"
+                                        onClick={() => handleOrderStatus(order, 'completed')}
+                                      >
+                                        Selesai
+                                      </button>
+                                    )}
+                                    {!isVoided && (
+                                      <button
+                                        type="button"
+                                        className="sm-adm-pill-btn cw-pos-table-btn--danger"
+                                        onClick={() => setVoidTargetOrder(order)}
+                                      >
+                                        Void
+                                      </button>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {/* TAB POS 1B: SHIFT KASIR & CASH DRAWER */}
+              {activeTab === 'shifts' && (
+                <PosShiftView embedded onShiftChanged={loadAdminData} />
+              )}
+
+              {/* TAB POS 2: LABA KOTOR, LABA BERSIH & BIAYA OPERASIONAL (OWNER) */}
+              {activeTab === 'profit' && isOwner && <PosProfitView embedded />}
+
+              {/* TAB POS 3: STOK BAHAN BAKU, PORSI MENU & PENGELUARAN */}
+              {activeTab === 'inventory' && (
+                <PosInventoryView
+                  embedded
+                  products={inventoryProducts}
+                  onCatalogUpdated={loadAdminData}
+                  canDeleteExpense={isOwner}
+                />
+              )}
+
+              {/* TAB POS 4: KELOLA QR MEJA */}
+              {activeTab === 'tables' && (
+                <section className="sm-adm-section">
+                  <header className="sm-adm-head">
+                    <div>
+                      <p className="sm-adm-eyebrow">Self-Order &amp; QRIS Meja</p>
+                      <h1>Kelola QR Pemesanan per Meja</h1>
+                      <p className="sm-adm-head__desc">
+                        Tambah atau hapus nomor meja, lalu unduh QR SVG untuk dicetak di meja Blok M &amp; Wisma Subud.
+                      </p>
+                    </div>
+                    <div className="sm-adm-head__actions">
+                      <Link to="/order" target="_blank" rel="noopener noreferrer" className="sm-adm-btn-ghost">
+                        <IconExternalLink size={14} /> Preview Halaman Order
+                      </Link>
+                    </div>
+                  </header>
+
+                  <div className="sm-adm-card">
+                    <div className="sm-adm-grid-2">
+                      <label className="sm-adm-field">
+                        <span>Domain / IP Server untuk Link QR</span>
+                        <input
+                          type="url"
+                          value={qrBaseOrigin}
+                          onChange={(e) => setQrBaseOrigin(e.target.value)}
+                        />
+                      </label>
+
+                      <form onSubmit={handleAddTable} style={{ display: 'flex', gap: 10, alignItems: 'flex-end' }}>
+                        <label className="sm-adm-field" style={{ flex: 1 }}>
+                          <span>Nomor Meja Baru</span>
+                          <input
+                            type="text"
+                            maxLength={8}
+                            placeholder={String(tables.length + 1).padStart(2, '0')}
+                            value={newTableNo}
+                            onChange={(e) => setNewTableNo(e.target.value)}
+                          />
+                        </label>
+                        <label className="sm-adm-field" style={{ flex: 1 }}>
+                          <span>Area</span>
+                          <select
+                            value={newTableArea}
+                            onChange={(e) => setNewTableArea(e.target.value)}
+                          >
+                            <option value="Blok M Slow Bar">Blok M Slow Bar</option>
+                            <option value="Subud Courtyard">Subud Courtyard</option>
+                            <option value="Indoor">Indoor</option>
+                            <option value="Outdoor">Outdoor</option>
+                          </select>
+                        </label>
+                        <button type="submit" className="sm-adm-btn-primary">
+                          <IconPlus size={15} /> Tambah
+                        </button>
+                      </form>
+                    </div>
+                  </div>
+
+                  <ul className="cw-pos-qr-grid" role="list">
+                    {tables.map((t) => {
+                      const tableUrl = buildTableOrderUrl(t.number, qrBaseOrigin);
+                      return (
+                        <li key={t.number} className="cw-pos-qr-card">
+                          <div className="cw-pos-qr-card__brand">
+                            <img src={siteConfig.logo} alt={siteConfig.shortName} width="32" height="32" />
+                            <span>SEMAMPIRE COFFEE</span>
+                          </div>
+                          <div className="cw-pos-qr-card__badge">
+                            <strong>MEJA {t.number}</strong>
+                            <span>{t.area}</span>
+                          </div>
+                          <div className="cw-pos-qr-card__code">
+                            <QrCodeSvg value={tableUrl} size={160} darkColor="#09090b" label={`QR Meja ${t.number}`} />
+                          </div>
+                          <p className="cw-pos-qr-card__cta">Scan untuk pesan &amp; bayar QRIS dari meja</p>
+                          <p className="cw-pos-qr-card__url">{tableUrl}</p>
+                          <div className="cw-pos-qr-card__actions">
+                            <a
+                              href={`/order?meja=${encodeURIComponent(t.number)}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="cw-pos-table-btn"
+                            >
+                              Buka
+                            </a>
+                            <button
+                              type="button"
+                              className="cw-pos-table-btn"
+                              onClick={() => handleDownloadTableQr(t.number)}
+                            >
+                              <IconDownload size={14} /> SVG
+                            </button>
+                            {tables.length > 1 && (
+                              <button
+                                type="button"
+                                className="sm-adm-icon-del"
+                                aria-label={`Hapus Meja ${t.number}`}
+                                onClick={() => handleRemoveTable(t.number)}
+                              >
+                                <IconTrash size={14} />
+                              </button>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
+              )}
+
+              {/* TAB POS 5: KELOLA AKUN STAF & KASIR (OWNER) */}
+              {activeTab === 'staff' && isOwner && (
+                <PosUsersView embedded currentUserId={currentUser.id} />
+              )}
+
+              {/* TAB 2: EDIT KONTEN LANDING PAGE */}
+              {activeTab === 'landing' && landingDraft && (
+                <form className="sm-adm-section" onSubmit={handleSaveLanding}>
+                  <header className="sm-adm-head">
+                    <div>
+                      <p className="sm-adm-eyebrow">Live CMS Editor</p>
+                      <h1>Konten Landing Page</h1>
+                      <p className="sm-adm-head__desc">
+                        Atur teks utama, gambar hero, pita berjalan, dan banner promosi di halaman depan.
+                      </p>
+                    </div>
+                    <div className="sm-adm-head__actions">
+                      <button type="submit" className="sm-adm-btn-primary" disabled={saving}>
+                        <IconCheck size={15} />
+                        <span>{saving ? 'Menyimpan...' : 'Simpan & Publikasikan'}</span>
+                      </button>
+                    </div>
+                  </header>
+
+                  <div className="sm-adm-card">
+                    <div className="sm-adm-card__header">
+                      <div className="sm-adm-card__title-wrap">
+                        <span className="sm-adm-card__num">01</span>
+                        <div>
+                          <h2>Bagian Hero Utama</h2>
+                          <p className="sm-adm-card__sub">Visual pertama, headline utama, tombol CTA, dan 3 statistik sorotan.</p>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="sm-adm-photo-row">
+                      <img
+                        src={landingDraft.hero.image || '/images/semampire-trailer-cutout.png'}
+                        alt={landingDraft.hero.imageAlt || 'Hero Visual Semampire'}
+                        className="sm-adm-photo-preview sm-adm-photo-preview--contain"
+                      />
+                      <div className="sm-adm-photo-controls">
+                        <label className="sm-adm-upload-btn">
+                          <IconUpload size={14} />
+                          <span>
+                            {uploadingKey === 'landing-hero' ? 'Mengupload...' : 'Ganti Visual Hero'}
+                          </span>
+                          <input
+                            type="file"
+                            accept="image/jpeg,image/png,image/webp"
+                            hidden
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              handleUploadFile(file, 'landing-hero', (url) =>
+                                setLandingDraft((d) => ({
+                                  ...d,
+                                  hero: { ...d.hero, image: url },
+                                }))
+                              );
+                            }}
+                          />
+                        </label>
+                        <small>PNG transparan / WebP / JPG maks 5 MB (tampil di panggung 3D Hero)</small>
+                      </div>
+                    </div>
+
+                    <div className="sm-adm-grid-2">
+                      <label className="sm-adm-field">
+                        <span>Eyebrow Badge</span>
+                        <input
+                          type="text"
+                          value={landingDraft.hero.eyebrow || ''}
+                          onChange={(e) =>
+                            setLandingDraft((d) => ({
+                              ...d,
+                              hero: { ...d.hero, eyebrow: e.target.value },
+                            }))
+                          }
+                        />
+                      </label>
+                      <label className="sm-adm-field">
+                        <span>Judul Hero</span>
+                        <input
+                          type="text"
+                          value={landingDraft.hero.title || ''}
+                          onChange={(e) =>
+                            setLandingDraft((d) => ({
+                              ...d,
+                              hero: { ...d.hero, title: e.target.value },
+                            }))
+                          }
+                        />
+                      </label>
+                    </div>
+
+                    <label className="sm-adm-field">
+                      <span>Subjudul / Deskripsi Hero</span>
+                      <textarea
+                        rows={3}
+                        value={landingDraft.hero.subtitle || ''}
+                        onChange={(e) =>
+                          setLandingDraft((d) => ({
+                            ...d,
+                            hero: { ...d.hero, subtitle: e.target.value },
+                          }))
+                        }
+                      />
+                    </label>
+
+                    <div className="sm-adm-grid-2">
+                      <label className="sm-adm-field">
+                        <span>Label Tombol Utama</span>
+                        <input
+                          type="text"
+                          value={landingDraft.hero.primaryCtaLabel || ''}
+                          onChange={(e) =>
+                            setLandingDraft((d) => ({
+                              ...d,
+                              hero: { ...d.hero, primaryCtaLabel: e.target.value },
+                            }))
+                          }
+                        />
+                      </label>
+                      <label className="sm-adm-field">
+                        <span>Label Tombol Kedua</span>
+                        <input
+                          type="text"
+                          value={landingDraft.hero.secondaryCtaLabel || ''}
+                          onChange={(e) =>
+                            setLandingDraft((d) => ({
+                              ...d,
+                              hero: { ...d.hero, secondaryCtaLabel: e.target.value },
+                            }))
+                          }
+                        />
+                      </label>
+                    </div>
+
+                    <div className="sm-adm-subhead">Statistik Hero (3 Kolom)</div>
+                    <div className="sm-adm-grid-3">
+                      {(landingDraft.hero.stats || []).map((st, idx) => (
+                        <div key={idx} className="sm-adm-mini-box">
+                          <label className="sm-adm-field">
+                            <span>Angka / Nilai #{idx + 1}</span>
+                            <input
+                              type="text"
+                              value={st.value || ''}
+                              onChange={(e) => {
+                                const next = [...landingDraft.hero.stats];
+                                next[idx] = { ...next[idx], value: e.target.value };
+                                setLandingDraft((d) => ({ ...d, hero: { ...d.hero, stats: next } }));
+                              }}
+                            />
+                          </label>
+                          <label className="sm-adm-field">
+                            <span>Keterangan</span>
+                            <input
+                              type="text"
+                              value={st.label || ''}
+                              onChange={(e) => {
+                                const next = [...landingDraft.hero.stats];
+                                next[idx] = { ...next[idx], label: e.target.value };
+                                setLandingDraft((d) => ({ ...d, hero: { ...d.hero, stats: next } }));
+                              }}
+                            />
+                          </label>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="sm-adm-card">
+                    <div className="sm-adm-card__header">
+                      <div className="sm-adm-card__title-wrap">
+                        <span className="sm-adm-card__num">02</span>
+                        <div>
+                          <h2>Pita Ticker Berjalan</h2>
+                          <p className="sm-adm-card__sub">Teks sorotan bergulir otomatis di pita oranye bawah Hero.</p>
+                        </div>
+                      </div>
+                    </div>
+                    <label className="sm-adm-field">
+                      <span>1 baris = 1 item sorotan</span>
+                      <textarea
+                        rows={5}
+                        value={(landingDraft.tickerItems || []).join('\n')}
+                        onChange={(e) =>
+                          setLandingDraft((d) => ({
+                            ...d,
+                            tickerItems: e.target.value
+                              .split('\n')
+                              .map((s) => s.trim())
+                              .filter(Boolean),
+                          }))
+                        }
+                      />
+                    </label>
+                  </div>
+
+                  <div className="sm-adm-card">
+                    <div className="sm-adm-card__header">
+                      <div className="sm-adm-card__title-wrap">
+                        <span className="sm-adm-card__num">03</span>
+                        <div>
+                          <h2>Banner Semampire Experience &amp; Event</h2>
+                          <p className="sm-adm-card__sub">Blok ajakan booking pop-up trailer dan gathering di bagian bawah beranda.</p>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="sm-adm-grid-2">
+                      <label className="sm-adm-field">
+                        <span>Eyebrow</span>
+                        <input
+                          type="text"
+                          value={landingDraft.experience?.eyebrow || ''}
+                          onChange={(e) =>
+                            setLandingDraft((d) => ({
+                              ...d,
+                              experience: { ...d.experience, eyebrow: e.target.value },
+                            }))
+                          }
+                        />
+                      </label>
+                      <label className="sm-adm-field">
+                        <span>Label Tombol Booking</span>
+                        <input
+                          type="text"
+                          value={landingDraft.experience?.ctaLabel || ''}
+                          onChange={(e) =>
+                            setLandingDraft((d) => ({
+                              ...d,
+                              experience: { ...d.experience, ctaLabel: e.target.value },
+                            }))
+                          }
+                        />
+                      </label>
+                    </div>
+                    <label className="sm-adm-field">
+                      <span>Judul Banner</span>
+                      <input
+                        type="text"
+                        value={landingDraft.experience?.title || ''}
+                        onChange={(e) =>
+                          setLandingDraft((d) => ({
+                            ...d,
+                            experience: { ...d.experience, title: e.target.value },
+                          }))
+                        }
+                      />
+                    </label>
+                    <label className="sm-adm-field">
+                      <span>Deskripsi Banner</span>
+                      <textarea
+                        rows={3}
+                        value={landingDraft.experience?.desc || ''}
+                        onChange={(e) =>
+                          setLandingDraft((d) => ({
+                            ...d,
+                            experience: { ...d.experience, desc: e.target.value },
+                          }))
+                        }
+                      />
+                    </label>
+                  </div>
+                </form>
+              )}
+
+              {/* TAB 3: KELOLA MENU & UPLOAD FOTO */}
+              {activeTab === 'menu' && (
+                <section className="sm-adm-section">
+                  <header className="sm-adm-head">
+                    <div>
+                      <p className="sm-adm-eyebrow">Sinkron Website · QR Meja · Kasir POS</p>
+                      <h1>Kelola Menu &amp; Foto Produk</h1>
+                      <p className="sm-adm-head__desc">
+                        Tambah menu baru, atur harga jual &amp; stok, atau ganti foto produk langsung dari satu tempat.
+                      </p>
+                    </div>
+                    <div className="sm-adm-head__actions">
+                      <button type="button" className="sm-adm-btn-primary" onClick={openCreateProduct}>
+                        <IconPlus size={16} /> Tambah Menu Baru
+                      </button>
+                    </div>
+                  </header>
+
+                  <div className="sm-adm-toolbar">
+                    <div className="sm-adm-search">
+                      <IconSearch size={16} />
+                      <input
+                        type="search"
+                        placeholder="Cari nama menu..."
+                        aria-label="Cari nama menu"
+                        value={menuQuery}
+                        onChange={(e) => setMenuQuery(e.target.value)}
+                      />
+                    </div>
+                    <div className="sm-adm-filter-bar">
+                      {['all', 'coffee', 'non-coffee', 'pastry'].map((c) => (
+                        <button
+                          key={c}
+                          type="button"
+                          className={`sm-adm-chip${menuCat === c ? ' sm-adm-chip--active' : ''}`}
+                          onClick={() => setMenuCat(c)}
+                        >
+                          {CATEGORY_LABELS[c]}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="sm-adm-menu-grid">
+                    {filteredProducts.map((p) => (
+                      <article
+                        key={p.product_id}
+                        className={`sm-adm-menu-card${!p.is_available ? ' sm-adm-menu-card--off' : ''}`}
+                      >
+                        <div className="sm-adm-menu-card__media">
+                          <ProductThumb
+                            src={p.image_url || '/images/menu-kopi-susu.jpg'}
+                            alt={p.name}
+                            className="sm-adm-menu-card__img"
+                          />
+                          <span className={`sm-adm-avail${p.is_available ? '' : ' sm-adm-avail--off'}`}>
+                            {p.is_available ? 'Aktif' : 'Nonaktif'}
+                          </span>
+                        </div>
+                        <div className="sm-adm-menu-card__body">
+                          <span className="sm-adm-menu-card__cat">
+                            {CATEGORY_LABELS[p.category_slug] || p.category_slug}
+                          </span>
+                          <h3>{p.name}</h3>
+                          <p className="sm-adm-menu-card__price">
+                            <strong>{formatIDR(p.price)}</strong>
+                            {isOwner && p.hpp !== undefined && <small>HPP {formatIDR(p.hpp)}</small>}
+                          </p>
+                          {p.description && <p className="sm-adm-menu-card__desc">{p.description}</p>}
+                          <div className="sm-adm-menu-card__actions">
+                            <button
+                              type="button"
+                              className="sm-adm-btn-ghost"
+                              onClick={() => openEditProduct(p)}
+                            >
+                              <IconEdit size={14} /> Edit &amp; Foto
+                            </button>
+                            <button
+                              type="button"
+                              className="sm-adm-icon-del"
+                              aria-label={`Hapus ${p.name}`}
+                              onClick={() => handleDeleteProduct(p)}
+                            >
+                              <IconTrash size={15} />
+                            </button>
+                          </div>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {/* TAB 4: KELOLA LOKASI & JAM BUKA */}
+              {activeTab === 'outlets' && (
+                <form className="sm-adm-section" onSubmit={handleSaveOutlets}>
+                  <header className="sm-adm-head">
+                    <div>
+                      <p className="sm-adm-eyebrow">Blok M, Wisma Subud &amp; Cabang Baru</p>
+                      <h1>Kelola Lokasi &amp; Jam Buka</h1>
+                      <p className="sm-adm-head__desc">
+                        Perbarui jam operasional, foto tempat, alamat, dan tautan Google Maps setiap spot Semampire.
+                      </p>
+                    </div>
+                    <div className="sm-adm-head__actions">
+                      <button
+                        type="button"
+                        className="sm-adm-btn-ghost"
+                        onClick={() =>
+                          setOutletsDraft((prev) => [
+                            ...prev,
+                            {
+                              id: `cabang-${Date.now().toString(36)}`,
+                              slug: `semampire-cabang-${prev.length + 1}`,
+                              name: `Semampire Cabang ${prev.length + 1}`,
+                              badge: 'Coffee Space',
+                              handle: '@semampire',
+                              instagram: 'https://www.instagram.com/semampire/',
+                              address: 'Jakarta Selatan',
+                              hours: 'Setiap hari · 08.00 – 22.00 WIB',
+                              vibe: 'Ruang ngopi santai Semampire.',
+                              image: '/images/outlet-subud.jpg',
+                              mapQuery: 'https://www.google.com/maps/search/?api=1&query=Semampire+Jakarta+Selatan',
+                              mapEmbedUrl: 'https://www.google.com/maps?q=Jakarta+Selatan&hl=id&z=15&output=embed',
+                              highlights: ['Kopi segar diracik langsung'],
+                            },
+                          ])
+                        }
+                      >
+                        <IconPlus size={15} /> Tambah Cabang
+                      </button>
+                      <button type="submit" className="sm-adm-btn-primary" disabled={saving}>
+                        <IconCheck size={15} /> {saving ? 'Menyimpan...' : 'Simpan Lokasi'}
+                      </button>
+                    </div>
+                  </header>
+
+                  {outletsDraft.map((outlet, idx) => (
+                    <div key={outlet.id || idx} className="sm-adm-card">
+                      <div className="sm-adm-card__header">
+                        <div className="sm-adm-card__title-wrap">
+                          <span className="sm-adm-card__num">0{idx + 1}</span>
+                          <div>
+                            <h2>{outlet.name || 'Lokasi Baru'}</h2>
+                            <p className="sm-adm-card__sub">{outlet.hours || 'Atur jadwal & peta lokasi'}</p>
+                          </div>
+                        </div>
+                        {outletsDraft.length > 1 && (
+                          <button
+                            type="button"
+                            className="sm-adm-icon-del"
+                            aria-label={`Hapus lokasi ${outlet.name || idx + 1}`}
+                            onClick={() => setOutletsDraft((prev) => prev.filter((_, i) => i !== idx))}
+                          >
+                            <IconTrash size={15} />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="sm-adm-photo-row">
+                        <img
+                          src={outlet.image || '/images/outlet-subud.jpg'}
+                          alt={outlet.name}
+                          className="sm-adm-photo-preview"
+                        />
+                        <div className="sm-adm-photo-controls">
+                          <label className="sm-adm-upload-btn">
+                            <IconUpload size={14} />
+                            <span>
+                              {uploadingKey === `outlet-${idx}` ? 'Mengupload...' : 'Upload Foto Lokasi'}
+                            </span>
+                            <input
+                              type="file"
+                              accept="image/jpeg,image/png,image/webp"
+                              hidden
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                handleUploadFile(file, `outlet-${idx}`, (url) => {
+                                  setOutletsDraft((prev) =>
+                                    prev.map((o, i) => (i === idx ? { ...o, image: url } : o))
+                                  );
+                                });
+                              }}
+                            />
+                          </label>
+                          <small>JPG / PNG / WebP maks 5 MB</small>
+                        </div>
+                      </div>
+
+                      <div className="sm-adm-grid-2">
+                        <label className="sm-adm-field">
+                          <span>Nama Spot</span>
+                          <input
+                            type="text"
+                            value={outlet.name || ''}
+                            onChange={(e) =>
+                              setOutletsDraft((prev) =>
+                                prev.map((o, i) => (i === idx ? { ...o, name: e.target.value } : o))
+                              )
+                            }
+                          />
+                        </label>
+                        <label className="sm-adm-field">
+                          <span>Badge Konsep</span>
+                          <input
+                            type="text"
+                            value={outlet.badge || ''}
+                            onChange={(e) =>
+                              setOutletsDraft((prev) =>
+                                prev.map((o, i) => (i === idx ? { ...o, badge: e.target.value } : o))
+                              )
+                            }
+                          />
+                        </label>
+                        <label className="sm-adm-field">
+                          <span>Jam Operasional</span>
+                          <input
+                            type="text"
+                            value={outlet.hours || ''}
+                            onChange={(e) =>
+                              setOutletsDraft((prev) =>
+                                prev.map((o, i) => (i === idx ? { ...o, hours: e.target.value } : o))
+                              )
+                            }
+                          />
+                        </label>
+                        <label className="sm-adm-field">
+                          <span>Handle Instagram</span>
+                          <input
+                            type="text"
+                            value={outlet.handle || ''}
+                            onChange={(e) =>
+                              setOutletsDraft((prev) =>
+                                prev.map((o, i) => (i === idx ? { ...o, handle: e.target.value } : o))
+                              )
+                            }
+                          />
+                        </label>
+                      </div>
+
+                      <label className="sm-adm-field">
+                        <span>Alamat Lengkap</span>
+                        <input
+                          type="text"
+                          value={outlet.address || ''}
+                          onChange={(e) =>
+                            setOutletsDraft((prev) =>
+                              prev.map((o, i) => (i === idx ? { ...o, address: e.target.value } : o))
+                            )
+                          }
+                        />
+                      </label>
+
+                      <label className="sm-adm-field">
+                        <span>Deskripsi Suasana (Vibe)</span>
+                        <textarea
+                          rows={2}
+                          value={outlet.vibe || ''}
+                          onChange={(e) =>
+                            setOutletsDraft((prev) =>
+                              prev.map((o, i) => (i === idx ? { ...o, vibe: e.target.value } : o))
+                            )
+                          }
+                        />
+                      </label>
+
+                      <div className="sm-adm-grid-2">
+                        <label className="sm-adm-field">
+                          <span>Link Google Maps (Rute)</span>
+                          <input
+                            type="url"
+                            value={outlet.mapQuery || ''}
+                            onChange={(e) =>
+                              setOutletsDraft((prev) =>
+                                prev.map((o, i) => (i === idx ? { ...o, mapQuery: e.target.value } : o))
+                              )
+                            }
+                          />
+                        </label>
+                        <label className="sm-adm-field">
+                          <span>URL Embed Google Maps</span>
+                          <input
+                            type="url"
+                            value={outlet.mapEmbedUrl || ''}
+                            onChange={(e) =>
+                              setOutletsDraft((prev) =>
+                                prev.map((o, i) => (i === idx ? { ...o, mapEmbedUrl: e.target.value } : o))
+                              )
+                            }
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  ))}
+                </form>
+              )}
+
+              {/* TAB 5: KELOLA JOURNAL / CERITA */}
+              {activeTab === 'journal' && (
+                <form className="sm-adm-section" onSubmit={handleSaveJournal}>
+                  <header className="sm-adm-head">
+                    <div>
+                      <p className="sm-adm-eyebrow">Editorial &amp; Cerita di Balik Gelas</p>
+                      <h1>Kelola Journal &amp; Artikel</h1>
+                      <p className="sm-adm-head__desc">
+                        Publikasikan cerita racikan, kolaborasi pop-up, dan berita terbaru Semampire.
+                      </p>
+                    </div>
+                    <div className="sm-adm-head__actions">
+                      <button
+                        type="button"
+                        className="sm-adm-btn-ghost"
+                        onClick={() =>
+                          setJournalDraft((prev) => [
+                            {
+                              id: Date.now(),
+                              slug: `cerita-${Date.now().toString(36)}`,
+                              title: 'Cerita Baru Semampire',
+                              date: new Date().toISOString().slice(0, 10),
+                              dateFormatted: new Intl.DateTimeFormat('id-ID', {
+                                day: '2-digit',
+                                month: 'short',
+                                year: 'numeric',
+                              }).format(new Date()),
+                              excerpt: 'Ringkasan cerita terbaru dari slow bar Semampire.',
+                              featuredImage: '/images/menu-kopi-susu.jpg',
+                              paragraphs: ['Tulis isi cerita lengkap di sini...'],
+                            },
+                            ...prev,
+                          ])
+                        }
+                      >
+                        <IconPlus size={15} /> Tambah Cerita
+                      </button>
+                      <button type="submit" className="sm-adm-btn-primary" disabled={saving}>
+                        <IconCheck size={15} /> {saving ? 'Menyimpan...' : 'Simpan Journal'}
+                      </button>
+                    </div>
+                  </header>
+
+                  {journalDraft.map((art, idx) => (
+                    <div key={art.id || idx} className="sm-adm-card">
+                      <div className="sm-adm-card__header">
+                        <div className="sm-adm-card__title-wrap">
+                          <span className="sm-adm-card__num">0{idx + 1}</span>
+                          <div>
+                            <h2>{art.title || 'Cerita Tanpa Judul'}</h2>
+                            <p className="sm-adm-card__sub">{art.dateFormatted || 'Draft artikel'}</p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="sm-adm-icon-del"
+                          aria-label={`Hapus cerita ${art.title || idx + 1}`}
+                          onClick={() => setJournalDraft((prev) => prev.filter((_, i) => i !== idx))}
+                        >
+                          <IconTrash size={15} />
+                        </button>
+                      </div>
+
+                      <div className="sm-adm-photo-row">
+                        <img
+                          src={art.featuredImage || '/images/menu-mont-blanc.jpg'}
+                          alt={art.title}
+                          className="sm-adm-photo-preview"
+                        />
+                        <div className="sm-adm-photo-controls">
+                          <label className="sm-adm-upload-btn">
+                            <IconUpload size={14} />
+                            <span>
+                              {uploadingKey === `journal-${idx}` ? 'Mengupload...' : 'Upload Foto Cover'}
+                            </span>
+                            <input
+                              type="file"
+                              accept="image/jpeg,image/png,image/webp"
+                              hidden
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                handleUploadFile(file, `journal-${idx}`, (url) => {
+                                  setJournalDraft((prev) =>
+                                    prev.map((a, i) => (i === idx ? { ...a, featuredImage: url } : a))
+                                  );
+                                });
+                              }}
+                            />
+                          </label>
+                          <small>Tampil di Landing Page &amp; halaman Cerita</small>
+                        </div>
+                      </div>
+
+                      <div className="sm-adm-grid-2">
+                        <label className="sm-adm-field">
+                          <span>Judul Cerita</span>
+                          <input
+                            type="text"
+                            value={art.title || ''}
+                            onChange={(e) =>
+                              setJournalDraft((prev) =>
+                                prev.map((a, i) => (i === idx ? { ...a, title: e.target.value } : a))
+                              )
+                            }
+                          />
+                        </label>
+                        <label className="sm-adm-field">
+                          <span>Tanggal Tampil</span>
+                          <input
+                            type="text"
+                            value={art.dateFormatted || ''}
+                            onChange={(e) =>
+                              setJournalDraft((prev) =>
+                                prev.map((a, i) => (i === idx ? { ...a, dateFormatted: e.target.value } : a))
+                              )
+                            }
+                          />
+                        </label>
+                      </div>
+
+                      <label className="sm-adm-field">
+                        <span>Ringkasan Singkat (Excerpt)</span>
+                        <input
+                          type="text"
+                          value={art.excerpt || ''}
+                          onChange={(e) =>
+                            setJournalDraft((prev) =>
+                              prev.map((a, i) => (i === idx ? { ...a, excerpt: e.target.value } : a))
+                            )
+                          }
+                        />
+                      </label>
+
+                      <label className="sm-adm-field">
+                        <span>Isi Artikel (pisahkan paragraf dengan baris kosong)</span>
+                        <textarea
+                          rows={4}
+                          value={(art.paragraphs || []).join('\n\n')}
+                          onChange={(e) =>
+                            setJournalDraft((prev) =>
+                              prev.map((a, i) =>
+                                i === idx
+                                  ? {
+                                      ...a,
+                                      paragraphs: e.target.value
+                                        .split(/\n{2,}/)
+                                        .map((s) => s.trim())
+                                        .filter(Boolean),
+                                    }
+                                  : a
+                              )
+                            )
+                          }
+                        />
+                      </label>
+                    </div>
+                  ))}
+                </form>
+              )}
+            </motion.div>
+          </AnimatePresence>
+        </main>
+      </div>
+
+      {/* Modal Void / Refund Transaksi */}
+      <PosVoidDialog
+        order={voidTargetOrder}
+        userRole={currentUser.role}
+        onClose={() => setVoidTargetOrder(null)}
+        onSuccess={(order, type) => {
+          showToast(
+            `${order.orderNumber} berhasil di-${type === 'refunded' ? 'refund' : 'void'}.`
+          );
+          loadAdminData();
+        }}
+      />
+
+      {/* Modal Tambah / Edit Menu & Upload Foto */}
+      <dialog
+        ref={productDialogRef}
+        className="sm-adm-dialog"
+        aria-labelledby="adm-prod-title"
+        {...{ closedby: 'any' }}
+        onClose={() => setProductModalOpen(false)}
+      >
+        <form className="sm-adm-dialog__box" onSubmit={handleSaveProduct}>
+          <div className="sm-adm-dialog__head">
+            <h1 id="adm-prod-title">
+              {productForm.productId ? 'Edit Menu & Foto' : 'Tambah Menu Baru'}
+            </h1>
+            <button
+              type="button"
+              className="sm-adm-dialog__close"
+              aria-label="Tutup modal"
+              onClick={() => setProductModalOpen(false)}
+            >
+              <IconClose size={18} />
+            </button>
+          </div>
+
+          <div className="sm-adm-photo-row">
+            <img
+              src={productForm.imageUrl || '/images/menu-kopi-susu.jpg'}
+              alt={productForm.name || 'Preview'}
+              className="sm-adm-photo-preview"
+            />
+            <div className="sm-adm-photo-controls">
+              <label className="sm-adm-upload-btn">
+                <IconUpload size={14} />
+                <span>
+                  {uploadingKey === 'product-modal' ? 'Mengupload...' : 'Upload Foto Produk'}
+                </span>
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  hidden
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    handleUploadFile(file, 'product-modal', (url) =>
+                      setProductForm((f) => ({ ...f, imageUrl: url }))
+                    );
+                  }}
+                />
+              </label>
+              <small>JPG / PNG / WebP maks 5 MB (tersimpan lokal)</small>
+            </div>
+          </div>
+
+          <div className="sm-adm-grid-2">
+            <label className="sm-adm-field">
+              <span>Nama Menu *</span>
+              <input
+                type="text"
+                required
+                autoFocus
+                value={productForm.name}
+                onChange={(e) => setProductForm((f) => ({ ...f, name: e.target.value }))}
+              />
+            </label>
+            <label className="sm-adm-field">
+              <span>Kategori</span>
+              <select
+                value={productForm.categorySlug}
+                onChange={(e) => setProductForm((f) => ({ ...f, categorySlug: e.target.value }))}
+              >
+                <option value="coffee">Coffee</option>
+                <option value="non-coffee">Non Coffee</option>
+                <option value="pastry">Pastry &amp; Paket</option>
+              </select>
+            </label>
+            <label className="sm-adm-field">
+              <span>Harga Jual (Rp) *</span>
+              <input
+                type="number"
+                min="1000"
+                step="500"
+                required
+                value={productForm.price}
+                onChange={(e) => setProductForm((f) => ({ ...f, price: e.target.value }))}
+              />
+            </label>
+            {isOwner && (
+              <label className="sm-adm-field">
+                <span>HPP / Modal (Rp)</span>
+                <input
+                  type="number"
+                  min="0"
+                  step="500"
+                  value={productForm.hpp}
+                  onChange={(e) => setProductForm((f) => ({ ...f, hpp: e.target.value }))}
+                />
+              </label>
+            )}
+          </div>
+
+          <div className="sm-adm-grid-2">
+            <label className="sm-adm-field">
+              <span>Stok Porsi (kosongkan = tak terbatas)</span>
+              <input
+                type="number"
+                min="0"
+                placeholder="Tak terbatas"
+                value={productForm.stockQty}
+                onChange={(e) => setProductForm((f) => ({ ...f, stockQty: e.target.value }))}
+              />
+            </label>
+            <label className="sm-adm-check-field">
+              <input
+                type="checkbox"
+                checked={productForm.isAvailable}
+                onChange={(e) => setProductForm((f) => ({ ...f, isAvailable: e.target.checked }))}
+              />
+              <span>Tampilkan di Website &amp; Kasir (Tersedia)</span>
+            </label>
+          </div>
+
+          <label className="sm-adm-field">
+            <span>Deskripsi Singkat Menu</span>
+            <textarea
+              rows={3}
+              value={productForm.description}
+              onChange={(e) => setProductForm((f) => ({ ...f, description: e.target.value }))}
+              placeholder="cth. Espresso house-blend dengan susu creamy dan gula aren..."
+            />
+          </label>
+
+          <div className="sm-adm-dialog__foot">
+            <button
+              type="button"
+              className="sm-adm-btn-ghost"
+              onClick={() => setProductModalOpen(false)}
+            >
+              Batal
+            </button>
+            <button type="submit" className="sm-adm-btn-primary" disabled={saving}>
+              <IconCheck size={15} /> {saving ? 'Menyimpan...' : 'Simpan Menu'}
+            </button>
+          </div>
+        </form>
+      </dialog>
+    </div>
+  );
+}
