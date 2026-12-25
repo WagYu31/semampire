@@ -122,20 +122,30 @@ function formatCountdown(sec) {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-export function parseTableFromQr(rawValue) {
+export function parseQrTablePayload(rawValue) {
   const text = String(rawValue || '').trim();
-  if (!text) return '';
+  if (!text) return null;
   try {
     const parsed = new URL(text);
-    const param = (parsed.searchParams.get('meja') || parsed.searchParams.get('table') || '').trim();
-    if (param) return param.slice(0, 10);
+    const meja = (parsed.searchParams.get('meja') || parsed.searchParams.get('table') || '').trim();
+    const cabang = (parsed.searchParams.get('cabang') || '').trim().toLowerCase();
+    if (meja) {
+      return {
+        meja: meja.slice(0, 10),
+        cabang: cabang === 'subud' || cabang === 'blok-m' ? cabang : '',
+      };
+    }
   } catch {
     // not a full URL, check direct table pattern
   }
   const match = text.match(/(?:meja|table)[\s:=_-]*([a-z0-9-]{1,10})/i);
-  if (match) return match[1].toUpperCase();
-  if (/^[0-9]{1,3}$/.test(text)) return text.padStart(2, '0');
-  return '';
+  if (match) return { meja: match[1].toUpperCase(), cabang: '' };
+  if (/^[0-9]{1,3}$/.test(text)) return { meja: text.padStart(2, '0'), cabang: '' };
+  return null;
+}
+
+export function parseTableFromQr(rawValue) {
+  return parseQrTablePayload(rawValue)?.meja || '';
 }
 
 export function TableOrderPage() {
@@ -190,7 +200,6 @@ export function TableOrderPage() {
   const [qrisCountdown, setQrisCountdown] = useState(300);
 
   const [tableModalOpen, setTableModalOpen] = useState(false);
-  const [pickerBranch, setPickerBranch] = useState('blok-m');
   const [pendingReviewAfterTable, setPendingReviewAfterTable] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraStatus, setCameraStatus] = useState('');
@@ -358,13 +367,12 @@ export function TableOrderPage() {
     const dlg = tableDialogRef.current;
     if (!dlg) return;
     if (tableModalOpen && !dlg.open) {
-      setPickerBranch(activeOutletSlug === 'subud' ? 'subud' : 'blok-m');
       dlg.showModal();
     } else if (!tableModalOpen && dlg.open) {
       stopCamera();
       dlg.close();
     }
-  }, [tableModalOpen, activeOutletSlug, stopCamera]);
+  }, [tableModalOpen, stopCamera]);
 
   const selectTableNumber = useCallback(
     (num, explicitBranch = '') => {
@@ -391,53 +399,80 @@ export function TableOrderPage() {
     [pendingReviewAfterTable, setSearchParams, stopCamera, tables]
   );
 
-  const pickerTables = useMemo(() => {
-    const filtered = tables.filter((t) =>
-      pickerBranch === 'subud' ? /subud/i.test(t.area || '') : !/subud/i.test(t.area || '')
-    );
-    return filtered.length > 0 ? filtered : tables;
-  }, [tables, pickerBranch]);
-
-  const startQrCamera = useCallback(async () => {
-    setCameraStatus('');
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraStatus(
-        'Akses kamera tidak tersedia di browser ini. Anda bisa scan QR langsung dari Kamera HP atau pilih nomor meja di bawah.'
-      );
-      return;
+  // Attach active MediaStream reliably once <video> is mounted and run live QR decoding (Android BarcodeDetector + iOS Safari jsQR fallback)
+  useEffect(() => {
+    if (!cameraActive || !streamRef.current) return undefined;
+    let cancelled = false;
+    const videoEl = videoRef.current;
+    if (videoEl) {
+      videoEl.srcObject = streamRef.current;
+      videoEl.play().catch(() => {});
     }
-    const hasDetector = typeof window !== 'undefined' && 'BarcodeDetector' in window;
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
-        audio: false,
-      });
-      streamRef.current = stream;
-      setCameraActive(true);
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => {});
+
+    const startDecode = async () => {
+      const hasNativeDetector = typeof window !== 'undefined' && 'BarcodeDetector' in window;
+      let detector = null;
+      let jsQR = null;
+      let canvas = null;
+      let ctx = null;
+
+      if (hasNativeDetector) {
+        try {
+          detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+        } catch {
+          detector = null;
+        }
       }
-      if (!hasDetector) {
-        setCameraStatus(
-          'Kamera aktif, namun browser ini belum mendukung auto-deteksi QR. Gunakan Kamera bawaan HP ke stiker QR meja, atau pilih meja di bawah.'
-        );
-        return;
+      if (!detector) {
+        try {
+          const mod = await import('jsqr');
+          jsQR = mod.default;
+          canvas = document.createElement('canvas');
+          ctx = canvas.getContext('2d', { willReadFrequently: true });
+        } catch {
+          if (!cancelled) {
+            setCameraStatus(
+              'Gunakan aplikasi Kamera bawaan HP Anda ke stiker QR di meja untuk langsung membuka nomor meja.'
+            );
+          }
+          return;
+        }
       }
-      const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+
       let busy = false;
-      const scanLoop = async () => {
-        if (!streamRef.current || !videoRef.current) return;
-        if (!busy && videoRef.current.readyState >= 2) {
+      let lastScanTs = 0;
+
+      const scanLoop = async (ts = 0) => {
+        if (cancelled || !streamRef.current || !videoRef.current) return;
+        const vid = videoRef.current;
+        if (!busy && vid.readyState >= 2 && ts - lastScanTs >= 120) {
+          lastScanTs = ts;
           busy = true;
           try {
-            const codes = await detector.detect(videoRef.current);
-            for (const code of codes) {
-              const foundTable = parseTableFromQr(code.rawValue);
-              if (foundTable) {
-                selectTableNumber(foundTable);
+            let rawValue = '';
+            if (detector) {
+              const codes = await detector.detect(vid);
+              rawValue = codes[0]?.rawValue || '';
+            } else if (jsQR && canvas && ctx && vid.videoWidth > 0 && vid.videoHeight > 0) {
+              const scale = Math.min(1, 560 / vid.videoWidth);
+              const w = Math.max(160, Math.round(vid.videoWidth * scale));
+              const h = Math.max(120, Math.round(vid.videoHeight * scale));
+              if (canvas.width !== w || canvas.height !== h) {
+                canvas.width = w;
+                canvas.height = h;
+              }
+              ctx.drawImage(vid, 0, 0, w, h);
+              const imgData = ctx.getImageData(0, 0, w, h);
+              const decoded = jsQR(imgData.data, w, h, { inversionAttempts: 'dontInvert' });
+              rawValue = decoded?.data || '';
+            }
+            if (rawValue) {
+              const parsedQr = parseQrTablePayload(rawValue);
+              if (parsedQr?.meja) {
+                selectTableNumber(parsedQr.meja, parsedQr.cabang);
                 return;
               }
+              setCameraStatus('Kode QR tidak dikenali sebagai QR meja Semampire. Arahkan ke stiker QR meja.');
             }
           } catch {
             // ignore transient frame decode error
@@ -448,13 +483,40 @@ export function TableOrderPage() {
         scanRafRef.current = requestAnimationFrame(scanLoop);
       };
       scanRafRef.current = requestAnimationFrame(scanLoop);
+    };
+
+    startDecode();
+    return () => {
+      cancelled = true;
+      if (scanRafRef.current) {
+        cancelAnimationFrame(scanRafRef.current);
+        scanRafRef.current = 0;
+      }
+    };
+  }, [cameraActive, selectTableNumber]);
+
+  const startQrCamera = useCallback(async () => {
+    setCameraStatus('');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraStatus(
+        'Kamera tidak dapat diakses dari browser ini. Arahkan Kamera bawaan HP Anda langsung ke stiker QR di meja.'
+      );
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      setCameraActive(true);
     } catch {
       stopCamera();
       setCameraStatus(
-        'Izin kamera ditolak atau tidak ditemukan. Izinkan akses kamera untuk scan QR, atau pilih nomor meja di bawah.'
+        'Izin kamera ditolak. Aktifkan izin kamera browser atau scan stiker QR meja lewat Kamera bawaan HP.'
       );
     }
-  }, [selectTableNumber, stopCamera]);
+  }, [stopCamera]);
 
   useEffect(() => {
     if (sheetStep !== 'qris') return undefined;
@@ -781,7 +843,7 @@ export function TableOrderPage() {
               onClick={() => setTableModalOpen(true)}
             >
               <IconQrCode size={15} />
-              <span>{tableNumber ? `Meja ${tableNumber}` : 'Pilih Meja'}</span>
+              <span>{tableNumber ? `Meja ${tableNumber}` : 'Scan QR Meja'}</span>
             </button>
           </div>
         </header>
@@ -1353,7 +1415,7 @@ export function TableOrderPage() {
                     <span className="cw-to-dock__count">{totalItems}</span>
                     <span>
                       <strong>Lihat Pesanan</strong>
-                      <small>{tableNumber ? `Meja ${tableNumber}` : 'Pilih nomor meja'}</small>
+                      <small>{tableNumber ? `Meja ${tableNumber}` : 'Scan QR meja untuk checkout'}</small>
                     </span>
                   </span>
                   <strong className="cw-to-dock__price">{formatIDR(totals.total)} →</strong>
@@ -1446,16 +1508,16 @@ export function TableOrderPage() {
           <span className="cw-to-sheet-grabber" aria-hidden="true" />
           <div className="cw-to-dialog__head">
             <div>
-              <p className="cw-to-dialog__eyebrow">Lokasi Duduk</p>
+              <p className="cw-to-dialog__eyebrow">Verifikasi Meja</p>
               <h1 id="to-scan-title" className="cw-to-dialog__title">
-                Pilih Meja Anda
+                Scan QR di Meja Anda
               </h1>
-              <p>Scan stiker QR di meja atau pilih cabang &amp; nomor meja.</p>
+              <p>Arahkan kamera ke stiker QR fisik di meja Semampire untuk memesan.</p>
             </div>
             <button
               type="button"
               className="cw-to-dialog__close"
-              aria-label="Tutup pilihan meja"
+              aria-label="Tutup scan QR"
               onClick={() => {
                 stopCamera();
                 setTableModalOpen(false);
@@ -1465,13 +1527,28 @@ export function TableOrderPage() {
             </button>
           </div>
 
+          {tableNumber && (
+            <div className="cw-to-verified-pill" role="status">
+              <IconCheck size={14} />
+              <span>
+                Terhubung ke <strong>Meja {tableNumber}</strong> ·{' '}
+                {OUTLET_LABELS[activeOutletSlug] || 'Blok M'}
+              </span>
+            </div>
+          )}
+
           <div className="cw-to-scanner">
             {cameraActive ? (
               <div className="cw-to-scanner__active">
                 <div className="cw-to-scanner__frame">
                   <video ref={videoRef} playsInline muted className="cw-to-scanner__video" />
-                  <span className="cw-to-scanner__reticle" aria-hidden="true" />
+                  <span className="cw-to-scanner__reticle" aria-hidden="true">
+                    <span className="cw-to-scanner__beam" />
+                  </span>
                 </div>
+                <p className="cw-to-scanner__live-hint">
+                  Posisikan stiker QR meja tepat di dalam kotak pemindai...
+                </p>
                 <button
                   type="button"
                   className="cw-to-scanner__stop"
@@ -1491,8 +1568,8 @@ export function TableOrderPage() {
                   <IconQrCode size={22} />
                 </span>
                 <span className="cw-to-scanner__hero-copy">
-                  <strong>Scan QR Stiker Meja</strong>
-                  <small>Otomatis deteksi cabang &amp; nomor meja</small>
+                  <strong>{tableNumber ? 'Pindah / Scan Ulang Meja' : 'Buka Kamera & Scan QR'}</strong>
+                  <small>Nomor meja &amp; cabang terdeteksi otomatis</small>
                 </span>
                 <span className="cw-to-scanner__hero-cta">Scan</span>
               </button>
@@ -1504,47 +1581,19 @@ export function TableOrderPage() {
             )}
           </div>
 
-          <div className="cw-to-sheet-divider" aria-hidden="true">
-            <span>atau pilih manual</span>
-          </div>
-
-          <div className="cw-to-table-picker">
-            <div className="cw-to-branch-seg" role="group" aria-label="Pilih cabang Semampire">
-              <button
-                type="button"
-                aria-pressed={pickerBranch === 'blok-m'}
-                onClick={() => setPickerBranch('blok-m')}
-              >
-                <strong>Blok M</strong>
-                <small>Slow Bar</small>
-              </button>
-              <button
-                type="button"
-                aria-pressed={pickerBranch === 'subud'}
-                onClick={() => setPickerBranch('subud')}
-              >
-                <strong>Wisma Subud</strong>
-                <small>Courtyard</small>
-              </button>
+          <div className="cw-to-qr-howto">
+            <div className="cw-to-qr-howto__item">
+              <span className="cw-to-qr-howto__num">1</span>
+              <p>
+                <strong>Temukan stiker QR</strong> di sudut meja Semampire Blok M atau Wisma Subud.
+              </p>
             </div>
-
-            <div className="cw-to-table-grid">
-              {pickerTables.map((t) => {
-                const active = tableNumber === t.number;
-                return (
-                  <button
-                    key={t.number}
-                    type="button"
-                    className={`cw-to-table-chip${active ? ' cw-to-table-chip--active' : ''}`}
-                    aria-pressed={active}
-                    onClick={() => selectTableNumber(t.number, pickerBranch)}
-                  >
-                    <span className="cw-to-table-chip__lbl">MEJA</span>
-                    <strong className="cw-to-table-chip__num">{t.number}</strong>
-                    {active && <span className="cw-to-table-chip__dot" aria-hidden="true" />}
-                  </button>
-                );
-              })}
+            <div className="cw-to-qr-howto__item">
+              <span className="cw-to-qr-howto__num">2</span>
+              <p>
+                <strong>Bisa langsung pakai Kamera bawaan HP</strong> — aplikasi otomatis terkunci ke
+                nomor meja Anda agar pesanan tidak salah antar.
+              </p>
             </div>
           </div>
         </div>
