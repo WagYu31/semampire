@@ -1772,6 +1772,28 @@
   font-weight: 700;
 }
 
+.cw-to-tracker-customer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 11px;
+  background: #ffffff;
+  border: 0.5px solid rgba(0, 0, 0, 0.06);
+  font-size: 0.84rem;
+}
+
+.cw-to-tracker-customer span {
+  color: var(--to-muted);
+  font-weight: 500;
+}
+
+.cw-to-tracker-customer strong {
+  color: var(--to-ink);
+  font-weight: 700;
+}
+
 .cw-to-pay-status {
   padding: 4px 10px;
   border-radius: 999px;

@@ -1126,6 +1126,13 @@ export function TableOrderPage() {
                   </span>
                 </div>
 
+                {trackedOrder.customerName && (
+                  <div className="cw-to-tracker-customer">
+                    <span>Atas Nama</span>
+                    <strong>{trackedOrder.customerName}</strong>
+                  </div>
+                )}
+
                 <ul className="cw-to-tracker-items" role="list">
                   {trackedOrder.items.map((item) => (
                     <li key={item.id}>
@@ -1231,6 +1238,7 @@ export function TableOrderPage() {
                             {ord.orderNumber} · {ord.tableNumber ? `Meja ${ord.tableNumber}` : 'Ambil di Bar'}
                           </strong>
                           <small>
+                            {ord.customerName ? `${ord.customerName} · ` : ''}
                             {OUTLET_LABELS[ord.outletSlug] || 'Blok M'} · {formatOrderTime(ord.createdAt)}
                           </small>
                         </div>
