@@ -41,6 +41,12 @@ import { posApi } from '../utils/posApi';
 import { usePwaInstall } from '../utils/pwa';
 
 const CAT_ORDER = ['all', 'coffee', 'non-coffee', 'pastry'];
+const MOBILE_CAT_LABELS = {
+  all: 'Semua',
+  coffee: 'Coffee',
+  'non-coffee': 'Non Coffee',
+  pastry: 'Pastry',
+};
 const QUICK_NOTES = ['Less Ice', 'Less Sugar', 'Normal Ice', 'No Sugar', 'Hot'];
 const STATUS_STEPS = ['new', 'preparing', 'ready', 'completed'];
 const GUEST_ORDER_IDS_KEY = 'sm_guest_order_ids_v1';
@@ -741,16 +747,16 @@ export function TableOrderPage() {
         <header className="cw-to-header">
           <div className="cw-to-header__inner">
             <div className="cw-to-header__brand">
-              <span className="cw-to-header__emblem">
-                <img src={siteConfig.logo} alt={siteConfig.shortName} width="26" height="26" />
-              </span>
-              <div className="cw-to-header__titles">
-                <p className="cw-to-header__name">Semampire</p>
-                <p className="cw-to-header__sub">
-                  <span className="cw-to-live-dot" aria-hidden="true" />
-                  <span>{OUTLET_LABELS[activeOutletSlug] || 'Blok M'}</span>
-                </p>
-              </div>
+              <img
+                src={siteConfig.logoWide}
+                alt="Semampire Coffee"
+                height="24"
+                className="cw-to-header__wordmark"
+              />
+              <p className="cw-to-header__sub">
+                <span className="cw-to-live-dot" aria-hidden="true" />
+                <span>{OUTLET_LABELS[activeOutletSlug] || 'Blok M'}</span>
+              </p>
             </div>
 
             <button
@@ -1243,7 +1249,7 @@ export function TableOrderPage() {
                     aria-pressed={activeCat === slug}
                     onClick={() => setActiveCat(slug)}
                   >
-                    {CATEGORY_LABELS[slug]}
+                    {MOBILE_CAT_LABELS[slug] || CATEGORY_LABELS[slug]}
                   </button>
                 ))}
               </div>

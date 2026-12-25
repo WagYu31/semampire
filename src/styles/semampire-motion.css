@@ -1738,8 +1738,7 @@
 }
 
 .cw-pos-receipt__logo,
-.cw-pos-qr-card__brand img,
-.cw-to-header__brand img {
+.cw-pos-qr-card__brand img {
   background: #09090b !important;
   border-radius: 10px !important;
   padding: 3px !important;
@@ -3212,72 +3211,6 @@
 .sm-cust-pwa-modal__skip:hover {
   background: rgba(255, 255, 255, 0.06);
   color: #ffffff;
-}
-
-/* Compact top install bar on /order for QR scanners on browser */
-.cw-to-install-bar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 10px 14px 0;
-  padding: 10px 12px;
-  border-radius: 14px;
-  background: #0e0e12;
-  color: #ffffff;
-  border: 1px solid rgba(254, 91, 12, 0.38);
-}
-
-.cw-to-install-bar__icon {
-  border-radius: 9px;
-  flex-shrink: 0;
-}
-
-.cw-to-install-bar__text {
-  flex: 1;
-  min-inline-size: 0;
-}
-
-.cw-to-install-bar__text strong {
-  display: block;
-  font-size: 0.82rem;
-  line-height: 1.25;
-}
-
-.cw-to-install-bar__text span {
-  display: block;
-  font-size: 0.72rem;
-  color: #a1a1aa;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.cw-to-install-bar__btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-block-size: 34px;
-  padding: 6px 11px;
-  border: 0;
-  border-radius: 9px;
-  background: var(--sm-orange);
-  color: #09090b;
-  font-size: 0.76rem;
-  font-weight: 800;
-  flex-shrink: 0;
-}
-
-.cw-to-install-bar__close {
-  inline-size: 28px;
-  block-size: 28px;
-  border: 0;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
-  color: #a1a1aa;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
 }
 
 

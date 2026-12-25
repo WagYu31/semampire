@@ -29,11 +29,12 @@ export const CATEGORY_LABELS = {
 
 export function formatIDR(amount) {
   const safe = Number.isFinite(amount) ? Math.round(amount) : 0;
-  return new Intl.NumberFormat('id-ID', {
+  const formatted = new Intl.NumberFormat('id-ID', {
     style: 'currency',
     currency: 'IDR',
     maximumFractionDigits: 0,
   }).format(safe);
+  return formatted.replace(/^(-?)Rp\s*/, '$1Rp ');
 }
 
 /**
