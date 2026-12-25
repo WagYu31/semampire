@@ -887,12 +887,44 @@
 
 .cw-to-dialog__sticky-top {
   flex-shrink: 0;
-  padding: 12px 20px 14px;
+  padding: 6px 20px 14px;
   background: #ffffff;
   border-block-end: 0.5px solid var(--to-hairline);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
+}
+
+.cw-to-sheet-handle {
+  cursor: grab;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.cw-to-dialog__box--dragging .cw-to-sheet-handle {
+  cursor: grabbing;
+}
+
+.cw-to-dialog__box--dragging {
+  will-change: transform;
+}
+
+.cw-to-sheet-grabber-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 100%;
+  min-block-size: 24px;
+  padding: 4px 0 2px;
+  border: 0;
+  background: transparent;
+  cursor: grab;
+  touch-action: none;
+}
+
+.cw-to-sheet-grabber-btn:focus {
+  outline: none;
 }
 
 .cw-to-dialog__scroll {
@@ -909,12 +941,17 @@
 
 .cw-to-sheet-grabber {
   display: block;
-  inline-size: 38px;
+  inline-size: 40px;
   block-size: 5px;
   border-radius: 999px;
   background: #d1d1d6;
-  margin: -2px auto 2px;
   flex-shrink: 0;
+  transition: background-color 0.14s ease, transform 0.14s ease;
+}
+
+.cw-to-dialog__box--dragging .cw-to-sheet-grabber {
+  background: #aeaeb2;
+  transform: scaleX(1.12);
 }
 
 @media (max-width: 640px) {
@@ -928,6 +965,18 @@
     border-radius: 28px 28px 0 0;
     padding: 12px 18px max(22px, env(safe-area-inset-bottom, 0px));
     max-block-size: 90dvh;
+  }
+
+  .cw-to-dialog__box--sticky {
+    padding: 0;
+  }
+
+  .cw-to-dialog__sticky-top {
+    padding: 6px 18px 12px;
+  }
+
+  .cw-to-dialog__scroll {
+    padding: 14px 18px max(22px, env(safe-area-inset-bottom, 0px));
   }
 
   /* iOS Safari virtual-keyboard-safe sheet positioning */

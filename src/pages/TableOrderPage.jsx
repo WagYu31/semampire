@@ -122,6 +122,122 @@ function formatCountdown(sec) {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+/**
+ * Native iOS-style swipe-down-to-dismiss gesture for bottom-sheet modals.
+ * Uses Pointer Capture on the sheet grabber/header handle + velocity/distance threshold.
+ */
+function useSheetSwipeDismiss({ boxRef, onDismiss, disabled = false }) {
+  const dragRef = useRef({
+    active: false,
+    pointerId: null,
+    startY: 0,
+    startTime: 0,
+    lastDy: 0,
+    moved: false,
+  });
+
+  const resetBox = useCallback(() => {
+    const box = boxRef.current;
+    if (!box) return;
+    box.style.transition = '';
+    box.style.transform = '';
+    box.classList.remove('cw-to-dialog__box--dragging');
+  }, [boxRef]);
+
+  const onPointerDown = useCallback(
+    (e) => {
+      if (disabled) return;
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      const hitControl = e.target.closest('button:not(.cw-to-sheet-grabber-btn), input, textarea, select, a');
+      if (hitControl) return;
+      const box = boxRef.current;
+      if (!box) return;
+
+      dragRef.current = {
+        active: true,
+        pointerId: e.pointerId,
+        startY: e.clientY,
+        startTime: performance.now(),
+        lastDy: 0,
+        moved: false,
+      };
+      box.style.transition = 'none';
+      box.classList.add('cw-to-dialog__box--dragging');
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore if pointer capture is unavailable
+      }
+    },
+    [boxRef, disabled]
+  );
+
+  const onPointerMove = useCallback(
+    (e) => {
+      const st = dragRef.current;
+      if (!st.active || st.pointerId !== e.pointerId) return;
+      const box = boxRef.current;
+      if (!box) return;
+      const rawDy = e.clientY - st.startY;
+      if (Math.abs(rawDy) > 6) st.moved = true;
+      // Rubber-band resistance if pulling up; 1:1 follow when swiping down
+      const dy = rawDy < 0 ? Math.max(-22, rawDy * 0.16) : rawDy;
+      st.lastDy = dy;
+      box.style.transform = `translate3d(0, ${Math.round(dy)}px, 0)`;
+    },
+    [boxRef]
+  );
+
+  const finishDrag = useCallback(
+    (e, cancelled = false) => {
+      const st = dragRef.current;
+      if (!st.active || (e && st.pointerId !== e.pointerId)) return;
+      st.active = false;
+      const box = boxRef.current;
+      if (!box) return;
+      box.classList.remove('cw-to-dialog__box--dragging');
+
+      const dy = st.lastDy;
+      const elapsed = Math.max(1, performance.now() - st.startTime);
+      const velocity = dy / elapsed; // px per ms
+      const shouldDismiss = !cancelled && (dy > 82 || (dy > 28 && velocity > 0.42));
+
+      if (shouldDismiss) {
+        box.style.transition = 'transform 0.18s cubic-bezier(0.4, 0, 1, 1)';
+        box.style.transform = 'translate3d(0, 105%, 0)';
+        window.setTimeout(() => {
+          resetBox();
+          onDismiss();
+        }, 175);
+      } else {
+        box.style.transition = 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1)';
+        box.style.transform = 'translate3d(0, 0, 0)';
+        window.setTimeout(resetBox, 250);
+      }
+    },
+    [boxRef, onDismiss, resetBox]
+  );
+
+  const onGrabberClick = useCallback(() => {
+    if (disabled || dragRef.current.moved) {
+      dragRef.current.moved = false;
+      return;
+    }
+    onDismiss();
+  }, [disabled, onDismiss]);
+
+  return {
+    handleProps: {
+      onPointerDown,
+      onPointerMove,
+      onPointerUp: (e) => finishDrag(e, false),
+      onPointerCancel: (e) => finishDrag(e, true),
+    },
+    onGrabberClick,
+    resetBox,
+  };
+}
+
 export function parseQrTablePayload(rawValue) {
   const text = String(rawValue || '').trim();
   if (!text) return null;
@@ -225,7 +341,9 @@ export function TableOrderPage() {
   const [accountNotice, setAccountNotice] = useState('');
 
   const checkoutDialogRef = useRef(null);
+  const checkoutBoxRef = useRef(null);
   const tableDialogRef = useRef(null);
+  const tableBoxRef = useRef(null);
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const scanRafRef = useRef(0);
@@ -391,6 +509,26 @@ export function TableOrderPage() {
     }
     setCameraActive(false);
   }, []);
+
+  const closeTableSheet = useCallback(() => {
+    stopCamera();
+    setTableModalOpen(false);
+  }, [stopCamera]);
+
+  const closeCheckoutSheet = useCallback(() => {
+    if (!submitting) setSheetStep('closed');
+  }, [submitting]);
+
+  const tableSwipe = useSheetSwipeDismiss({
+    boxRef: tableBoxRef,
+    onDismiss: closeTableSheet,
+  });
+
+  const checkoutSwipe = useSheetSwipeDismiss({
+    boxRef: checkoutBoxRef,
+    onDismiss: closeCheckoutSheet,
+    disabled: submitting,
+  });
 
   useEffect(() => () => stopCamera(), [stopCamera]);
 
@@ -1575,40 +1713,41 @@ export function TableOrderPage() {
         closedby="any"
         aria-labelledby="to-scan-title"
         onClick={(e) => {
-          if (e.target === tableDialogRef.current) {
-            stopCamera();
-            setTableModalOpen(false);
-          }
+          if (e.target === tableDialogRef.current) closeTableSheet();
         }}
-        onClose={() => {
-          stopCamera();
-          setTableModalOpen(false);
-        }}
+        onClose={closeTableSheet}
       >
-        <div className="cw-to-dialog__box">
-          <span className="cw-to-sheet-grabber" aria-hidden="true" />
-          <div className="cw-to-dialog__head">
-            <div>
-              <p className="cw-to-dialog__eyebrow">Mode Pesanan</p>
-              <h1 id="to-scan-title" className="cw-to-dialog__title">
-                Scan QR atau Ambil di Bar
-              </h1>
-              <p>Scan QR untuk diantar ke meja, atau pesan Pick-Up jika tidak dapat tempat duduk.</p>
-            </div>
+        <div ref={tableBoxRef} className="cw-to-dialog__box cw-to-dialog__box--sticky">
+          <div className="cw-to-dialog__sticky-top cw-to-sheet-handle" {...tableSwipe.handleProps}>
             <button
               type="button"
-              className="cw-to-dialog__close"
-              aria-label="Tutup mode pesanan"
-              onClick={() => {
-                stopCamera();
-                setTableModalOpen(false);
-              }}
+              className="cw-to-sheet-grabber-btn"
+              aria-label="Geser ke bawah atau ketuk untuk menutup"
+              onClick={tableSwipe.onGrabberClick}
             >
-              <IconClose size={16} />
+              <span className="cw-to-sheet-grabber" aria-hidden="true" />
             </button>
+            <div className="cw-to-dialog__head">
+              <div>
+                <p className="cw-to-dialog__eyebrow">Mode Pesanan</p>
+                <h1 id="to-scan-title" className="cw-to-dialog__title">
+                  Scan QR atau Ambil di Bar
+                </h1>
+                <p>Scan QR untuk diantar ke meja, atau pesan Pick-Up jika tidak dapat tempat duduk.</p>
+              </div>
+              <button
+                type="button"
+                className="cw-to-dialog__close"
+                aria-label="Tutup mode pesanan"
+                onClick={closeTableSheet}
+              >
+                <IconClose size={16} />
+              </button>
+            </div>
           </div>
 
-          {(tableNumber || isPickupMode) && (
+          <div className="cw-to-dialog__scroll">
+            {(tableNumber || isPickupMode) && (
             <div className="cw-to-verified-pill" role="status">
               <IconCheck size={14} />
               <span>
@@ -1704,6 +1843,7 @@ export function TableOrderPage() {
               </button>
             </div>
           </div>
+          </div>
         </div>
       </dialog>
 
@@ -1713,15 +1853,24 @@ export function TableOrderPage() {
         closedby="any"
         aria-labelledby="to-dialog-title"
         onClick={(e) => {
-          if (e.target === checkoutDialogRef.current && !submitting) {
-            setSheetStep('closed');
-          }
+          if (e.target === checkoutDialogRef.current) closeCheckoutSheet();
         }}
         onClose={() => setSheetStep('closed')}
       >
-        <div className="cw-to-dialog__box cw-to-dialog__box--sticky">
-          <div className="cw-to-dialog__sticky-top">
-            <span className="cw-to-sheet-grabber" aria-hidden="true" />
+        <div ref={checkoutBoxRef} className="cw-to-dialog__box cw-to-dialog__box--sticky">
+          <div
+            className="cw-to-dialog__sticky-top cw-to-sheet-handle"
+            {...checkoutSwipe.handleProps}
+          >
+            <button
+              type="button"
+              className="cw-to-sheet-grabber-btn"
+              aria-label="Geser ke bawah atau ketuk untuk menutup"
+              disabled={submitting}
+              onClick={checkoutSwipe.onGrabberClick}
+            >
+              <span className="cw-to-sheet-grabber" aria-hidden="true" />
+            </button>
             <div className="cw-to-dialog__head">
               <div>
                 <p className="cw-to-dialog__eyebrow">
@@ -1738,7 +1887,7 @@ export function TableOrderPage() {
                 className="cw-to-dialog__close"
                 aria-label="Tutup"
                 disabled={submitting}
-                onClick={() => setSheetStep('closed')}
+                onClick={closeCheckoutSheet}
               >
                 <IconClose size={16} />
               </button>
