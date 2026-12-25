@@ -234,13 +234,13 @@ export function TableOrderPage() {
     loadRemoteCatalog();
   }, [loadRemoteCatalog]);
 
-  // Swap active PWA manifest to isolated Customer Order PWA while on /order
+  // Sync mobile status bar theme-color to Apple Light canvas while inside /order
   useEffect(() => {
-    const link = document.querySelector('link[rel="manifest"]');
-    if (!link) return undefined;
-    const prevHref = link.getAttribute('href') || '/manifest.webmanifest';
-    link.setAttribute('href', '/manifest-customer.webmanifest');
-    return () => link.setAttribute('href', prevHref);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (!meta) return undefined;
+    const prev = meta.getAttribute('content') || '#09090B';
+    meta.setAttribute('content', '#F5F5F7');
+    return () => meta.setAttribute('content', prev);
   }, []);
 
   const loadCustomerAndHistory = useCallback(async () => {
@@ -739,86 +739,37 @@ export function TableOrderPage() {
     <div className="cw-to">
       <div className="cw-to-shell">
         <header className="cw-to-header">
-          <div className="cw-to-header__brand">
-            <img src={siteConfig.logo} alt={siteConfig.shortName} width="38" height="38" />
-            <div>
-              <p className="cw-to-header__name">Semampire Coffee</p>
-              <p className="cw-to-header__sub">
-                {OUTLET_LABELS[activeOutletSlug] || 'Blok M'} · Pesan langsung dari meja
-              </p>
+          <div className="cw-to-header__inner">
+            <div className="cw-to-header__brand">
+              <span className="cw-to-header__emblem">
+                <img src={siteConfig.logo} alt={siteConfig.shortName} width="26" height="26" />
+              </span>
+              <div className="cw-to-header__titles">
+                <p className="cw-to-header__name">Semampire</p>
+                <p className="cw-to-header__sub">
+                  <span className="cw-to-live-dot" aria-hidden="true" />
+                  <span>{OUTLET_LABELS[activeOutletSlug] || 'Blok M'}</span>
+                </p>
+              </div>
             </div>
-          </div>
 
-          <div className="cw-to-table-badge">
             <button
               type="button"
-              className="cw-to-table-btn"
+              className={`cw-to-table-btn${tableNumber ? ' cw-to-table-btn--set' : ''}`}
               onClick={() => setTableModalOpen(true)}
             >
               <IconQrCode size={15} />
-              <span>{tableNumber ? `Meja ${tableNumber}` : 'Scan QR Meja'}</span>
+              <span>{tableNumber ? `Meja ${tableNumber}` : 'Pilih Meja'}</span>
             </button>
           </div>
         </header>
-
-        <nav className="cw-to-appnav" aria-label="Navigasi aplikasi pelanggan">
-          <button
-            type="button"
-            className="cw-to-appnav__btn"
-            aria-current={appTab === 'menu' && !trackedOrder ? 'page' : undefined}
-            onClick={() => {
-              setTrackedOrder(null);
-              setTrackedOrderId(null);
-              setAppTab('menu');
-            }}
-          >
-            <IconCoffee size={15} />
-            <span>Menu</span>
-          </button>
-
-          <button
-            type="button"
-            className="cw-to-appnav__btn"
-            aria-current={appTab === 'history' && !trackedOrder ? 'page' : undefined}
-            onClick={() => {
-              setTrackedOrder(null);
-              setTrackedOrderId(null);
-              setAppTab('history');
-            }}
-          >
-            <IconReceipt size={15} />
-            <span>Riwayat</span>
-            {orderHistory.length > 0 && (
-              <span
-                className={`cw-to-appnav__badge${activeOrdersCount > 0 ? ' cw-to-appnav__badge--live' : ''}`}
-              >
-                {activeOrdersCount > 0 ? activeOrdersCount : orderHistory.length}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            className="cw-to-appnav__btn"
-            aria-current={appTab === 'account' && !trackedOrder ? 'page' : undefined}
-            onClick={() => {
-              setTrackedOrder(null);
-              setTrackedOrderId(null);
-              setAppTab('account');
-            }}
-          >
-            <IconUsersOutline size={15} />
-            <span>{customer ? customer.name.split(' ')[0] : 'Member & App'}</span>
-            {customer && <span className="cw-to-appnav__badge">{customer.points} pt</span>}
-          </button>
-        </nav>
 
         {!isInstalled && !installBannerDismissed && appTab !== 'account' && (
           <div className="cw-to-install-bar" role="region" aria-label="Download Aplikasi Semampire">
             <img src="/icons/icon-192.png" alt="" width="34" height="34" className="cw-to-install-bar__icon" />
             <div className="cw-to-install-bar__text">
-              <strong>Download Aplikasi Semampire</strong>
-              <span>Order lebih cepat + riwayat tersimpan di HP</span>
+              <strong>Pasang Aplikasi Semampire</strong>
+              <span>Akses 1 tap dari layar utama + riwayat otomatis</span>
             </div>
             <button
               type="button"
@@ -835,26 +786,6 @@ export function TableOrderPage() {
               onClick={() => setInstallBannerDismissed(true)}
             >
               <IconClose size={14} />
-            </button>
-          </div>
-        )}
-
-        {!tableNumber && !trackedOrder && appTab === 'menu' && (
-          <div className="cw-to-scan-banner" role="region" aria-label="Scan QR Meja">
-            <div className="cw-to-scan-banner__text">
-              <strong>Scan QR di Meja Anda</strong>
-              <span>Arahkan kamera ke stiker QR meja agar pesanan diantar ke tempat Anda.</span>
-            </div>
-            <button
-              type="button"
-              className="cw-to-scan-banner__btn"
-              onClick={() => {
-                setTableModalOpen(true);
-                startQrCamera();
-              }}
-            >
-              <IconQrCode size={16} />
-              <span>Scan QR</span>
             </button>
           </div>
         )}
@@ -1070,23 +1001,25 @@ export function TableOrderPage() {
           </main>
         ) : appTab === 'account' ? (
           <main className="cw-to-main">
-            <div className="cw-to-pwa-card">
-              <div>
-                <strong>Install Aplikasi Semampire Order</strong>
-                <p>
-                  Pasang di layar utama HP Anda — pesan kopi dari meja, pantau barista, dan cek
-                  riwayat transaksi tanpa buka browser.
-                </p>
+            {!isInstalled && (
+              <div className="cw-to-pwa-card">
+                <div>
+                  <strong>Install Aplikasi Semampire Order</strong>
+                  <p>
+                    Pasang di layar utama HP Anda — pesan kopi dari meja, pantau barista, dan cek
+                    riwayat transaksi tanpa buka browser.
+                  </p>
+                </div>
+                <PwaInstallButton
+                  className="cw-to-mini-cta"
+                  label="Download App"
+                  installedLabel="App Terpasang"
+                  appName="Semampire Order"
+                  appSubtitle="Pesan kopi dari meja, lacak pesanan, dan simpan riwayat tanpa buka browser."
+                  appPath="/order"
+                />
               </div>
-              <PwaInstallButton
-                className="cw-to-mini-cta"
-                label="Download App"
-                installedLabel="App Terpasang"
-                appName="Semampire Order"
-                appSubtitle="Pesan kopi dari meja, lacak pesanan, dan simpan riwayat tanpa buka browser."
-                appPath="/order"
-              />
-            </div>
+            )}
 
             {accountNotice && (
               <p className="cw-to-notice" role="status">
@@ -1248,6 +1181,28 @@ export function TableOrderPage() {
           </main>
         ) : (
           <main className="cw-to-main">
+            <div className="cw-to-greeting">
+              <div>
+                <h1 className="cw-to-greeting__title">
+                  {customer ? `Halo, ${customer.name.split(' ')[0]}` : 'Mau ngopi apa?'}
+                </h1>
+                <p className="cw-to-greeting__sub">
+                  {tableNumber
+                    ? `Diantar langsung ke Meja ${tableNumber} · ${OUTLET_LABELS[activeOutletSlug] || 'Blok M'}`
+                    : `${filteredMenu.length} menu segar siap diracik barista`}
+                </p>
+              </div>
+              {customer && (
+                <button
+                  type="button"
+                  className="cw-to-pts-pill"
+                  onClick={() => setAppTab('account')}
+                >
+                  {customer.points} Poin
+                </button>
+              )}
+            </div>
+
             <div className="cw-to-controls">
               <search className="cw-to-search">
                 <label htmlFor="to-search-input" className="visually-hidden">
@@ -1372,28 +1327,101 @@ export function TableOrderPage() {
             {totalItems > 0 && (
               <div className="cw-to-dock">
                 <button type="button" className="cw-to-dock__btn" onClick={openReview}>
-                  <span>
-                    <strong>{totalItems} item</strong> ·{' '}
-                    {tableNumber ? `Meja ${tableNumber}` : 'Scan / Pilih Meja'}
+                  <span className="cw-to-dock__left">
+                    <span className="cw-to-dock__count">{totalItems}</span>
+                    <span>
+                      <strong>Lihat Pesanan</strong>
+                      <small>{tableNumber ? `Meja ${tableNumber}` : 'Pilih nomor meja'}</small>
+                    </span>
                   </span>
-                  <strong>{formatIDR(totals.total)} →</strong>
+                  <strong className="cw-to-dock__price">{formatIDR(totals.total)} →</strong>
                 </button>
               </div>
             )}
           </main>
         )}
+
+        <nav className="cw-to-tabbar" aria-label="Navigasi utama Semampire">
+          <div className="cw-to-tabbar__inner">
+            <button
+              type="button"
+              className="cw-to-tabbar__item"
+              aria-current={appTab === 'menu' && !trackedOrder ? 'page' : undefined}
+              onClick={() => {
+                setTrackedOrder(null);
+                setTrackedOrderId(null);
+                setAppTab('menu');
+              }}
+            >
+              <span className="cw-to-tabbar__icon">
+                <IconCoffee size={21} />
+              </span>
+              <span className="cw-to-tabbar__label">Menu</span>
+            </button>
+
+            <button
+              type="button"
+              className="cw-to-tabbar__item"
+              aria-current={appTab === 'history' && !trackedOrder ? 'page' : undefined}
+              onClick={() => {
+                setTrackedOrder(null);
+                setTrackedOrderId(null);
+                setAppTab('history');
+              }}
+            >
+              <span className="cw-to-tabbar__icon">
+                <IconReceipt size={21} />
+                {orderHistory.length > 0 && (
+                  <span
+                    className={`cw-to-tabbar__badge${activeOrdersCount > 0 ? ' cw-to-tabbar__badge--live' : ''}`}
+                  >
+                    {activeOrdersCount > 0 ? activeOrdersCount : orderHistory.length}
+                  </span>
+                )}
+              </span>
+              <span className="cw-to-tabbar__label">Riwayat</span>
+            </button>
+
+            <button
+              type="button"
+              className="cw-to-tabbar__item"
+              aria-current={appTab === 'account' && !trackedOrder ? 'page' : undefined}
+              onClick={() => {
+                setTrackedOrder(null);
+                setTrackedOrderId(null);
+                setAppTab('account');
+              }}
+            >
+              <span className="cw-to-tabbar__icon">
+                <IconUsersOutline size={21} />
+                {customer && <span className="cw-to-tabbar__dot" aria-hidden="true" />}
+              </span>
+              <span className="cw-to-tabbar__label">
+                {customer ? customer.name.split(' ')[0] : 'Member'}
+              </span>
+            </button>
+          </div>
+        </nav>
       </div>
 
       <dialog
         ref={tableDialogRef}
         className="cw-to-dialog"
+        closedby="any"
         aria-labelledby="to-scan-title"
+        onClick={(e) => {
+          if (e.target === tableDialogRef.current) {
+            stopCamera();
+            setTableModalOpen(false);
+          }
+        }}
         onClose={() => {
           stopCamera();
           setTableModalOpen(false);
         }}
       >
         <div className="cw-to-dialog__box">
+          <span className="cw-to-sheet-grabber" aria-hidden="true" />
           <div className="cw-to-dialog__head">
             <div>
               <h2 id="to-scan-title">Scan QR Meja</h2>
@@ -1460,10 +1488,17 @@ export function TableOrderPage() {
       <dialog
         ref={checkoutDialogRef}
         className="cw-to-dialog"
+        closedby="any"
         aria-labelledby="to-dialog-title"
+        onClick={(e) => {
+          if (e.target === checkoutDialogRef.current && !submitting) {
+            setSheetStep('closed');
+          }
+        }}
         onClose={() => setSheetStep('closed')}
       >
         <div className="cw-to-dialog__box">
+          <span className="cw-to-sheet-grabber" aria-hidden="true" />
           <div className="cw-to-dialog__head">
             <div>
               <p className="cw-to-dialog__eyebrow">Meja {tableNumber}</p>
