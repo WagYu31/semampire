@@ -1479,6 +1479,9 @@
 
 /* Modal Dialog (Modern Web Guidance compliant scroll containment) */
 .sm-adm-dialog {
+  background: #ffffff;
+  color: var(--cw-navy);
+  color-scheme: light;
   border: 1px solid rgba(17, 17, 20, 0.1);
   border-radius: 20px;
   padding: 0;
@@ -1582,17 +1585,53 @@
   gap: 6px;
 }
 
+.sm-adm-reply-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 13px;
+  border-radius: 12px;
+  font-size: 0.79rem;
+  line-height: 1.5;
+}
+
+.sm-adm-reply-banner--ready {
+  background: #ecfdf5;
+  color: #065f46;
+  border: 1px solid #a7f3d0;
+}
+
+.sm-adm-reply-banner--ready svg {
+  flex-shrink: 0;
+  margin-block-start: 2px;
+}
+
+.sm-adm-reply-banner--setup {
+  background: #fff7ed;
+  color: #9a3412;
+  border: 1px solid #fed7aa;
+}
+
+.sm-adm-reply-banner code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.74rem;
+  background: rgba(154, 52, 18, 0.1);
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-weight: 700;
+}
+
 .sm-adm-reply-foot {
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
 }
 
-.sm-adm-reply-foot__right {
+.sm-adm-reply-foot__left {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .sm-adm-reply-foot a.sm-adm-btn-ghost,

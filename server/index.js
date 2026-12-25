@@ -13,6 +13,7 @@ import {
   pool,
   verifyPin,
 } from './db.js';
+import { getMailerStatus, isValidEmail, sendInquiryReplyEmail } from './mailer.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UPLOADS_DIR = path.resolve(__dirname, '../public/uploads');
@@ -1283,6 +1284,7 @@ export async function handleRequest(req, res) {
       journal: settings.journal,
       products: prodRes.rows,
       inquiries: inqRes.rows,
+      emailDelivery: getMailerStatus(),
       stats: {
         ordersToday: revRes.rows[0]?.orders_today || 0,
         revenueToday: user.role === 'owner' ? revRes.rows[0]?.revenue_today || 0 : null,
@@ -1441,7 +1443,72 @@ export async function handleRequest(req, res) {
   if (method === 'GET' && pathname === '/api/admin/inquiries') {
     if (!requireRole(user, ['manager', 'owner'], req, res)) return;
     const { rows } = await pool.query('SELECT * FROM contact_inquiries ORDER BY created_at DESC LIMIT 100');
-    return sendJson(req, res, 200, { inquiries: rows });
+    return sendJson(req, res, 200, { inquiries: rows, emailDelivery: getMailerStatus() });
+  }
+
+  const adminInqReplyMatch = pathname.match(/^\/api\/admin\/inquiries\/(\d+)\/reply$/);
+  if (method === 'POST' && adminInqReplyMatch) {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const id = Number(adminInqReplyMatch[1]);
+    const body = await readBody(req);
+    const { rows: found } = await pool.query('SELECT * FROM contact_inquiries WHERE id = $1', [id]);
+    const inq = found[0];
+    if (!inq) return sendJson(req, res, 404, { error: 'Pesan tidak ditemukan.' });
+
+    const recipient = String(body.to || inq.contact || '').trim();
+    if (!isValidEmail(recipient)) {
+      return sendJson(req, res, 400, { error: 'Kontak pengirim bukan alamat email yang valid.' });
+    }
+    const subject = String(body.subject || `Re: ${inq.topic_label || 'Permintaan'} — Semampire Coffee`).trim();
+    const message = String(body.body || '').trim();
+    if (!subject || !message) {
+      return sendJson(req, res, 400, { error: 'Subjek dan isi balasan wajib diisi.' });
+    }
+
+    try {
+      const sent = await sendInquiryReplyEmail({
+        to: recipient,
+        subject,
+        body: message,
+        inquiry: inq,
+      });
+
+      const stamp = new Intl.DateTimeFormat('id-ID', {
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        timeZone: 'Asia/Jakarta',
+      }).format(new Date());
+      const auditTag = `Email terkirim (${stamp} WIB oleh ${user.name || user.role})`;
+      const existingNote = String(inq.admin_note || '').trim();
+      const mergedNote = (existingNote ? `${existingNote} • ${auditTag}` : auditTag).slice(0, 500);
+      const nextStatus =
+        body.autoMarkInProgress !== false && inq.status === 'new' ? 'in_progress' : inq.status;
+
+      const { rows: updated } = await pool.query(
+        `UPDATE contact_inquiries
+         SET status = $1,
+             admin_note = $2,
+             updated_at = NOW()
+         WHERE id = $3
+         RETURNING *`,
+        [nextStatus, mergedNote, id]
+      );
+
+      return sendJson(req, res, 200, {
+        ok: true,
+        inquiry: updated[0] || inq,
+        provider: sent.provider,
+        sender: sent.sender,
+        messageId: sent.messageId,
+      });
+    } catch (err) {
+      return sendJson(req, res, err.statusCode || 500, {
+        error: err.message || 'Gagal mengirim email balasan.',
+        code: err.code || 'EMAIL_SEND_FAILED',
+      });
+    }
   }
 
   const adminInqMatch = pathname.match(/^\/api\/admin\/inquiries\/(\d+)$/);

@@ -245,6 +245,13 @@ export function AdminPage() {
   const [productForm, setProductForm] = useState(EMPTY_PRODUCT_FORM);
   const productDialogRef = useRef(null);
   const [replyModal, setReplyModal] = useState(null);
+  const [sendingEmail, setSendingEmail] = useState(false);
+  const [replyError, setReplyError] = useState('');
+  const [emailDelivery, setEmailDelivery] = useState({
+    configured: false,
+    provider: null,
+    sender: null,
+  });
   const replyDialogRef = useRef(null);
 
   const showToast = useCallback((msg) => {
@@ -291,6 +298,7 @@ export function AdminPage() {
       setJournalDraft(Array.isArray(data.journal) ? data.journal : []);
       setProductsList(Array.isArray(data.products) ? data.products : []);
       setInquiries(Array.isArray(data.inquiries) ? data.inquiries : []);
+      setEmailDelivery(data.emailDelivery || { configured: false, provider: null, sender: null });
       setOrders(Array.isArray(ordersRes.orders) ? ordersRes.orders : []);
       setTables(Array.isArray(tablesRes.tables) ? tablesRes.tables : []);
       setOpenShiftsCount(
@@ -546,6 +554,7 @@ export function AdminPage() {
   };
 
   const openReplyModal = (inq, reply) => {
+    setReplyError('');
     setReplyModal({
       inquiry: inq,
       to: reply.to,
@@ -554,6 +563,43 @@ export function AdminPage() {
       templateId: 'confirm',
       autoMarkInProgress: inq.status === 'new',
     });
+  };
+
+  const handleSendDirectEmail = async (e) => {
+    e.preventDefault();
+    if (!replyModal || sendingEmail) return;
+    setReplyError('');
+    setSendingEmail(true);
+    try {
+      const res = await posApi.replyInquiryEmail(replyModal.inquiry.id, {
+        to: replyModal.to,
+        subject: replyModal.subject,
+        body: replyModal.body,
+        autoMarkInProgress: replyModal.autoMarkInProgress,
+      });
+      if (res.inquiry) {
+        setInquiries((prev) => prev.map((x) => (x.id === res.inquiry.id ? res.inquiry : x)));
+        setInqNoteDrafts((prev) => ({ ...prev, [res.inquiry.id]: res.inquiry.admin_note || '' }));
+        setStats((s) =>
+          s
+            ? {
+                ...s,
+                newInquiries: inquiries.reduce(
+                  (acc, x) =>
+                    acc + ((x.id === res.inquiry.id ? res.inquiry.status : x.status) === 'new' ? 1 : 0),
+                  0
+                ),
+              }
+            : s
+        );
+      }
+      showToast(`Email balasan terkirim langsung ke ${replyModal.to}`);
+      setReplyModal(null);
+    } catch (err) {
+      setReplyError(err.message || 'Gagal mengirim email balasan.');
+    } finally {
+      setSendingEmail(false);
+    }
   };
 
   const handleLaunchEmailReply = (channelLabel) => {
@@ -2661,13 +2707,16 @@ export function AdminPage() {
         className="sm-adm-dialog sm-adm-reply-dialog"
         aria-labelledby="adm-reply-title"
         {...{ closedby: 'any' }}
-        onClose={() => setReplyModal(null)}
+        onClose={() => {
+          setReplyModal(null);
+          setReplyError('');
+        }}
       >
         {replyModal && (() => {
           const templates = buildEmailTemplates(replyModal.inquiry);
           const links = buildEmailLinks(replyModal.to, replyModal.subject, replyModal.body);
           return (
-            <div className="sm-adm-dialog__box">
+            <form className="sm-adm-dialog__box" onSubmit={handleSendDirectEmail}>
               <div className="sm-adm-dialog__head">
                 <div>
                   <h1 id="adm-reply-title">Balas Email Pelanggan</h1>
@@ -2684,6 +2733,28 @@ export function AdminPage() {
                   <IconClose size={18} />
                 </button>
               </div>
+
+              {emailDelivery.configured ? (
+                <div className="sm-adm-reply-banner sm-adm-reply-banner--ready">
+                  <IconCheck size={14} />
+                  <span>
+                    Kirim langsung aktif dari <strong>{emailDelivery.sender}</strong> — tanpa buka tab Gmail.
+                  </span>
+                </div>
+              ) : (
+                <div className="sm-adm-reply-banner sm-adm-reply-banner--setup">
+                  <div>
+                    <strong>Aktifkan Kirim Langsung (Tanpa Buka Gmail):</strong> Tambahkan{' '}
+                    <code>SMTP_USER</code> (alamat Gmail) &amp; <code>SMTP_PASS</code> (16-digit Gmail App Password) di Vercel Environment Variables lalu Redeploy.
+                  </div>
+                </div>
+              )}
+
+              {replyError && (
+                <div className="sm-adm-alert sm-adm-alert--error" role="alert">
+                  {replyError}
+                </div>
+              )}
 
               <div className="sm-adm-reply-templates">
                 <span className="sm-adm-reply-templates__label">Template cepat:</span>
@@ -2709,6 +2780,7 @@ export function AdminPage() {
                 <span>Subjek Email</span>
                 <input
                   type="text"
+                  required
                   value={replyModal.subject}
                   onChange={(e) =>
                     setReplyModal((prev) => (prev ? { ...prev, subject: e.target.value } : prev))
@@ -2720,6 +2792,7 @@ export function AdminPage() {
                 <span>Isi Pesan Balasan</span>
                 <textarea
                   rows={7}
+                  required
                   value={replyModal.body}
                   onChange={(e) =>
                     setReplyModal((prev) =>
@@ -2740,38 +2813,55 @@ export function AdminPage() {
                       )
                     }
                   />
-                  <span>Otomatis ubah status tiket ke &ldquo;Diproses&rdquo; saat dibuka</span>
+                  <span>Otomatis ubah status tiket ke &ldquo;Diproses&rdquo; &amp; catat waktu kirim</span>
                 </label>
               )}
 
               <div className="sm-adm-dialog__foot sm-adm-reply-foot">
-                <button
-                  type="button"
-                  className="sm-adm-btn-ghost"
-                  onClick={handleCopyEmailReply}
-                >
-                  Salin Teks
-                </button>
-                <div className="sm-adm-reply-foot__right">
+                <div className="sm-adm-reply-foot__left">
+                  <button
+                    type="button"
+                    className="sm-adm-btn-ghost"
+                    onClick={handleCopyEmailReply}
+                  >
+                    Salin
+                  </button>
+                  <a
+                    href={links.gmailHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="sm-adm-btn-ghost"
+                    onClick={() => handleLaunchEmailReply('Gmail')}
+                  >
+                    <IconExternalLink size={13} /> Gmail
+                  </a>
                   <a
                     href={links.mailtoHref}
                     className="sm-adm-btn-ghost"
                     onClick={() => handleLaunchEmailReply('Aplikasi Mail')}
                   >
-                    <IconEnvelope size={14} /> Aplikasi Mail
-                  </a>
-                  <a
-                    href={links.gmailHref}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="sm-adm-btn-primary"
-                    onClick={() => handleLaunchEmailReply('Gmail')}
-                  >
-                    <IconExternalLink size={14} /> Buka di Gmail
+                    Mail App
                   </a>
                 </div>
+                <button
+                  type="submit"
+                  className="sm-adm-btn-primary"
+                  disabled={sendingEmail || !emailDelivery.configured}
+                  title={
+                    emailDelivery.configured
+                      ? 'Kirim email langsung dari server Semampire'
+                      : 'Tambahkan SMTP_USER & SMTP_PASS di Vercel untuk mengaktifkan'
+                  }
+                >
+                  <IconEnvelope size={14} />{' '}
+                  {sendingEmail
+                    ? 'Mengirim...'
+                    : emailDelivery.configured
+                      ? 'Kirim Email Langsung'
+                      : 'Kirim Langsung (Perlu SMTP)'}
+                </button>
               </div>
-            </div>
+            </form>
           );
         })()}
       </dialog>

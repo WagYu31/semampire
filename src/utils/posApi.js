@@ -126,6 +126,8 @@ export const posApi = {
     request('/api/admin/upload-image', { method: 'POST', body: { dataUrl, filename } }),
   updateInquiry: (id, payload) =>
     request(`/api/admin/inquiries/${id}`, { method: 'PATCH', body: payload }),
+  replyInquiryEmail: (id, payload) =>
+    request(`/api/admin/inquiries/${id}/reply`, { method: 'POST', body: payload }),
   deleteInquiry: (id) => request(`/api/admin/inquiries/${id}`, { method: 'DELETE' }),
 
   // Authenticated POS & Backoffice
