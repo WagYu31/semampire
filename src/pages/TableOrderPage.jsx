@@ -351,6 +351,32 @@ export function TableOrderPage() {
     else if (sheetStep === 'closed' && dlg.open) dlg.close();
   }, [sheetStep]);
 
+  // Keep Checkout bottom-sheet locked flush to iOS Safari visualViewport when virtual keyboard opens
+  useEffect(() => {
+    const dlg = checkoutDialogRef.current;
+    if (!dlg || sheetStep === 'closed' || typeof window === 'undefined') return undefined;
+    const vv = window.visualViewport;
+    if (!vv) return undefined;
+
+    const syncViewport = () => {
+      const kbOpen = window.innerHeight - vv.height > 110;
+      dlg.style.setProperty('--to-vv-height', `${Math.round(vv.height)}px`);
+      dlg.style.setProperty('--to-vv-top', `${Math.max(0, Math.round(vv.offsetTop))}px`);
+      dlg.classList.toggle('cw-to-dialog--kb', kbOpen);
+    };
+
+    syncViewport();
+    vv.addEventListener('resize', syncViewport);
+    vv.addEventListener('scroll', syncViewport);
+    return () => {
+      vv.removeEventListener('resize', syncViewport);
+      vv.removeEventListener('scroll', syncViewport);
+      dlg.style.removeProperty('--to-vv-height');
+      dlg.style.removeProperty('--to-vv-top');
+      dlg.classList.remove('cw-to-dialog--kb');
+    };
+  }, [sheetStep]);
+
   const stopCamera = useCallback(() => {
     if (scanRafRef.current) {
       cancelAnimationFrame(scanRafRef.current);
@@ -1683,7 +1709,7 @@ export function TableOrderPage() {
 
       <dialog
         ref={checkoutDialogRef}
-        className="cw-to-dialog"
+        className="cw-to-dialog cw-to-dialog--checkout"
         closedby="any"
         aria-labelledby="to-dialog-title"
         onClick={(e) => {
@@ -1693,35 +1719,38 @@ export function TableOrderPage() {
         }}
         onClose={() => setSheetStep('closed')}
       >
-        <div className="cw-to-dialog__box">
-          <span className="cw-to-sheet-grabber" aria-hidden="true" />
-          <div className="cw-to-dialog__head">
-            <div>
-              <p className="cw-to-dialog__eyebrow">
-                {isPickupMode
-                  ? `Ambil di Bar · ${OUTLET_LABELS[activeOutletSlug] || 'Blok M'}`
-                  : `Meja ${tableNumber} · ${OUTLET_LABELS[activeOutletSlug] || 'Blok M'}`}
-              </p>
-              <h1 id="to-dialog-title" className="cw-to-dialog__title">
-                {sheetStep === 'qris' ? 'Bayar dengan QRIS' : 'Konfirmasi Pesanan'}
-              </h1>
+        <div className="cw-to-dialog__box cw-to-dialog__box--sticky">
+          <div className="cw-to-dialog__sticky-top">
+            <span className="cw-to-sheet-grabber" aria-hidden="true" />
+            <div className="cw-to-dialog__head">
+              <div>
+                <p className="cw-to-dialog__eyebrow">
+                  {isPickupMode
+                    ? `Ambil di Bar · ${OUTLET_LABELS[activeOutletSlug] || 'Blok M'}`
+                    : `Meja ${tableNumber} · ${OUTLET_LABELS[activeOutletSlug] || 'Blok M'}`}
+                </p>
+                <h1 id="to-dialog-title" className="cw-to-dialog__title">
+                  {sheetStep === 'qris' ? 'Bayar dengan QRIS' : 'Konfirmasi Pesanan'}
+                </h1>
+              </div>
+              <button
+                type="button"
+                className="cw-to-dialog__close"
+                aria-label="Tutup"
+                disabled={submitting}
+                onClick={() => setSheetStep('closed')}
+              >
+                <IconClose size={16} />
+              </button>
             </div>
-            <button
-              type="button"
-              className="cw-to-dialog__close"
-              aria-label="Tutup"
-              disabled={submitting}
-              onClick={() => setSheetStep('closed')}
-            >
-              <IconClose size={18} />
-            </button>
           </div>
 
-          {submitError && (
-            <p className="cw-pos-error" role="alert">
-              {submitError}
-            </p>
-          )}
+          <div className="cw-to-dialog__scroll">
+            {submitError && (
+              <p className="cw-pos-error" role="alert">
+                {submitError}
+              </p>
+            )}
 
           {sheetStep === 'review' && (
             <div className="cw-to-review">
@@ -1912,6 +1941,7 @@ export function TableOrderPage() {
               </button>
             </div>
           )}
+          </div>
         </div>
       </dialog>
       <CustomerPwaModal
