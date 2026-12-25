@@ -64,11 +64,16 @@ function readCachedCatalog() {
   }
 }
 
-function writeCachedCatalog(productsArr, tablesArr) {
+function writeCachedCatalog(productsArr, tablesArr, featuresObj) {
   try {
     localStorage.setItem(
       ORDER_CATALOG_CACHE_KEY,
-      JSON.stringify({ products: productsArr, tables: tablesArr, ts: Date.now() })
+      JSON.stringify({
+        products: productsArr,
+        tables: tablesArr,
+        features: featuresObj || null,
+        ts: Date.now(),
+      })
     );
   } catch {
     // ignore storage quota errors
@@ -292,6 +297,10 @@ export function TableOrderPage() {
     const cached = readCachedCatalog();
     return Array.isArray(cached?.tables) && cached.tables.length > 0 ? cached.tables : loadTables();
   });
+  const [loyaltyPointsEnabled, setLoyaltyPointsEnabled] = useState(() => {
+    const cached = readCachedCatalog();
+    return cached?.features?.loyaltyPointsEnabled !== false;
+  });
   const [priceOverrides, setPriceOverrides] = useState(() => loadPriceOverrides());
 
   const tableNumber = mejaParam;
@@ -359,8 +368,11 @@ export function TableOrderPage() {
       if (Array.isArray(res.tables) && res.tables.length > 0) {
         setTables(res.tables);
       }
+      if (res.features && typeof res.features === 'object') {
+        setLoyaltyPointsEnabled(res.features.loyaltyPointsEnabled !== false);
+      }
       if (Array.isArray(res.products) && Array.isArray(res.tables)) {
-        writeCachedCatalog(res.products, res.tables);
+        writeCachedCatalog(res.products, res.tables, res.features);
       }
     } catch {
       setApiOnline(false);
@@ -389,6 +401,14 @@ export function TableOrderPage() {
       let activeCustomer = null;
       try {
         const me = await posApi.customerMe();
+        if (me?.features && typeof me.features === 'object') {
+          const nextEnabled = me.features.loyaltyPointsEnabled !== false;
+          setLoyaltyPointsEnabled(nextEnabled);
+          const cached = readCachedCatalog();
+          if (cached?.products && cached?.tables) {
+            writeCachedCatalog(cached.products, cached.tables, me.features);
+          }
+        }
         activeCustomer = me.customer || null;
         setCustomer(activeCustomer);
         if (activeCustomer?.name) {
@@ -435,8 +455,9 @@ export function TableOrderPage() {
   }, [loadCustomerAndHistory]);
 
   useEffect(() => {
-    if (appTab !== 'history') return undefined;
+    if (appTab !== 'history' && appTab !== 'account') return undefined;
     loadCustomerAndHistory();
+    if (appTab !== 'history') return undefined;
     const id = setInterval(loadCustomerAndHistory, 5000);
     return () => clearInterval(id);
   }, [appTab, loadCustomerAndHistory]);
@@ -953,7 +974,9 @@ export function TableOrderPage() {
       setAuthPin('');
       setAccountNotice(
         authMode === 'register'
-          ? `Akun ${res.customer.name} aktif! Riwayat pesanan & poin Anda tersimpan otomatis.`
+          ? loyaltyPointsEnabled
+            ? `Akun ${res.customer.name} aktif! Riwayat pesanan & poin Anda tersimpan otomatis.`
+            : `Akun ${res.customer.name} aktif! Riwayat pesanan Anda tersimpan otomatis.`
           : `Selamat datang kembali, ${res.customer.name}!`
       );
       await loadCustomerAndHistory();
@@ -1347,11 +1370,19 @@ export function TableOrderPage() {
                 <p className="cw-to-member-card__phone">{customer.phone}</p>
 
                 <div className="cw-to-member-stats">
-                  <div>
-                    <span>Poin Loyalitas</span>
-                    <strong>{customer.points} Poin</strong>
-                    <small>1 poin tiap Rp 10.000 lunas</small>
-                  </div>
+                  {loyaltyPointsEnabled ? (
+                    <div>
+                      <span>Poin Loyalitas</span>
+                      <strong>{customer.points} Poin</strong>
+                      <small>1 poin tiap Rp 10.000 lunas</small>
+                    </div>
+                  ) : (
+                    <div>
+                      <span>Status Akun</span>
+                      <strong>Member Aktif</strong>
+                      <small>Semampire Club</small>
+                    </div>
+                  )}
                   <div>
                     <span>Total Pesanan</span>
                     <strong>{orderHistory.length} Transaksi</strong>
@@ -1468,7 +1499,9 @@ export function TableOrderPage() {
                     {authBusy
                       ? 'Memproses...'
                       : authMode === 'register'
-                        ? 'Daftar Member & Kumpulkan Poin'
+                        ? loyaltyPointsEnabled
+                          ? 'Daftar Member & Kumpulkan Poin'
+                          : 'Daftar Akun Member'
                         : 'Masuk ke Semampire Club'}
                   </button>
                 </form>
@@ -1497,7 +1530,7 @@ export function TableOrderPage() {
                       : `${filteredMenu.length} menu segar siap diracik barista`}
                 </p>
               </div>
-              {customer && (
+              {customer && loyaltyPointsEnabled && (
                 <button
                   type="button"
                   className="cw-to-pts-pill"

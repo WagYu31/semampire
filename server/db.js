@@ -211,6 +211,10 @@ export function getDefaultCmsSettings() {
           .filter((b) => b.type === 'p')
           .map((b) => b.runs.map((r) => r.text).join('')),
       })),
+    features: {
+      loyaltyPointsEnabled: true,
+      pointsPerAmount: 10000,
+    },
   };
 }
 

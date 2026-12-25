@@ -129,10 +129,16 @@ function outletToPost(outlet, idx) {
   };
 }
 
+const DEFAULT_FEATURES = {
+  loyaltyPointsEnabled: true,
+  pointsPerAmount: 10000,
+};
+
 const CmsContext = createContext({
   landing: DEFAULT_LANDING,
   outlets: siteConfig.outlets,
   journal: DEFAULT_JOURNAL,
+  features: DEFAULT_FEATURES,
   journalPosts: staticPosts.filter((p) => p.categories.includes('article')),
   allPosts: staticPosts,
   products: staticProducts,
@@ -144,6 +150,7 @@ export function CmsProvider({ children }) {
   const [landing, setLanding] = useState(DEFAULT_LANDING);
   const [outlets, setOutlets] = useState(siteConfig.outlets);
   const [journal, setJournal] = useState(DEFAULT_JOURNAL);
+  const [features, setFeatures] = useState(DEFAULT_FEATURES);
   const [allProducts, setAllProducts] = useState(staticProducts);
 
   const refreshCms = useCallback(async () => {
@@ -168,6 +175,12 @@ export function CmsProvider({ children }) {
       if (Array.isArray(data?.journal)) {
         setJournal(data.journal);
       }
+      if (data?.features && typeof data.features === 'object') {
+        setFeatures({
+          loyaltyPointsEnabled: data.features.loyaltyPointsEnabled !== false,
+          pointsPerAmount: Number(data.features.pointsPerAmount) || 10000,
+        });
+      }
       if (Array.isArray(data?.products) && data.products.length > 0) {
         setAllProducts(data.products.map(normalizeDbProduct));
       }
@@ -188,13 +201,14 @@ export function CmsProvider({ children }) {
       landing,
       outlets,
       journal,
+      features,
       journalPosts,
       allPosts: [...outletPosts, ...journalPosts],
       products: visibleProducts.length > 0 ? visibleProducts : allProducts,
       allProducts,
       refreshCms,
     };
-  }, [landing, outlets, journal, allProducts, refreshCms]);
+  }, [landing, outlets, journal, features, allProducts, refreshCms]);
 
   return <CmsContext.Provider value={value}>{children}</CmsContext.Provider>;
 }

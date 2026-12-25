@@ -220,6 +220,11 @@ export function AdminPage() {
   const [landingDraft, setLandingDraft] = useState(null);
   const [outletsDraft, setOutletsDraft] = useState([]);
   const [journalDraft, setJournalDraft] = useState([]);
+  const [featuresDraft, setFeaturesDraft] = useState({
+    loyaltyPointsEnabled: true,
+    pointsPerAmount: 10000,
+  });
+  const [togglingLoyalty, setTogglingLoyalty] = useState(false);
   const [productsList, setProductsList] = useState([]);
   const [inquiries, setInquiries] = useState([]);
   const [orders, setOrders] = useState([]);
@@ -296,6 +301,12 @@ export function AdminPage() {
       setLandingDraft(data.landing);
       setOutletsDraft(Array.isArray(data.outlets) ? data.outlets : []);
       setJournalDraft(Array.isArray(data.journal) ? data.journal : []);
+      if (data.features && typeof data.features === 'object') {
+        setFeaturesDraft({
+          loyaltyPointsEnabled: data.features.loyaltyPointsEnabled !== false,
+          pointsPerAmount: Number(data.features.pointsPerAmount) || 10000,
+        });
+      }
       setProductsList(Array.isArray(data.products) ? data.products : []);
       setInquiries(Array.isArray(data.inquiries) ? data.inquiries : []);
       setEmailDelivery(data.emailDelivery || { configured: false, provider: null, sender: null });
@@ -410,6 +421,32 @@ export function AdminPage() {
       setErrorMsg(err.message || 'Gagal menyimpan Landing Page.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleToggleLoyaltyPoints = async () => {
+    if (!isOwner || togglingLoyalty) return;
+    const prev = featuresDraft;
+    const next = {
+      ...prev,
+      loyaltyPointsEnabled: !prev.loyaltyPointsEnabled,
+    };
+    setFeaturesDraft(next);
+    setTogglingLoyalty(true);
+    try {
+      const res = await posApi.saveAdminSetting('features', next);
+      if (res?.value) setFeaturesDraft(res.value);
+      await refreshCms();
+      showToast(
+        next.loyaltyPointsEnabled
+          ? 'Program Poin Member DIAKTIFKAN di aplikasi /order.'
+          : 'Program Poin Member DINONAKTIFKAN. Saldo poin lama tetap tersimpan aman.'
+      );
+    } catch (err) {
+      setFeaturesDraft(prev);
+      setErrorMsg(err.message || 'Gagal mengubah pengaturan Program Poin.');
+    } finally {
+      setTogglingLoyalty(false);
     }
   };
 
@@ -1216,6 +1253,44 @@ export function AdminPage() {
                           <small>{stats.ordersToday} transaksi tercatat</small>
                         </div>
                       )}
+                    </div>
+                  )}
+
+                  {isOwner && (
+                    <div className="sm-adm-feature-card">
+                      <div className="sm-adm-feature-card__info">
+                        <div className="sm-adm-feature-card__head">
+                          <span className="sm-adm-feature-card__eyebrow">Khusus Owner · Aplikasi Pelanggan</span>
+                          <span
+                            className={`sm-adm-feature-pill${
+                              featuresDraft.loyaltyPointsEnabled
+                                ? ' sm-adm-feature-pill--on'
+                                : ' sm-adm-feature-pill--off'
+                            }`}
+                          >
+                            {featuresDraft.loyaltyPointsEnabled ? 'Aktif' : 'Nonaktif'}
+                          </span>
+                        </div>
+                        <h2>Program Poin Member (Semampire Club)</h2>
+                        <p>
+                          {featuresDraft.loyaltyPointsEnabled
+                            ? 'Pelanggan otomatis mendapat 1 poin tiap Rp 10.000 transaksi lunas dan saldo poin tampil di aplikasi /order.'
+                            : 'Fitur poin disembunyikan di aplikasi /order dan tidak menambah poin baru. Akun member, riwayat pesanan, & poin lama tetap aman tersimpan.'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={featuresDraft.loyaltyPointsEnabled}
+                        aria-label="Aktifkan atau nonaktifkan Program Poin Member"
+                        className={`sm-adm-switch${
+                          featuresDraft.loyaltyPointsEnabled ? ' sm-adm-switch--on' : ''
+                        }`}
+                        disabled={togglingLoyalty}
+                        onClick={handleToggleLoyaltyPoints}
+                      >
+                        <span className="sm-adm-switch__thumb" />
+                      </button>
                     </div>
                   )}
 

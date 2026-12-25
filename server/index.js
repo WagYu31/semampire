@@ -170,6 +170,17 @@ async function loadCmsSettingsMap() {
   return map;
 }
 
+async function getFeatureFlags(clientOrPool = pool) {
+  const { rows } = await clientOrPool.query(
+    "SELECT value FROM site_settings WHERE key = 'features' LIMIT 1"
+  );
+  const raw = rows[0]?.value && typeof rows[0].value === 'object' ? rows[0].value : {};
+  return {
+    loyaltyPointsEnabled: raw.loyaltyPointsEnabled !== false,
+    pointsPerAmount: Math.max(1000, Math.round(Number(raw.pointsPerAmount) || 10000)),
+  };
+}
+
 async function getSessionUser(req) {
   const cookies = parseCookies(req);
   const authHeader = req.headers.authorization || '';
@@ -616,13 +627,16 @@ async function createOrderTx(
     ]
   );
 
-  // Award loyalty points immediately when a logged-in member pays online (1 poin / Rp 10.000)
+  // Award loyalty points only when Owner enables the Loyalty Points feature
   if (customerId && payPaid && total > 0) {
-    const earnedPoints = Math.max(1, Math.floor(total / 10000));
-    await client.query('UPDATE customers SET points = points + $1 WHERE id = $2', [
-      earnedPoints,
-      customerId,
-    ]);
+    const flags = await getFeatureFlags(client);
+    if (flags.loyaltyPointsEnabled) {
+      const earnedPoints = Math.max(1, Math.floor(total / flags.pointsPerAmount));
+      await client.query('UPDATE customers SET points = points + $1 WHERE id = $2', [
+        earnedPoints,
+        customerId,
+      ]);
+    }
   }
 
   const insertedItems = [];
@@ -899,6 +913,7 @@ export async function handleRequest(req, res) {
         landing: settings.landing,
         outlets: settings.outlets,
         journal: settings.journal,
+        features: settings.features,
         products: prodRes.rows,
       },
       { 'Cache-Control': 'public, max-age=0, s-maxage=15, stale-while-revalidate=60' }
@@ -927,21 +942,22 @@ export async function handleRequest(req, res) {
     return sendJson(req, res, 201, { inquiry: rows[0] });
   }
 
-  // Fast combined catalog + tables endpoint for /order (CDN-cacheable at Edge, zero cookies read)
+  // Fast combined catalog + tables + feature flags endpoint for /order
   if (method === 'GET' && pathname === '/api/public/order-catalog') {
-    const [menuRes, tablesRes] = await Promise.all([
+    const [menuRes, tablesRes, features] = await Promise.all([
       pool.query(
         'SELECT product_id, slug, name, category_slug, price, description, image_url, stock_qty, is_available FROM product_catalog ORDER BY name ASC'
       ),
       pool.query(
         'SELECT table_number AS number, area FROM cafe_tables WHERE active = TRUE ORDER BY table_number ASC'
       ),
+      getFeatureFlags(pool),
     ]);
     return sendJson(
       req,
       res,
       200,
-      { products: menuRes.rows, tables: tablesRes.rows },
+      { products: menuRes.rows, tables: tablesRes.rows, features },
       { 'Cache-Control': 'public, max-age=0, s-maxage=15, stale-while-revalidate=60' }
     );
   }
@@ -974,21 +990,30 @@ export async function handleRequest(req, res) {
 
   // --- ISOLATED CUSTOMER MEMBER AUTH & ORDER HISTORY (/api/customer/*) ---
   if (method === 'GET' && pathname === '/api/customer/me') {
-    const cust = await getSessionCustomer(req);
-    if (!cust) return sendJson(req, res, 200, { customer: null });
+    const [cust, features] = await Promise.all([getSessionCustomer(req), getFeatureFlags(pool)]);
+    if (!cust) {
+      return sendJson(req, res, 200, { customer: null, features }, { 'Cache-Control': 'no-store' });
+    }
     const { rows: cntRows } = await pool.query(
       "SELECT COUNT(*)::int AS cnt FROM orders WHERE customer_id = $1 AND status NOT IN ('voided', 'refunded')",
       [cust.id]
     );
-    return sendJson(req, res, 200, {
-      customer: {
-        id: cust.id,
-        phone: cust.phone,
-        name: cust.name,
-        points: cust.points,
-        totalOrders: cntRows[0]?.cnt || 0,
+    return sendJson(
+      req,
+      res,
+      200,
+      {
+        customer: {
+          id: cust.id,
+          phone: cust.phone,
+          name: cust.name,
+          points: cust.points,
+          totalOrders: cntRows[0]?.cnt || 0,
+        },
+        features,
       },
-    });
+      { 'Cache-Control': 'no-store' }
+    );
   }
 
   if (method === 'POST' && pathname === '/api/customer/register') {
@@ -1282,6 +1307,7 @@ export async function handleRequest(req, res) {
       landing: settings.landing,
       outlets: settings.outlets,
       journal: settings.journal,
+      features: settings.features,
       products: prodRes.rows,
       inquiries: inqRes.rows,
       emailDelivery: getMailerStatus(),
@@ -1297,10 +1323,14 @@ export async function handleRequest(req, res) {
     });
   }
 
-  const adminSettingsMatch = pathname.match(/^\/api\/admin\/settings\/(landing|outlets|journal)$/);
+  const adminSettingsMatch = pathname.match(/^\/api\/admin\/settings\/(landing|outlets|journal|features)$/);
   if (method === 'PUT' && adminSettingsMatch) {
-    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
     const key = adminSettingsMatch[1];
+    if (key === 'features') {
+      if (!requireRole(user, ['owner'], req, res)) return;
+    } else if (!requireRole(user, ['manager', 'owner'], req, res)) {
+      return;
+    }
     const body = await readBody(req);
     if (!body || typeof body.value !== 'object' || body.value === null) {
       return sendJson(req, res, 400, { error: 'Nilai pengaturan tidak valid.' });
@@ -1308,14 +1338,21 @@ export async function handleRequest(req, res) {
     if ((key === 'outlets' || key === 'journal') && !Array.isArray(body.value)) {
       return sendJson(req, res, 400, { error: `Data ${key} harus berupa daftar.` });
     }
+    const valueToSave =
+      key === 'features'
+        ? {
+            loyaltyPointsEnabled: body.value.loyaltyPointsEnabled !== false,
+            pointsPerAmount: Math.max(1000, Math.round(Number(body.value.pointsPerAmount) || 10000)),
+          }
+        : body.value;
     await pool.query(
       `INSERT INTO site_settings (key, value, updated_by, updated_at)
        VALUES ($1, $2::jsonb, $3, NOW())
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
-      [key, JSON.stringify(body.value), user.id]
+      [key, JSON.stringify(valueToSave), user.id]
     );
     broadcastSse('cms-updated', { key });
-    return sendJson(req, res, 200, { ok: true, key, value: body.value });
+    return sendJson(req, res, 200, { ok: true, key, value: valueToSave });
   }
 
   if (method === 'POST' && pathname === '/api/admin/products') {
@@ -1912,11 +1949,14 @@ export async function handleRequest(req, res) {
       [orderId]
     );
     if (!found[0].payment_paid && found[0].customer_id && Number(found[0].total) > 0) {
-      const earned = Math.max(1, Math.floor(Number(found[0].total) / 10000));
-      await pool.query('UPDATE customers SET points = points + $1 WHERE id = $2', [
-        earned,
-        found[0].customer_id,
-      ]);
+      const flags = await getFeatureFlags(pool);
+      if (flags.loyaltyPointsEnabled) {
+        const earned = Math.max(1, Math.floor(Number(found[0].total) / flags.pointsPerAmount));
+        await pool.query('UPDATE customers SET points = points + $1 WHERE id = $2', [
+          earned,
+          found[0].customer_id,
+        ]);
+      }
     }
     broadcastSse('order-status-updated', { orderId, paid: true });
     return sendJson(req, res, 200, { ok: true });

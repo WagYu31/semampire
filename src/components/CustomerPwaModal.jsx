@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useCms } from '../context/CmsContext';
 import { usePwaInstall } from '../utils/pwa';
 import { IconCheck, IconClose, IconDownload, IconQrCode } from './Icons';
 
 export function CustomerPwaModal({ open, onClose, targetPath = '/order', inOrderPage = false }) {
   const { canPrompt, isInstalled, promptInstall } = usePwaInstall();
+  const { features } = useCms();
+  const loyaltyPointsEnabled = features?.loyaltyPointsEnabled !== false;
   const navigate = useNavigate();
   const dialogRef = useRef(null);
   const [showManualSteps, setShowManualSteps] = useState(false);
@@ -95,7 +98,11 @@ export function CustomerPwaModal({ open, onClose, targetPath = '/order', inOrder
           </li>
           <li>
             <IconCheck size={14} />
-            <span>Login Member &amp; kumpulkan poin Semampire Club</span>
+            <span>
+              {loyaltyPointsEnabled
+                ? 'Login Member & kumpulkan poin Semampire Club'
+                : 'Login Member & simpan riwayat pesanan otomatis'}
+            </span>
           </li>
         </ul>
 

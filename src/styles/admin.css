@@ -664,6 +664,120 @@
   color: var(--cw-text-muted);
 }
 
+/* Owner Feature Toggle Card */
+.sm-adm-feature-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 18px 20px;
+  border-radius: 16px;
+  background: #ffffff;
+  border: 1px solid rgba(17, 17, 20, 0.08);
+  box-shadow: 0 1px 2px rgba(17, 17, 20, 0.04);
+}
+
+.sm-adm-feature-card__info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sm-adm-feature-card__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.sm-adm-feature-card__eyebrow {
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #7c7771;
+}
+
+.sm-adm-feature-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 0.69rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.sm-adm-feature-pill--on {
+  background: #ecfdf5;
+  color: #047857;
+  border: 1px solid #a7f3d0;
+}
+
+.sm-adm-feature-pill--off {
+  background: #f4f4f5;
+  color: #52525b;
+  border: 1px solid #e4e4e7;
+}
+
+.sm-adm-feature-card h2 {
+  margin: 2px 0 0;
+  font-family: var(--sm-font-display);
+  font-size: 1.02rem;
+  letter-spacing: -0.015em;
+  color: var(--cw-navy);
+}
+
+.sm-adm-feature-card p {
+  margin: 0;
+  font-size: 0.82rem;
+  color: #6b6761;
+  line-height: 1.48;
+  max-width: 68ch;
+}
+
+.sm-adm-switch {
+  position: relative;
+  flex-shrink: 0;
+  width: 54px;
+  height: 32px;
+  padding: 3px;
+  border: 0;
+  border-radius: 999px;
+  background: #d4d4d8;
+  cursor: pointer;
+  transition: background-color 0.18s ease;
+}
+
+.sm-adm-switch--on {
+  background: #16a34a;
+}
+
+.sm-adm-switch:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.sm-adm-switch:focus-visible {
+  outline: 2px solid var(--cw-orange);
+  outline-offset: 2px;
+}
+
+.sm-adm-switch__thumb {
+  display: block;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sm-adm-switch--on .sm-adm-switch__thumb {
+  transform: translateX(22px);
+}
+
 /* Structured Editorial Form Cards */
 .sm-adm-card {
   padding: 24px;
