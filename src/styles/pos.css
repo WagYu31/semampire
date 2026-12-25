@@ -1867,40 +1867,121 @@
   text-align: start;
 }
 
-/* Thermal Receipt Preview */
+/* Specialty Coffee Thermal Receipt Preview */
 .cw-pos-receipt {
-  padding: 18px;
-  border-radius: 12px;
-  background: #fcfcfd;
-  border: 1px dashed rgba(17, 17, 20, 0.25);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  position: relative;
+  padding: 22px 20px 26px;
+  border-radius: 16px 16px 6px 6px;
+  background: #ffffff;
+  border: 1px solid rgba(17, 17, 20, 0.1);
+  box-shadow:
+    0 14px 34px -16px rgba(9, 9, 11, 0.2),
+    0 1px 3px rgba(9, 9, 11, 0.06);
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   font-size: 0.82rem;
-  color: #111827;
+  color: #111114;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
+}
+
+.cw-pos-receipt::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: -5px;
+  block-size: 10px;
+  background: radial-gradient(circle at 6px 10px, transparent 5px, #ffffff 5.5px) repeat-x;
+  background-size: 12px 10px;
+  filter: drop-shadow(0 2px 1px rgba(17, 17, 20, 0.08));
+  pointer-events: none;
 }
 
 .cw-pos-receipt__head {
   text-align: center;
-  padding-block-end: 10px;
-  border-block-end: 1px dashed #9ca3af;
+  padding-block-end: 12px;
+  border-block-end: 1px dashed rgba(17, 17, 20, 0.18);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
 }
 
-.cw-pos-receipt__logo {
-  margin: 0 auto 6px;
+.cw-pos-receipt__wordmark {
+  block-size: 28px;
+  inline-size: auto;
+  object-fit: contain;
+  margin-block-end: 4px;
 }
 
 .cw-pos-receipt__brand {
   margin: 0;
-  font-weight: 700;
-  font-size: 0.94rem;
+  font-weight: 800;
+  font-size: 0.84rem;
+  letter-spacing: 0.09em;
+  color: #111114;
 }
 
 .cw-pos-receipt__addr {
-  margin: 2px 0 0;
-  font-size: 0.74rem;
-  color: #4b5563;
+  margin: 0;
+  font-size: 0.72rem;
+  color: #63636e;
+  line-height: 1.4;
+}
+
+.cw-pos-receipt__ticket-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #f5f5f7;
+  border: 0.5px solid rgba(17, 17, 20, 0.08);
+}
+
+.cw-pos-receipt__ticket-mode {
+  display: block;
+  font-size: 0.65rem;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  color: #71717a;
+}
+
+.cw-pos-receipt__ticket-no {
+  display: block;
+  font-family: var(--sm-font-display);
+  font-size: 1.05rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: #111114;
+  font-variant-numeric: tabular-nums;
+}
+
+.cw-pos-receipt__stamp {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+
+.cw-pos-receipt__stamp--paid {
+  background: #dcfce7;
+  color: #15803d;
+  border: 1px solid rgba(21, 128, 61, 0.2);
+}
+
+.cw-pos-receipt__stamp--unpaid {
+  background: #fef3c7;
+  color: #b45309;
+  border: 1px solid rgba(180, 83, 9, 0.22);
+}
+
+.cw-pos-receipt__stamp--void {
+  background: #fee2e2;
+  color: #b91c1c;
+  border: 1px solid rgba(185, 28, 28, 0.22);
 }
 
 .cw-pos-receipt__meta,
@@ -1909,7 +1990,8 @@
   margin: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
 }
 
 .cw-pos-receipt__meta > div,
@@ -1917,66 +1999,171 @@
 .cw-pos-receipt__pay > div {
   display: flex;
   justify-content: space-between;
-  gap: 10px;
+  align-items: baseline;
+  gap: 12px;
 }
 
 .cw-pos-receipt__meta dt,
 .cw-pos-receipt__totals dt,
 .cw-pos-receipt__pay dt {
-  color: #4b5563;
+  color: #71717a;
+  font-size: 0.77rem;
+  font-weight: 500;
 }
 
 .cw-pos-receipt__meta dd,
 .cw-pos-receipt__totals dd,
 .cw-pos-receipt__pay dd {
   margin: 0;
+  font-size: 0.79rem;
   font-weight: 700;
   text-align: right;
+  color: #111114;
 }
 
-.cw-pos-receipt__items {
-  list-style: none;
-  margin: 0;
-  padding: 10px 0;
-  border-block: 1px dashed #9ca3af;
+.cw-pos-receipt__section {
+  padding-block: 10px;
+  border-block: 1px dashed rgba(17, 17, 20, 0.18);
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
+.cw-pos-receipt__cols {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.65rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #8e8e93;
+}
+
+.cw-pos-receipt__items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
 .cw-pos-receipt__item {
   display: flex;
   justify-content: space-between;
-  gap: 10px;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.cw-pos-receipt__item-info {
+  flex: 1;
+  min-inline-size: 0;
 }
 
 .cw-pos-receipt__item-name {
   display: block;
   font-weight: 700;
+  font-size: 0.83rem;
+  color: #111114;
+  line-height: 1.3;
 }
 
 .cw-pos-receipt__item-sub {
   display: block;
-  font-size: 0.75rem;
-  color: #4b5563;
+  font-size: 0.73rem;
+  color: #71717a;
+  font-variant-numeric: tabular-nums;
+  margin-block-start: 1px;
+}
+
+.cw-pos-receipt__item-note {
+  display: block;
+  font-size: 0.72rem;
+  color: #d94804;
+  font-weight: 600;
+  margin-block-start: 2px;
+}
+
+.cw-pos-receipt__item-total {
+  font-size: 0.83rem;
+  font-weight: 700;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: #111114;
+}
+
+.cw-pos-receipt__discount dd {
+  color: #15803d !important;
 }
 
 .cw-pos-receipt__grand {
-  margin-block-start: 4px;
-  padding-block-start: 6px;
-  border-block-start: 1px solid #111827;
-  font-size: 0.94rem;
+  margin-block-start: 6px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #111114;
+  color: #ffffff;
+}
+
+.cw-pos-receipt__grand dt {
+  color: rgba(255, 255, 255, 0.76) !important;
+  font-size: 0.74rem !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.06em;
+}
+
+.cw-pos-receipt__grand dd {
+  color: #ffffff !important;
+  font-family: var(--sm-font-display);
+  font-size: 1.12rem !important;
+  font-weight: 800 !important;
 }
 
 .cw-pos-receipt__pay {
-  padding-block-start: 8px;
-  border-block-start: 1px dashed #9ca3af;
+  padding-block-start: 10px;
+  border-block-start: 1px dashed rgba(17, 17, 20, 0.18);
 }
 
-.cw-pos-receipt__foot {
-  margin: 4px 0 0;
-  text-align: center;
-  font-weight: 700;
+.cw-pos-receipt__split-leg dt {
+  padding-inline-start: 8px;
+}
+
+.cw-pos-receipt__footer {
+  padding-block-start: 12px;
+  border-block-start: 1px dashed rgba(17, 17, 20, 0.18);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.cw-pos-receipt__qr {
+  padding: 5px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 0.5px solid rgba(17, 17, 20, 0.12);
+  flex-shrink: 0;
+}
+
+.cw-pos-receipt__foot-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-inline-size: 0;
+}
+
+.cw-pos-receipt__foot-copy strong {
+  font-size: 0.82rem;
+  color: #111114;
+}
+
+.cw-pos-receipt__foot-copy span {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #52525b;
+}
+
+.cw-pos-receipt__foot-copy small {
+  font-size: 0.66rem;
+  color: #8e8e93;
+  line-height: 1.35;
 }
 
 .cw-pos-receipt-actions {
@@ -2445,8 +2632,28 @@
     width: 72mm;
     padding: 4mm;
     border: 0;
+    border-radius: 0;
+    box-shadow: none;
     background: #ffffff;
     color: #000000;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  .cw-pos[data-print-target='receipt'] #cw-pos-printable-receipt::after {
+    display: none;
+  }
+
+  .cw-pos[data-print-target='receipt'] .cw-pos-receipt__grand {
+    background: transparent;
+    color: #000000;
+    border-radius: 0;
+    border-block: 1.5px solid #000000;
+    padding: 4px 0;
+  }
+
+  .cw-pos[data-print-target='receipt'] .cw-pos-receipt__grand dt,
+  .cw-pos[data-print-target='receipt'] .cw-pos-receipt__grand dd {
+    color: #000000 !important;
   }
 
   .cw-pos[data-print-target='table-qr'] #cw-pos-printable-table-qr,

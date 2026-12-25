@@ -111,71 +111,131 @@ function PaymentBadge({ payment, status }) {
   return <span className="cw-pos-badge cw-pos-badge--cash">Tunai</span>;
 }
 
-function ReceiptView({ order }) {
+const RECEIPT_BRANCH_INFO = {
+  'blok-m': {
+    name: 'SEMAMPIRE BLOK M',
+    address: 'Jl. Palatehan II, Melawai · Jakarta Selatan',
+    instagram: '@semampire',
+  },
+  subud: {
+    name: 'SEMAMPIRE WISMA SUBUD',
+    address: 'Wisma Subud, Cilandak · Jakarta Selatan',
+    instagram: '@semampiresubud',
+  },
+};
+
+function ReceiptView({ order, cashierName = '' }) {
   if (!order) return null;
+  const branch = RECEIPT_BRANCH_INFO[order.outletSlug] || RECEIPT_BRANCH_INFO['blok-m'];
+  const queueNo = String(order.orderNumber || '').split('-').pop() || '001';
+  const totalQty = (order.items || []).reduce((acc, it) => acc + (Number(it.qty) || 1), 0);
+  const isVoid = order.status === 'voided' || order.status === 'refunded';
+  const isPaid = order.payment?.paid !== false && !isVoid;
+  const modeBadge = order.tableNumber
+    ? `MEJA ${order.tableNumber}`
+    : order.source === 'table' || order.orderType === 'takeaway'
+      ? 'AMBIL DI BAR'
+      : 'DINE IN';
+  const payMethodLabel =
+    order.payment?.label === 'QRIS Meja' && !order.tableNumber
+      ? 'QRIS Pick-Up'
+      : order.payment?.label || 'Tunai';
+  const receiptQrValue = `SEMAMPIRE|${order.orderNumber}|${order.outletSlug || 'blok-m'}|${order.total}`;
+
   return (
     <div className="cw-pos-receipt" id="cw-pos-printable-receipt">
       <div className="cw-pos-receipt__head">
         <img
-          src={siteConfig.logo}
-          alt={siteConfig.shortName}
-          width="46"
-          height="46"
-          className="cw-pos-receipt__logo"
+          src={siteConfig.logoWide}
+          alt="Semampire Coffee"
+          height="28"
+          className="cw-pos-receipt__wordmark"
         />
-        <p className="cw-pos-receipt__brand">SEMAMPIRE COFFEE</p>
-        <p className="cw-pos-receipt__addr">Blok M (Jl. Palatehan II) · Wisma Subud Cilandak</p>
+        <p className="cw-pos-receipt__brand">{branch.name}</p>
+        <p className="cw-pos-receipt__addr">{branch.address}</p>
+      </div>
+
+      <div className="cw-pos-receipt__ticket-bar">
+        <div>
+          <span className="cw-pos-receipt__ticket-mode">{modeBadge}</span>
+          <strong className="cw-pos-receipt__ticket-no">Antrean #{queueNo}</strong>
+        </div>
+        <span
+          className={`cw-pos-receipt__stamp${
+            isVoid
+              ? ' cw-pos-receipt__stamp--void'
+              : isPaid
+                ? ' cw-pos-receipt__stamp--paid'
+                : ' cw-pos-receipt__stamp--unpaid'
+          }`}
+        >
+          {isVoid ? 'DIBATALKAN' : isPaid ? 'LUNAS' : 'BELUM LUNAS'}
+        </span>
       </div>
 
       <dl className="cw-pos-receipt__meta">
         <div>
-          <dt>No. Order</dt>
+          <dt>No. Transaksi</dt>
           <dd>{order.orderNumber}</dd>
         </div>
         <div>
           <dt>Waktu</dt>
-          <dd>{formatDateTime(order.createdAt)}</dd>
+          <dd>{formatDateTime(order.createdAt)} WIB</dd>
         </div>
         <div>
-          <dt>Tipe</dt>
+          <dt>Layanan</dt>
           <dd>
             {order.tableNumber
-              ? `Meja ${order.tableNumber} (Self-Order)`
-              : order.orderType === 'dine-in'
-                ? 'Dine In'
-                : 'Takeaway'}
+              ? `Meja ${order.tableNumber} · Self-Order`
+              : order.source === 'table'
+                ? 'Pick-Up · Ambil di Bar'
+                : order.orderType === 'takeaway'
+                  ? 'Takeaway'
+                  : 'Dine In'}
           </dd>
+        </div>
+        <div>
+          <dt>Kasir</dt>
+          <dd>{order.source === 'table' ? 'Semampire Order App' : cashierName || 'Kasir POS'}</dd>
         </div>
         {order.customerName && (
           <div>
-            <dt>Pelanggan</dt>
+            <dt>Atas Nama</dt>
             <dd>{order.customerName}</dd>
           </div>
         )}
       </dl>
 
-      <ul className="cw-pos-receipt__items" role="list">
-        {order.items.map((item) => (
-          <li key={item.id} className="cw-pos-receipt__item">
-            <div>
-              <span className="cw-pos-receipt__item-name">{item.name}</span>
-              <span className="cw-pos-receipt__item-sub">
-                {item.qty} × {formatIDR(item.price)}
-                {item.note ? ` · ${item.note}` : ''}
-              </span>
-            </div>
-            <strong>{formatIDR(item.price * item.qty)}</strong>
-          </li>
-        ))}
-      </ul>
+      <div className="cw-pos-receipt__section">
+        <div className="cw-pos-receipt__cols" aria-hidden="true">
+          <span>ITEM ({totalQty})</span>
+          <span>JUMLAH</span>
+        </div>
+        <ul className="cw-pos-receipt__items" role="list">
+          {order.items.map((item, idx) => (
+            <li key={`${item.id}-${idx}`} className="cw-pos-receipt__item">
+              <div className="cw-pos-receipt__item-info">
+                <span className="cw-pos-receipt__item-name">{item.name}</span>
+                <span className="cw-pos-receipt__item-sub">
+                  {item.qty} × {formatIDR(item.price)}
+                </span>
+                {item.note && <span className="cw-pos-receipt__item-note">↳ {item.note}</span>}
+              </div>
+              <strong className="cw-pos-receipt__item-total">
+                {formatIDR(item.price * item.qty)}
+              </strong>
+            </li>
+          ))}
+        </ul>
+      </div>
 
       <dl className="cw-pos-receipt__totals">
         <div>
-          <dt>Subtotal</dt>
+          <dt>Subtotal ({totalQty} item)</dt>
           <dd>{formatIDR(order.subtotal)}</dd>
         </div>
         {order.discount > 0 && (
-          <div>
+          <div className="cw-pos-receipt__discount">
             <dt>Diskon</dt>
             <dd>-{formatIDR(order.discount)}</dd>
           </div>
@@ -187,20 +247,37 @@ function ReceiptView({ order }) {
           </div>
         )}
         <div className="cw-pos-receipt__grand">
-          <dt>Total</dt>
+          <dt>TOTAL BAYAR</dt>
           <dd>{formatIDR(order.total)}</dd>
         </div>
       </dl>
 
       <dl className="cw-pos-receipt__pay">
         <div>
-          <dt>Metode</dt>
-          <dd>{order.payment.label}</dd>
+          <dt>Metode Pembayaran</dt>
+          <dd>{payMethodLabel}</dd>
         </div>
-        {order.payment.method === 'cash' && order.payment.cashReceived !== undefined && (
+        {order.payment?.method === 'split' &&
+          Array.isArray(order.payment?.splits) &&
+          order.payment.splits.map((s, idx) => (
+            <div key={`${s.method}-${idx}`} className="cw-pos-receipt__split-leg">
+              <dt>
+                •{' '}
+                {s.method === 'cash'
+                  ? 'Tunai'
+                  : s.method === 'qris'
+                    ? 'QRIS'
+                    : s.method === 'edc_bca'
+                      ? 'EDC BCA'
+                      : s.method}
+              </dt>
+              <dd>{formatIDR(s.amount)}</dd>
+            </div>
+          ))}
+        {order.payment?.method === 'cash' && order.payment.cashReceived !== undefined && (
           <>
             <div>
-              <dt>Diterima</dt>
+              <dt>Uang Diterima</dt>
               <dd>{formatIDR(order.payment.cashReceived)}</dd>
             </div>
             <div>
@@ -209,7 +286,7 @@ function ReceiptView({ order }) {
             </div>
           </>
         )}
-        {order.payment.approvalCode && (
+        {order.payment?.approvalCode && (
           <div>
             <dt>Approval / Trace</dt>
             <dd>
@@ -218,21 +295,24 @@ function ReceiptView({ order }) {
             </dd>
           </div>
         )}
-        {order.payment.refId && (
+        {order.payment?.refId && (
           <div>
-            <dt>Ref QRIS</dt>
+            <dt>No. Referensi</dt>
             <dd>{order.payment.refId}</dd>
-          </div>
-        )}
-        {order.payment.simulated && (
-          <div className="cw-pos-receipt__sim">
-            <dt>Mode</dt>
-            <dd>Simulasi POS</dd>
           </div>
         )}
       </dl>
 
-      <p className="cw-pos-receipt__foot">Terima kasih sudah mampir! @semampire · @semampiresubud</p>
+      <div className="cw-pos-receipt__footer">
+        <div className="cw-pos-receipt__qr">
+          <QrCodeSvg value={receiptQrValue} size={58} darkColor="#111114" label="QR Verifikasi Struk" />
+        </div>
+        <div className="cw-pos-receipt__foot-copy">
+          <strong>Terima kasih sudah mampir!</strong>
+          <span>Follow {branch.instagram} · Semampire Coffee</span>
+          <small>Simpan struk ini sebagai bukti transaksi resmi.</small>
+        </div>
+      </div>
     </div>
   );
 }
@@ -2805,7 +2885,7 @@ export function KasirPage() {
             </button>
           </div>
 
-          <ReceiptView order={receiptOrder} />
+          <ReceiptView order={receiptOrder} cashierName={currentUser?.displayName || ''} />
 
           <div className="cw-pos-receipt-actions">
             <button
