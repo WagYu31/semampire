@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import '../styles/table-order.css';
+import { CustomerPwaModal } from '../components/CustomerPwaModal';
 import {
   IconCheck,
   IconClose,
   IconCoffee,
+  IconDownload,
   IconLogOut,
   IconMinus,
   IconPlus,
@@ -36,6 +38,7 @@ import {
 } from '../utils/pos';
 import { OUTLET_LABELS } from '../utils/modifiers';
 import { posApi } from '../utils/posApi';
+import { usePwaInstall } from '../utils/pwa';
 
 const CAT_ORDER = ['all', 'coffee', 'non-coffee', 'pastry'];
 const QUICK_NOTES = ['Less Ice', 'Less Sugar', 'Normal Ice', 'No Sugar', 'Hot'];
@@ -133,6 +136,17 @@ export function TableOrderPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const mejaParam = (searchParams.get('meja') || '').trim();
   const cabangParam = (searchParams.get('cabang') || '').trim().toLowerCase();
+  const installParam = searchParams.get('install') === '1';
+  const { isInstalled } = usePwaInstall();
+
+  const [installModalOpen, setInstallModalOpen] = useState(false);
+  const [installBannerDismissed, setInstallBannerDismissed] = useState(false);
+
+  useEffect(() => {
+    if (installParam && !isInstalled) {
+      setInstallModalOpen(true);
+    }
+  }, [installParam, isInstalled]);
 
   const [apiOnline, setApiOnline] = useState(false);
   const [dbCatalog, setDbCatalog] = useState(() => {
@@ -798,6 +812,32 @@ export function TableOrderPage() {
             {customer && <span className="cw-to-appnav__badge">{customer.points} pt</span>}
           </button>
         </nav>
+
+        {!isInstalled && !installBannerDismissed && appTab !== 'account' && (
+          <div className="cw-to-install-bar" role="region" aria-label="Download Aplikasi Semampire">
+            <img src="/icons/icon-192.png" alt="" width="34" height="34" className="cw-to-install-bar__icon" />
+            <div className="cw-to-install-bar__text">
+              <strong>Download Aplikasi Semampire</strong>
+              <span>Order lebih cepat + riwayat tersimpan di HP</span>
+            </div>
+            <button
+              type="button"
+              className="cw-to-install-bar__btn"
+              onClick={() => setInstallModalOpen(true)}
+            >
+              <IconDownload size={14} />
+              <span>Install</span>
+            </button>
+            <button
+              type="button"
+              className="cw-to-install-bar__close"
+              aria-label="Tutup banner install"
+              onClick={() => setInstallBannerDismissed(true)}
+            >
+              <IconClose size={14} />
+            </button>
+          </div>
+        )}
 
         {!tableNumber && !trackedOrder && appTab === 'menu' && (
           <div className="cw-to-scan-banner" role="region" aria-label="Scan QR Meja">
@@ -1633,6 +1673,18 @@ export function TableOrderPage() {
           )}
         </div>
       </dialog>
+      <CustomerPwaModal
+        open={installModalOpen}
+        inOrderPage
+        onClose={() => {
+          setInstallModalOpen(false);
+          if (installParam) {
+            const next = new URLSearchParams(searchParams);
+            next.delete('install');
+            setSearchParams(next, { replace: true });
+          }
+        }}
+      />
     </div>
   );
 }

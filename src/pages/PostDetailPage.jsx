@@ -189,7 +189,7 @@ export function PostDetailPage() {
               </ul>
 
               <div className="sm-map-block__actions">
-                <Link to="/order" className="sm-map-btn sm-map-btn--primary">
+                <Link to="/order?install=1" className="sm-map-btn sm-map-btn--primary">
                   <IconQrCode size={15} />
                   <span>Order Meja (QR)</span>
                 </Link>

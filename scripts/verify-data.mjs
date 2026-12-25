@@ -70,6 +70,12 @@ for (const icon of manifest.icons) {
 }
 await fs.access(path.join(PUBLIC_DIR, 'sw.js'));
 await fs.access(path.join(PUBLIC_DIR, 'icons/apple-touch-icon.png'));
+const custManifestRaw = await fs.readFile(path.join(PUBLIC_DIR, 'manifest-customer.webmanifest'), 'utf8');
+const custManifest = JSON.parse(custManifestRaw);
+assert.equal(custManifest.display, 'standalone', 'Customer PWA manifest must use standalone display');
+assert.equal(custManifest.scope, '/', 'Customer PWA manifest scope must include landing page / and /order');
+assert.ok(custManifest.start_url.startsWith('/order'), 'Customer PWA start_url must launch /order');
+await fs.access(path.join(ROOT, 'kasir.html'));
 await fs.access(path.join(PUBLIC_DIR, 'images/semampire-logo-wide.png'));
 await fs.access(path.join(PUBLIC_DIR, 'images/semampire-logo-square.png'));
 await fs.access(path.join(PUBLIC_DIR, 'images/semampire-trailer-cutout.png'));

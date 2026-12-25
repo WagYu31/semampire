@@ -31,7 +31,7 @@ export function Footer() {
           <Link to="/our-menu">Menu</Link>
           <Link to="/category/outlet">Lokasi</Link>
           <Link to="/about-us">Cerita</Link>
-          <Link to="/order">Order Meja</Link>
+          <Link to="/order?install=1">Order Meja</Link>
           <Link to="/kontak">Kontak</Link>
           <Link to={footer.privacyTo}>{footer.privacyLabel}</Link>
         </div>

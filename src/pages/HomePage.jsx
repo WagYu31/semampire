@@ -1,6 +1,7 @@
 import { AnimatePresence, motion, useReducedMotion, useScroll, useTransform } from 'framer-motion';
 import { lazy, Suspense, useId, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { CustomerPwaModal } from '../components/CustomerPwaModal';
 import {
   IconChevronRight,
   IconClock,
@@ -19,6 +20,7 @@ import {
 import { useCms } from '../context/CmsContext';
 import { homeData, siteConfig } from '../data/site';
 import { formatIDR } from '../utils/pos';
+import { usePwaInstall } from '../utils/pwa';
 import { SearchPage } from './SearchPage';
 
 const SemampireThreeStage = lazy(() =>
@@ -29,12 +31,22 @@ const EASE = [0.22, 1, 0.36, 1];
 
 export function HomePage() {
   const [searchParams] = useSearchParams();
+  const { isInstalled } = usePwaInstall();
   const searchQuery = searchParams.get('s');
   const { landing, outlets, journalPosts, products } = useCms();
 
   usePageTitle(searchQuery ? `Cari: ${searchQuery}` : 'Street Slow Bar & Coffee Space');
 
   const [activeTab, setActiveTab] = useState(0);
+  const [pwaModalOpen, setPwaModalOpen] = useState(false);
+  const [pwaTargetPath, setPwaTargetPath] = useState('/order');
+
+  const handleOrderCta = (e, target = '/order') => {
+    if (isInstalled) return;
+    e.preventDefault();
+    setPwaTargetPath(target);
+    setPwaModalOpen(true);
+  };
   const tabBaseId = useId();
   const heroStageRef = useRef(null);
   const prefersReduced = useReducedMotion();
@@ -142,7 +154,11 @@ export function HomePage() {
                   <span>{hero.primaryCtaLabel || 'Lihat Menu'}</span>
                   <IconChevronRight size={16} />
                 </Link>
-                <Link to="/order" className="sm-btn-glass">
+                <Link
+                  to="/order"
+                  className="sm-btn-glass"
+                  onClick={(e) => handleOrderCta(e, '/order')}
+                >
                   <IconQrCode size={16} />
                   <span>{hero.secondaryCtaLabel || 'Pesan di Meja'}</span>
                 </Link>
@@ -205,7 +221,11 @@ export function HomePage() {
                       <strong>Cilandak · 07–21 WIB</strong>
                     </div>
                   </div>
-                  <Link to="/order" className="sm-hero__hud-cta">
+                  <Link
+                    to="/order"
+                    className="sm-hero__hud-cta"
+                    onClick={(e) => handleOrderCta(e, '/order')}
+                  >
                     <IconQrCode size={14} />
                     <span>Order</span>
                   </Link>
@@ -286,7 +306,18 @@ export function HomePage() {
                     >
                       Buka Maps
                     </a>
-                    <Link to="/order" className="sm-link-btn sm-link-btn--primary">
+                    <Link
+                      to={/subud/i.test(outlet.slug || outlet.name) ? '/order?cabang=subud' : '/order?cabang=blok-m'}
+                      className="sm-link-btn sm-link-btn--primary"
+                      onClick={(e) =>
+                        handleOrderCta(
+                          e,
+                          /subud/i.test(outlet.slug || outlet.name)
+                            ? '/order?cabang=subud'
+                            : '/order?cabang=blok-m'
+                        )
+                      }
+                    >
                       <IconQrCode size={15} />
                       <span>Pesan di Meja</span>
                     </Link>
@@ -499,6 +530,11 @@ export function HomePage() {
           </div>
         </section>
       )}
+      <CustomerPwaModal
+        open={pwaModalOpen}
+        onClose={() => setPwaModalOpen(false)}
+        targetPath={pwaTargetPath}
+      />
     </div>
   );
 }
