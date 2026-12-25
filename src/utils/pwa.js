@@ -31,10 +31,32 @@ export function isRunningStandalone() {
 
 export function registerPwaServiceWorker() {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  let reloading = false;
+
+  // Automatically reload once when a newer Service Worker takes over (zero manual reinstall needed)
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloading) return;
+    reloading = true;
+    window.location.reload();
+  });
+
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
-      // ignore SW registration failure in unsupported/private contexts
-    });
+    navigator.serviceWorker
+      .register('/sw.js', { scope: '/', updateViaCache: 'none' })
+      .then((reg) => {
+        // Check for updates whenever the user returns to the standalone PWA from Home Screen
+        const checkUpdate = () => {
+          if (!document.hidden) reg.update().catch(() => {});
+        };
+        document.addEventListener('visibilitychange', checkUpdate);
+        window.addEventListener('focus', checkUpdate);
+        reg.update().catch(() => {});
+      })
+      .catch(() => {
+        // ignore SW registration failure in unsupported/private contexts
+      });
   });
 }
 

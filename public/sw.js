@@ -1,8 +1,5 @@
-const CACHE_NAME = 'semampire-pos-v14';
+const CACHE_NAME = 'semampire-pos-v15';
 const APP_SHELL = [
-  '/',
-  '/kasir',
-  '/order',
   '/manifest.webmanifest',
   '/manifest-customer.webmanifest',
   '/icons/icon-192.png',
@@ -48,14 +45,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // SPA navigation: network-first, fallback to cached shell when offline
+  // SPA navigation: strict network-first (bypass HTTP cache so iOS Safari PWA always gets latest HTML/JS)
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
+      fetch(new Request(request, { cache: 'no-store' }))
         .then((response) => {
           if (response.ok) {
             const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('/', copy)).catch(() => {});
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {});
           }
           return response;
         })
