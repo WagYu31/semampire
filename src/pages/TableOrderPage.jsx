@@ -152,6 +152,7 @@ export function TableOrderPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const mejaParam = (searchParams.get('meja') || '').trim();
   const cabangParam = (searchParams.get('cabang') || '').trim().toLowerCase();
+  const modeParam = (searchParams.get('mode') || '').trim().toLowerCase();
   const installParam = searchParams.get('install') === '1';
   const { isInstalled } = usePwaInstall();
 
@@ -178,13 +179,17 @@ export function TableOrderPage() {
   const [priceOverrides, setPriceOverrides] = useState(() => loadPriceOverrides());
 
   const tableNumber = mejaParam;
+  const isPickupMode = !tableNumber && modeParam === 'pickup';
+  const hasOrderDestination = Boolean(tableNumber) || isPickupMode;
   const activeOutletSlug = useMemo(() => {
     if (cabangParam === 'subud' || cabangParam === 'blok-m') return cabangParam;
     const matched = tables.find((t) => String(t.number) === tableNumber);
     if (matched && /subud/i.test(matched.area || '')) return 'subud';
     return 'blok-m';
   }, [cabangParam, tables, tableNumber]);
-  usePageTitle(tableNumber ? `Pesan Meja ${tableNumber}` : 'Scan QR Meja');
+  usePageTitle(
+    tableNumber ? `Pesan Meja ${tableNumber}` : isPickupMode ? 'Ambil di Bar' : 'Order Semampire'
+  );
 
   const [query, setQuery] = useState('');
   const [activeCat, setActiveCat] = useState('all');
@@ -643,9 +648,26 @@ export function TableOrderPage() {
     setCart((prev) => prev.map((i) => (i.id === id ? { ...i, note } : i)));
   };
 
+  const selectPickupOutlet = useCallback(
+    (branchSlug) => {
+      const branch = branchSlug === 'subud' ? 'subud' : 'blok-m';
+      stopCamera();
+      setSearchParams({ mode: 'pickup', cabang: branch });
+      setTableModalOpen(false);
+      setCameraStatus('');
+      if (pendingReviewAfterTable) {
+        setPendingReviewAfterTable(false);
+        setSubmitError('');
+        setPayMethod('qris');
+        setSheetStep('review');
+      }
+    },
+    [pendingReviewAfterTable, setSearchParams, stopCamera]
+  );
+
   const openReview = () => {
     if (liveCart.length === 0) return;
-    if (!tableNumber) {
+    if (!hasOrderDestination) {
       setPendingReviewAfterTable(true);
       setTableModalOpen(true);
       return;
@@ -657,6 +679,11 @@ export function TableOrderPage() {
 
   const submitOrder = async (paymentInfo) => {
     if (submitting) return;
+    const trimmedName = customerName.trim();
+    if (isPickupMode && !trimmedName) {
+      setSubmitError('Masukkan nama Anda agar barista bisa memanggil saat pesanan siap di bar.');
+      return;
+    }
     setSubmitting(true);
     setSubmitError('');
     if (!checkoutIdemKeyRef.current) {
@@ -664,8 +691,9 @@ export function TableOrderPage() {
     }
     const payload = {
       outletSlug: activeOutletSlug,
-      tableNumber,
-      customerName: customerName.trim() || `Meja ${tableNumber}`,
+      orderType: isPickupMode ? 'takeaway' : 'dine-in',
+      tableNumber: isPickupMode ? '' : tableNumber,
+      customerName: trimmedName || (isPickupMode ? 'Ambil di Bar' : `Meja ${tableNumber}`),
       idempotencyKey: checkoutIdemKeyRef.current,
       items: liveCart.map(({ id, qty, note }) => ({ id, qty, note })),
       payment: paymentInfo,
@@ -686,8 +714,8 @@ export function TableOrderPage() {
           createdAt: new Date().toISOString(),
           source: 'table',
           outletSlug: activeOutletSlug,
-          tableNumber,
-          orderType: 'dine-in',
+          tableNumber: isPickupMode ? '' : tableNumber,
+          orderType: isPickupMode ? 'takeaway' : 'dine-in',
           customerName: payload.customerName,
           status: 'new',
           items: liveCart.map(({ id, name, price, qty, note }) => ({ id, name, price, qty, note })),
@@ -739,7 +767,7 @@ export function TableOrderPage() {
     setTrackedOrder(null);
     setTrackedOrderId(null);
     setAppTab('menu');
-    if (tableNumber) {
+    if (hasOrderDestination) {
       setSubmitError('');
       setPayMethod('qris');
       setSheetStep('review');
@@ -790,6 +818,10 @@ export function TableOrderPage() {
 
   const handleProceedPayment = () => {
     setSubmitError('');
+    if (isPickupMode && !customerName.trim()) {
+      setSubmitError('Masukkan nama Anda agar barista bisa memanggil saat pesanan siap di bar.');
+      return;
+    }
     const orderNum = generateOrderNumber(loadOrders());
     setPendingOrderNumber(orderNum);
     if (payMethod === 'qris') {
@@ -839,11 +871,13 @@ export function TableOrderPage() {
 
             <button
               type="button"
-              className={`cw-to-table-btn${tableNumber ? ' cw-to-table-btn--set' : ''}`}
+              className={`cw-to-table-btn${hasOrderDestination ? ' cw-to-table-btn--set' : ''}`}
               onClick={() => setTableModalOpen(true)}
             >
-              <IconQrCode size={15} />
-              <span>{tableNumber ? `Meja ${tableNumber}` : 'Scan QR Meja'}</span>
+              {isPickupMode ? <IconCoffee size={15} /> : <IconQrCode size={15} />}
+              <span>
+                {tableNumber ? `Meja ${tableNumber}` : isPickupMode ? 'Ambil di Bar' : 'Scan / Pick-Up'}
+              </span>
             </button>
           </div>
         </header>
@@ -878,19 +912,32 @@ export function TableOrderPage() {
           <main className="cw-to-tracker">
             <div className="cw-to-tracker-card">
               <span className="cw-to-tracker__pill">
-                Meja {trackedOrder.tableNumber} · {trackedOrder.orderNumber}
+                {trackedOrder.tableNumber
+                  ? `Meja ${trackedOrder.tableNumber}`
+                  : `Ambil di Bar · ${OUTLET_LABELS[trackedOrder.outletSlug] || 'Blok M'}`}{' '}
+                · {trackedOrder.orderNumber}
               </span>
               <h1 className="cw-to-tracker__title">
-                {ORDER_STATUS_META[trackedOrder.status || 'new']?.label}
+                {trackedOrder.status === 'ready' && !trackedOrder.tableNumber
+                  ? 'Siap Diambil di Bar'
+                  : ORDER_STATUS_META[trackedOrder.status || 'new']?.label}
               </h1>
               <p className="cw-to-tracker__desc" role="status" aria-live="polite">
-                {ORDER_STATUS_META[trackedOrder.status || 'new']?.customerText}
+                {trackedOrder.status === 'ready' && !trackedOrder.tableNumber
+                  ? `Pesanan atas nama ${trackedOrder.customerName || 'Anda'} sudah siap di bar Semampire.`
+                  : trackedOrder.status === 'completed' && !trackedOrder.tableNumber
+                    ? 'Pesanan telah diambil di bar. Selamat menikmati!'
+                    : ORDER_STATUS_META[trackedOrder.status || 'new']?.customerText}
               </p>
 
               <ol className="cw-to-steps">
                 {STATUS_STEPS.map((step, idx) => {
                   const done = idx <= currentStepIdx;
                   const active = idx === currentStepIdx;
+                  const stepLabel =
+                    step === 'ready' && !trackedOrder.tableNumber
+                      ? 'Siap Diambil'
+                      : ORDER_STATUS_META[step].label;
                   return (
                     <li
                       key={step}
@@ -899,7 +946,7 @@ export function TableOrderPage() {
                       <span className="cw-to-step__dot" aria-hidden="true">
                         {done ? <IconCheck size={13} /> : idx + 1}
                       </span>
-                      <span className="cw-to-step__label">{ORDER_STATUS_META[step].label}</span>
+                      <span className="cw-to-step__label">{stepLabel}</span>
                     </li>
                   );
                 })}
@@ -1017,7 +1064,7 @@ export function TableOrderPage() {
                       <div className="cw-to-history-card__top">
                         <div>
                           <strong>
-                            {ord.orderNumber} · {ord.tableNumber ? `Meja ${ord.tableNumber}` : 'Takeaway'}
+                            {ord.orderNumber} · {ord.tableNumber ? `Meja ${ord.tableNumber}` : 'Ambil di Bar'}
                           </strong>
                           <small>
                             {OUTLET_LABELS[ord.outletSlug] || 'Blok M'} · {formatOrderTime(ord.createdAt)}
@@ -1273,7 +1320,9 @@ export function TableOrderPage() {
                 <p className="cw-to-greeting__sub">
                   {tableNumber
                     ? `Diantar langsung ke Meja ${tableNumber} · ${OUTLET_LABELS[activeOutletSlug] || 'Blok M'}`
-                    : `${filteredMenu.length} menu segar siap diracik barista`}
+                    : isPickupMode
+                      ? `Ambil di Bar · ${OUTLET_LABELS[activeOutletSlug] || 'Blok M'} (tanpa meja)`
+                      : `${filteredMenu.length} menu segar siap diracik barista`}
                 </p>
               </div>
               {customer && (
@@ -1415,7 +1464,13 @@ export function TableOrderPage() {
                     <span className="cw-to-dock__count">{totalItems}</span>
                     <span>
                       <strong>Lihat Pesanan</strong>
-                      <small>{tableNumber ? `Meja ${tableNumber}` : 'Scan QR meja untuk checkout'}</small>
+                      <small>
+                        {tableNumber
+                          ? `Meja ${tableNumber}`
+                          : isPickupMode
+                            ? `Ambil di Bar · ${OUTLET_LABELS[activeOutletSlug] || 'Blok M'}`
+                            : 'Scan QR atau Ambil di Bar'}
+                      </small>
                     </span>
                   </span>
                   <strong className="cw-to-dock__price">{formatIDR(totals.total)} →</strong>
@@ -1508,16 +1563,16 @@ export function TableOrderPage() {
           <span className="cw-to-sheet-grabber" aria-hidden="true" />
           <div className="cw-to-dialog__head">
             <div>
-              <p className="cw-to-dialog__eyebrow">Verifikasi Meja</p>
+              <p className="cw-to-dialog__eyebrow">Mode Pesanan</p>
               <h1 id="to-scan-title" className="cw-to-dialog__title">
-                Scan QR di Meja Anda
+                Scan QR atau Ambil di Bar
               </h1>
-              <p>Arahkan kamera ke stiker QR fisik di meja Semampire untuk memesan.</p>
+              <p>Scan QR untuk diantar ke meja, atau pesan Pick-Up jika tidak dapat tempat duduk.</p>
             </div>
             <button
               type="button"
               className="cw-to-dialog__close"
-              aria-label="Tutup scan QR"
+              aria-label="Tutup mode pesanan"
               onClick={() => {
                 stopCamera();
                 setTableModalOpen(false);
@@ -1527,12 +1582,21 @@ export function TableOrderPage() {
             </button>
           </div>
 
-          {tableNumber && (
+          {(tableNumber || isPickupMode) && (
             <div className="cw-to-verified-pill" role="status">
               <IconCheck size={14} />
               <span>
-                Terhubung ke <strong>Meja {tableNumber}</strong> ·{' '}
-                {OUTLET_LABELS[activeOutletSlug] || 'Blok M'}
+                {tableNumber ? (
+                  <>
+                    Terhubung ke <strong>Meja {tableNumber}</strong> ·{' '}
+                    {OUTLET_LABELS[activeOutletSlug] || 'Blok M'}
+                  </>
+                ) : (
+                  <>
+                    Mode <strong>Ambil di Bar</strong> ·{' '}
+                    {OUTLET_LABELS[activeOutletSlug] || 'Blok M'} (tanpa QR)
+                  </>
+                )}
               </span>
             </div>
           )}
@@ -1568,8 +1632,8 @@ export function TableOrderPage() {
                   <IconQrCode size={22} />
                 </span>
                 <span className="cw-to-scanner__hero-copy">
-                  <strong>{tableNumber ? 'Pindah / Scan Ulang Meja' : 'Buka Kamera & Scan QR'}</strong>
-                  <small>Nomor meja &amp; cabang terdeteksi otomatis</small>
+                  <strong>{tableNumber ? 'Pindah / Scan Ulang Meja' : 'Duduk di Meja · Scan QR'}</strong>
+                  <small>Pesanan diantar langsung ke meja Anda</small>
                 </span>
                 <span className="cw-to-scanner__hero-cta">Scan</span>
               </button>
@@ -1581,19 +1645,37 @@ export function TableOrderPage() {
             )}
           </div>
 
-          <div className="cw-to-qr-howto">
-            <div className="cw-to-qr-howto__item">
-              <span className="cw-to-qr-howto__num">1</span>
-              <p>
-                <strong>Temukan stiker QR</strong> di sudut meja Semampire Blok M atau Wisma Subud.
-              </p>
+          <div className="cw-to-sheet-divider" aria-hidden="true">
+            <span>tidak dapat tempat duduk?</span>
+          </div>
+
+          <div className="cw-to-pickup-box">
+            <div className="cw-to-pickup-box__head">
+              <span className="cw-to-pickup-box__icon" aria-hidden="true">
+                <IconCoffee size={18} />
+              </span>
+              <div>
+                <strong>Pesan Tanpa Scan QR · Ambil di Bar</strong>
+                <p>Pilih cabang lokasi Anda — barista memanggil nama Anda saat minuman siap.</p>
+              </div>
             </div>
-            <div className="cw-to-qr-howto__item">
-              <span className="cw-to-qr-howto__num">2</span>
-              <p>
-                <strong>Bisa langsung pakai Kamera bawaan HP</strong> — aplikasi otomatis terkunci ke
-                nomor meja Anda agar pesanan tidak salah antar.
-              </p>
+            <div className="cw-to-pickup-branches">
+              <button
+                type="button"
+                className={`cw-to-pickup-branch${isPickupMode && activeOutletSlug === 'blok-m' ? ' cw-to-pickup-branch--active' : ''}`}
+                onClick={() => selectPickupOutlet('blok-m')}
+              >
+                <strong>Blok M</strong>
+                <small>Ambil di Slow Bar</small>
+              </button>
+              <button
+                type="button"
+                className={`cw-to-pickup-branch${isPickupMode && activeOutletSlug === 'subud' ? ' cw-to-pickup-branch--active' : ''}`}
+                onClick={() => selectPickupOutlet('subud')}
+              >
+                <strong>Wisma Subud</strong>
+                <small>Ambil di Bar</small>
+              </button>
             </div>
           </div>
         </div>
@@ -1615,7 +1697,11 @@ export function TableOrderPage() {
           <span className="cw-to-sheet-grabber" aria-hidden="true" />
           <div className="cw-to-dialog__head">
             <div>
-              <p className="cw-to-dialog__eyebrow">Meja {tableNumber}</p>
+              <p className="cw-to-dialog__eyebrow">
+                {isPickupMode
+                  ? `Ambil di Bar · ${OUTLET_LABELS[activeOutletSlug] || 'Blok M'}`
+                  : `Meja ${tableNumber} · ${OUTLET_LABELS[activeOutletSlug] || 'Blok M'}`}
+              </p>
               <h1 id="to-dialog-title" className="cw-to-dialog__title">
                 {sheetStep === 'qris' ? 'Bayar dengan QRIS' : 'Konfirmasi Pesanan'}
               </h1>
@@ -1713,15 +1799,16 @@ export function TableOrderPage() {
 
               <div className="cw-field">
                 <label htmlFor="to-customer-name" className="cw-field__label">
-                  Nama Anda (opsional)
+                  {isPickupMode ? 'Nama Anda (wajib dipanggil barista)' : 'Nama Anda (opsional)'}
                 </label>
                 <input
                   id="to-customer-name"
                   type="text"
                   className="cw-input"
-                  placeholder={`Mis. Budi (Meja ${tableNumber})`}
+                  placeholder={isPickupMode ? 'Mis. Raka (dipanggil di bar)' : `Mis. Budi (Meja ${tableNumber})`}
                   value={customerName}
                   onChange={(e) => setCustomerName(e.target.value)}
+                  required={isPickupMode}
                   maxLength={40}
                 />
               </div>
@@ -1783,7 +1870,12 @@ export function TableOrderPage() {
           {sheetStep === 'qris' && (
             <div className="cw-to-qris">
               <div className="cw-to-qris-card">
-                <p className="cw-to-qris__merchant">SEMAMPIRE COFFEE · MEJA {tableNumber}</p>
+                <p className="cw-to-qris__merchant">
+                  SEMAMPIRE COFFEE ·{' '}
+                  {isPickupMode
+                    ? `AMBIL DI BAR (${(OUTLET_LABELS[activeOutletSlug] || 'Blok M').toUpperCase()})`
+                    : `MEJA ${tableNumber}`}
+                </p>
                 <p className="cw-to-qris__amount">{formatIDR(totals.total)}</p>
 
                 <div className="cw-to-qris__code">

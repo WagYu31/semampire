@@ -571,9 +571,16 @@ async function createOrderTx(
   const orderId = crypto.randomUUID();
 
   const status = isOpenBill ? 'open_bill' : source === 'table' ? 'new' : 'completed';
-  const finalTable = source === 'table' ? cleanTable || '01' : cleanTable;
-  const cleanOrderType = orderType === 'takeaway' && source === 'kasir' ? 'takeaway' : 'dine-in';
+  const cleanOrderType = orderType === 'takeaway' ? 'takeaway' : 'dine-in';
+  const finalTable =
+    cleanOrderType === 'takeaway' ? '' : source === 'table' ? cleanTable || '01' : cleanTable;
   const cleanCustomer = String(customerName || '').trim().slice(0, 60);
+  if (source === 'table' && cleanOrderType === 'takeaway' && !cleanCustomer) {
+    throw Object.assign(
+      new Error('Masukkan nama Anda agar barista bisa memanggil saat pesanan siap di bar.'),
+      { status: 400 }
+    );
+  }
 
   const { rows: insertedOrders } = await client.query(
     `INSERT INTO orders (
@@ -1111,8 +1118,8 @@ export async function handleRequest(req, res) {
       const { orderRow, itemRows, deduplicated } = await createOrderTx(client, {
         source: 'table',
         outletSlug: body.outletSlug || '',
-        tableNumber: body.tableNumber,
-        orderType: 'dine-in',
+        tableNumber: body.orderType === 'takeaway' ? '' : body.tableNumber,
+        orderType: body.orderType === 'takeaway' ? 'takeaway' : 'dine-in',
         customerName: body.customerName || cust?.name || '',
         customerId: cust?.id || null,
         idempotencyKey,

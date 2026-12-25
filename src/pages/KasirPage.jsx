@@ -412,7 +412,11 @@ export function KasirPage() {
         if (soundEnabled) playOrderChime();
         const meja = evt.payload?.tableNumber || '';
         const orderNo = evt.payload?.orderNumber || '';
-        setIncomingBanner(`Pesanan baru masuk dari Meja ${meja} (${orderNo})`);
+        setIncomingBanner(
+          meja
+            ? `Pesanan baru masuk dari Meja ${meja} (${orderNo})`
+            : `Pesanan Ambil di Bar baru masuk (${orderNo})`
+        );
         clearTimeout(bannerTimer);
         bannerTimer = setTimeout(() => setIncomingBanner(''), 8000);
       }
@@ -1732,7 +1736,9 @@ export function KasirPage() {
                     <li key={order.id} className="cw-pos-queue-card">
                       <div className="cw-pos-queue-card__head">
                         <div className="cw-pos-queue-card__table">
-                          <span className="cw-pos-table-tag">Meja {order.tableNumber}</span>
+                          <span className="cw-pos-table-tag">
+                            {order.tableNumber ? `Meja ${order.tableNumber}` : 'Ambil di Bar'}
+                          </span>
                           <div>
                             <strong>{order.orderNumber}</strong>
                             <small className="cw-pos-muted">{formatDateTime(order.createdAt)}</small>
@@ -1744,11 +1750,18 @@ export function KasirPage() {
                       </div>
 
                       <div className="cw-pos-queue-card__meta">
-                        <span>{order.customerName || `Meja ${order.tableNumber}`}</span>
+                        <span>
+                          {order.customerName ||
+                            (order.tableNumber ? `Meja ${order.tableNumber}` : 'Ambil di Bar')}
+                        </span>
                         <span
                           className={`cw-pos-badge ${isUnpaid ? 'cw-pos-badge--unpaid' : 'cw-pos-badge--qris'}`}
                         >
-                          {isUnpaid ? 'Bayar di Kasir' : 'LUNAS · QRIS Meja'}
+                          {isUnpaid
+                            ? 'Bayar di Kasir'
+                            : order.tableNumber
+                              ? 'LUNAS · QRIS Meja'
+                              : 'LUNAS · QRIS Pick-Up'}
                         </span>
                       </div>
 
