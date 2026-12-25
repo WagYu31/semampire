@@ -1645,6 +1645,13 @@ export async function handleRequest(req, res) {
   if (method === 'POST' && pathname === '/api/orders') {
     if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
     const body = await readBody(req);
+    const cleanCust = String(body.customerName || '').trim();
+    const cleanTable = String(body.tableNumber || '').trim();
+    if (!cleanCust && !cleanTable) {
+      return sendJson(req, res, 400, {
+        error: 'Wajib mengisi Nama Pelanggan atau Nomor Meja sebelum transaksi.',
+      });
+    }
     const enforcedOutlet = resolveUserOutlet(user, body.outletSlug, false);
     const client = await pool.connect();
     try {
@@ -1653,9 +1660,9 @@ export async function handleRequest(req, res) {
         source: 'kasir',
         outletSlug: enforcedOutlet,
         openBill: Boolean(body.openBill),
-        tableNumber: body.tableNumber || '',
+        tableNumber: cleanTable,
         orderType: body.orderType,
-        customerName: body.customerName,
+        customerName: cleanCust,
         items: body.items,
         discountInput: body.discount,
         taxEnabled: body.taxEnabled,

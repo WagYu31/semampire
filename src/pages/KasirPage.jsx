@@ -186,7 +186,7 @@ function ReceiptView({ order, cashierName = '' }) {
           <dt>Layanan</dt>
           <dd>
             {order.tableNumber
-              ? `Meja ${order.tableNumber} · Self-Order`
+              ? `Meja ${order.tableNumber}${order.source === 'table' ? ' · Self-Order' : order.orderType === 'takeaway' ? ' · Takeaway' : ' · Dine In'}`
               : order.source === 'table'
                 ? 'Pick-Up · Ambil di Bar'
                 : order.orderType === 'takeaway'
@@ -373,7 +373,10 @@ export function KasirPage() {
   // Active cart state
   const [cart, setCart] = useState([]);
   const [orderType, setOrderType] = useState('dine-in');
+  const [orderIdMode, setOrderIdMode] = useState('name'); // 'name' | 'table'
   const [customerName, setCustomerName] = useState('');
+  const [selectedTable, setSelectedTable] = useState('');
+  const [identityError, setIdentityError] = useState('');
   const [taxEnabled, setTaxEnabled] = useState(true);
   const [discountInput, setDiscountInput] = useState('');
   const [showDiscount, setShowDiscount] = useState(false);
@@ -387,6 +390,7 @@ export function KasirPage() {
   const checkoutDialogRef = useRef(null);
   const receiptDialogRef = useRef(null);
   const searchInputRef = useRef(null);
+  const customerInputRef = useRef(null);
   const edcTimersRef = useRef([]);
 
   const [checkoutOpen, setCheckoutOpen] = useState(false);
@@ -470,12 +474,18 @@ export function KasirPage() {
   const handleChangeOutlet = (slug) => {
     if (lockedOutlet) return;
     setActiveOutlet(slug);
+    setSelectedTable('');
+    setIdentityError('');
     try {
       localStorage.setItem('sm_pos_outlet', slug);
     } catch {
       // ignore storage errors
     }
   };
+
+  const resolvedCustomerName = orderIdMode === 'name' ? customerName.trim() : '';
+  const resolvedTableNumber = orderIdMode === 'table' ? selectedTable.trim() : '';
+  const hasOrderIdentity = Boolean(resolvedCustomerName || resolvedTableNumber);
 
   useEffect(() => {
     loadWorkspaceData();
@@ -766,15 +776,34 @@ export function KasirPage() {
   const resetCart = () => {
     setCart([]);
     setCustomerName('');
+    setSelectedTable('');
+    setIdentityError('');
     setDiscountInput('');
     setShowDiscount(false);
     setEditingNoteId(null);
     setMobileCartOpen(false);
   };
 
+  const ensureOrderIdentity = () => {
+    if (hasOrderIdentity) {
+      setIdentityError('');
+      return true;
+    }
+    setIdentityError(
+      orderIdMode === 'table'
+        ? 'Pilih salah satu nomor meja terlebih dahulu (wajib).'
+        : 'Masukkan nama pelanggan terlebih dahulu (wajib).'
+    );
+    if (orderIdMode === 'name') {
+      customerInputRef.current?.focus();
+    }
+    return false;
+  };
+
   const openCheckout = (openBillOrder = null) => {
     const targetOrder = openBillOrder && openBillOrder.id ? openBillOrder : null;
     if (!targetOrder && liveCart.length === 0) return;
+    if (!targetOrder && !ensureOrderIdentity()) return;
     const amountToPay = targetOrder ? targetOrder.total : totals.total;
     clearEdcTimers();
     setSettlingOrder(targetOrder);
@@ -802,14 +831,15 @@ export function KasirPage() {
 
   const handleSaveOpenBill = async () => {
     if (liveCart.length === 0 || savingOpenBill) return;
+    if (!ensureOrderIdentity()) return;
     setSavingOpenBill(true);
     try {
       const { order } = await posApi.createOrder({
         outletSlug: effectiveOutlet,
         openBill: true,
-        tableNumber: customerName.trim().slice(0, 10),
+        tableNumber: resolvedTableNumber,
         orderType,
-        customerName: customerName.trim() || 'Open Bill',
+        customerName: resolvedCustomerName,
         items: liveCart.map(({ id, qty, note, modifiers }) => ({ id, qty, note, modifiers })),
         discount: totals.discount,
         taxEnabled,
@@ -835,7 +865,8 @@ export function KasirPage() {
           : await posApi.createOrder({
               outletSlug: effectiveOutlet,
               orderType,
-              customerName: customerName.trim(),
+              tableNumber: resolvedTableNumber,
+              customerName: resolvedCustomerName,
               items: liveCart.map(({ id, qty, note, modifiers }) => ({
                 id,
                 qty,
@@ -863,7 +894,8 @@ export function KasirPage() {
       settlingOrder,
       effectiveOutlet,
       orderType,
-      customerName,
+      resolvedTableNumber,
+      resolvedCustomerName,
       liveCart,
       totals.discount,
       taxEnabled,
@@ -1470,24 +1502,93 @@ export function KasirPage() {
                   <button
                     type="button"
                     aria-pressed={orderType === 'takeaway'}
-                    onClick={() => setOrderType('takeaway')}
+                    onClick={() => {
+                      setOrderType('takeaway');
+                      setOrderIdMode('name');
+                      setIdentityError('');
+                    }}
                   >
                     Takeaway
                   </button>
                 </div>
 
-                <label htmlFor="pos-customer-name" className="visually-hidden">
-                  Nama pelanggan atau nomor meja
-                </label>
-                <input
-                  id="pos-customer-name"
-                  type="text"
-                  className="cw-pos-customer-input"
-                  placeholder={orderType === 'dine-in' ? 'Nama / No. Meja (opsional)' : 'Nama pelanggan (opsional)'}
-                  value={customerName}
-                  onChange={(e) => setCustomerName(e.target.value)}
-                  maxLength={40}
-                />
+                <div className={`cw-pos-id-box${identityError ? ' cw-pos-id-box--error' : ''}`}>
+                  <div className="cw-pos-id-box__head">
+                    <span className="cw-pos-id-box__label">
+                      Identitas Pesanan <em>Wajib</em>
+                    </span>
+                    <div className="cw-pos-id-switch" role="group" aria-label="Pilih jenis identitas pesanan">
+                      <button
+                        type="button"
+                        aria-pressed={orderIdMode === 'name'}
+                        onClick={() => {
+                          setOrderIdMode('name');
+                          setIdentityError('');
+                        }}
+                      >
+                        Nama
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={orderIdMode === 'table'}
+                        onClick={() => {
+                          setOrderIdMode('table');
+                          setIdentityError('');
+                        }}
+                      >
+                        No. Meja
+                      </button>
+                    </div>
+                  </div>
+
+                  {orderIdMode === 'name' ? (
+                    <>
+                      <label htmlFor="pos-customer-name" className="visually-hidden">
+                        Nama pelanggan (wajib)
+                      </label>
+                      <input
+                        ref={customerInputRef}
+                        id="pos-customer-name"
+                        type="text"
+                        required
+                        className="cw-pos-customer-input"
+                        placeholder="Masukkan nama pelanggan..."
+                        value={customerName}
+                        onChange={(e) => {
+                          setCustomerName(e.target.value);
+                          if (identityError && e.target.value.trim()) setIdentityError('');
+                        }}
+                        maxLength={40}
+                      />
+                    </>
+                  ) : (
+                    <div className="cw-pos-table-picker" role="group" aria-label="Pilih nomor meja">
+                      {branchTables.map((t) => {
+                        const active = selectedTable === String(t.number);
+                        return (
+                          <button
+                            key={t.number}
+                            type="button"
+                            aria-pressed={active}
+                            className={`cw-pos-table-chip${active ? ' cw-pos-table-chip--active' : ''}`}
+                            onClick={() => {
+                              setSelectedTable(active ? '' : String(t.number));
+                              if (!active) setIdentityError('');
+                            }}
+                          >
+                            Meja {t.number}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {identityError && (
+                    <p className="cw-pos-id-error" role="alert">
+                      {identityError}
+                    </p>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -1702,7 +1803,7 @@ export function KasirPage() {
                       <div className="cw-pos-queue-card__head">
                         <div className="cw-pos-queue-card__table">
                           <span className="cw-pos-table-tag">
-                            {bill.tableNumber ? `Meja ${bill.tableNumber}` : 'Open Bill'}
+                            {bill.tableNumber ? `Meja ${bill.tableNumber}` : bill.customerName || 'Open Bill'}
                           </span>
                           <div>
                             <strong>{bill.orderNumber}</strong>
