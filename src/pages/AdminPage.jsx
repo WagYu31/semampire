@@ -6,10 +6,12 @@ import '../styles/admin.css';
 import {
   IconBookOpen,
   IconCheck,
+  IconClock,
   IconClose,
   IconCoffee,
   IconDownload,
   IconEdit,
+  IconEnvelope,
   IconExternalLink,
   IconInbox,
   IconLayout,
@@ -25,6 +27,7 @@ import {
   IconTrendingUp,
   IconUpload,
   IconUsersOutline,
+  IconWhatsApp,
 } from '../components/Icons';
 import { usePageTitle } from '../components/Layout';
 import {
@@ -75,6 +78,55 @@ function fileToDataUrl(file) {
     reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
     reader.readAsDataURL(file);
   });
+}
+
+function formatEventDate(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const [y, m, d] = s.split('-').map(Number);
+    try {
+      return new Date(y, m - 1, d).toLocaleDateString('id-ID', {
+        weekday: 'short',
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      });
+    } catch {
+      return s;
+    }
+  }
+  return s;
+}
+
+function formatGuestsLabel(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  return /^\d+$/.test(s) ? `${s} orang` : s;
+}
+
+function buildReplyTarget(inq) {
+  const contact = String(inq.contact || '').trim();
+  if (!contact) return null;
+  const greeting = `Halo ${inq.name || 'Kak'}, terima kasih telah menghubungi Semampire Coffee terkait ${inq.topic_label || 'permintaan Anda'}.`;
+  if (contact.includes('@')) {
+    const subject = `Re: ${inq.topic_label || 'Permintaan'} — Semampire Coffee`;
+    return {
+      type: 'email',
+      label: 'Balas Email',
+      href: `mailto:${encodeURIComponent(contact)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(greeting)}`,
+    };
+  }
+  const digits = contact.replace(/\D/g, '');
+  if (digits.length >= 8) {
+    const waNum = digits.startsWith('0') ? `62${digits.slice(1)}` : digits;
+    return {
+      type: 'whatsapp',
+      label: 'Chat WhatsApp',
+      href: `https://wa.me/${waNum}?text=${encodeURIComponent(greeting)}`,
+    };
+  }
+  return null;
 }
 
 function formatDateTime(iso) {
@@ -133,6 +185,9 @@ export function AdminPage() {
 
   // Filters, QR Meja & modal state
   const [inqFilter, setInqFilter] = useState('all');
+  const [inqQuery, setInqQuery] = useState('');
+  const [inqNoteDrafts, setInqNoteDrafts] = useState({});
+  const [savingNoteId, setSavingNoteId] = useState(null);
   const [orderFilter, setOrderFilter] = useState('all');
   const [orderOutletFilter, setOrderOutletFilter] = useState('all');
   const [voidTargetOrder, setVoidTargetOrder] = useState(null);
@@ -411,6 +466,30 @@ export function AdminPage() {
     }
   };
 
+  const handleSaveInquiryNote = async (inq) => {
+    const draft = (inqNoteDrafts[inq.id] ?? inq.admin_note ?? '').trim();
+    setSavingNoteId(inq.id);
+    try {
+      const { inquiry } = await posApi.updateInquiry(inq.id, { adminNote: draft });
+      setInquiries((prev) => prev.map((x) => (x.id === inq.id ? inquiry : x)));
+      setInqNoteDrafts((prev) => ({ ...prev, [inq.id]: inquiry.admin_note || '' }));
+      showToast(`Catatan tim untuk ${inq.name} tersimpan.`);
+    } catch (err) {
+      setErrorMsg(err.message || 'Gagal menyimpan catatan tim.');
+    } finally {
+      setSavingNoteId(null);
+    }
+  };
+
+  const handleCopyContact = async (contact) => {
+    try {
+      await navigator.clipboard.writeText(contact);
+      showToast(`Kontak "${contact}" disalin.`);
+    } catch {
+      showToast(contact);
+    }
+  };
+
   const handleDeleteInquiry = async (inq) => {
     if (!window.confirm(`Hapus pesan dari ${inq.name}?`)) return;
     try {
@@ -431,10 +510,17 @@ export function AdminPage() {
     });
   }, [productsList, menuCat, menuQuery]);
 
-  const filteredInquiries = useMemo(
-    () => (inqFilter === 'all' ? inquiries : inquiries.filter((i) => i.status === inqFilter)),
-    [inquiries, inqFilter]
-  );
+  const filteredInquiries = useMemo(() => {
+    const q = inqQuery.trim().toLowerCase();
+    return inquiries.filter((i) => {
+      if (inqFilter !== 'all' && i.status !== inqFilter) return false;
+      if (q) {
+        const hay = `${i.name || ''} ${i.contact || ''} ${i.topic_label || ''} ${i.message || ''} ${i.admin_note || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [inquiries, inqFilter, inqQuery]);
 
   // POS & Cashier stats + filters for unified Admin monitoring
   const outletScopedOrders = useMemo(
@@ -1000,17 +1086,37 @@ export function AdminPage() {
                     </div>
                   )}
 
-                  <div className="sm-adm-filter-bar">
-                    {['all', 'new', 'in_progress', 'done'].map((st) => (
-                      <button
-                        key={st}
-                        type="button"
-                        className={`sm-adm-chip${inqFilter === st ? ' sm-adm-chip--active' : ''}`}
-                        onClick={() => setInqFilter(st)}
-                      >
-                        {st === 'all' ? `Semua (${inquiries.length})` : INQUIRY_STATUS_LABELS[st]}
-                      </button>
-                    ))}
+                  <div className="sm-adm-inq-toolbar">
+                    <div className="sm-adm-filter-bar">
+                      {['all', 'new', 'in_progress', 'done'].map((st) => {
+                        const cnt =
+                          st === 'all'
+                            ? inquiries.length
+                            : inquiries.filter((x) => x.status === st).length;
+                        return (
+                          <button
+                            key={st}
+                            type="button"
+                            className={`sm-adm-chip${inqFilter === st ? ' sm-adm-chip--active' : ''}`}
+                            onClick={() => setInqFilter(st)}
+                          >
+                            {st === 'all' ? 'Semua' : INQUIRY_STATUS_LABELS[st]} ({cnt})
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {inquiries.length > 0 && (
+                      <label className="sm-adm-inq-search">
+                        <IconSearch size={14} />
+                        <input
+                          type="search"
+                          placeholder="Cari nama, kontak, atau topik..."
+                          value={inqQuery}
+                          onChange={(e) => setInqQuery(e.target.value)}
+                        />
+                      </label>
+                    )}
                   </div>
 
                   {filteredInquiries.length === 0 ? (
@@ -1023,60 +1129,183 @@ export function AdminPage() {
                     </div>
                   ) : (
                     <ul className="sm-adm-inq-list" role="list">
-                      {filteredInquiries.map((inq) => (
-                        <li key={inq.id} className="sm-adm-inq-card">
-                          <div className="sm-adm-inq-card__top">
-                            <div className="sm-adm-inq-card__meta">
-                              <span className={`sm-adm-status sm-adm-status--${inq.status}`}>
-                                {INQUIRY_STATUS_LABELS[inq.status] || inq.status}
-                              </span>
-                              <span className="sm-adm-topic-tag">{inq.topic_label}</span>
-                              <time>{formatDateTime(inq.created_at)}</time>
+                      {filteredInquiries.map((inq) => {
+                        const initial = (inq.name || '?').trim().slice(0, 1).toUpperCase();
+                        const reply = buildReplyTarget(inq);
+                        const noteValue = inqNoteDrafts[inq.id] ?? inq.admin_note ?? '';
+                        const noteDirty = noteValue.trim() !== (inq.admin_note || '').trim();
+                        return (
+                          <li
+                            key={inq.id}
+                            className={`sm-adm-inq-card sm-adm-inq-card--${inq.status}`}
+                          >
+                            <div className="sm-adm-inq-card__top">
+                              <div className="sm-adm-inq-sender">
+                                <span className="sm-adm-inq-avatar" aria-hidden="true">
+                                  {initial}
+                                </span>
+                                <div className="sm-adm-inq-sender__info">
+                                  <div className="sm-adm-inq-sender__row">
+                                    <h3>{inq.name}</h3>
+                                    <span className="sm-adm-inq-ref">
+                                      #INQ-{String(inq.id).padStart(3, '0')}
+                                    </span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className="sm-adm-inq-contact-btn"
+                                    onClick={() => handleCopyContact(inq.contact)}
+                                    title="Klik untuk menyalin kontak"
+                                  >
+                                    {reply?.type === 'whatsapp' ? (
+                                      <IconWhatsApp size={13} />
+                                    ) : (
+                                      <IconEnvelope size={13} />
+                                    )}
+                                    <span>{inq.contact}</span>
+                                    <small>Salin</small>
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="sm-adm-inq-card__right">
+                                <span className={`sm-adm-status sm-adm-status--${inq.status}`}>
+                                  {INQUIRY_STATUS_LABELS[inq.status] || inq.status}
+                                </span>
+                                <time className="sm-adm-inq-time">
+                                  <IconClock size={12} />
+                                  <span>{formatDateTime(inq.created_at)} WIB</span>
+                                </time>
+                                <button
+                                  type="button"
+                                  className="sm-adm-icon-del"
+                                  aria-label={`Hapus pesan ${inq.name}`}
+                                  onClick={() => handleDeleteInquiry(inq)}
+                                >
+                                  <IconTrash size={15} />
+                                </button>
+                              </div>
                             </div>
-                            <button
-                              type="button"
-                              className="sm-adm-icon-del"
-                              aria-label={`Hapus pesan ${inq.name}`}
-                              onClick={() => handleDeleteInquiry(inq)}
-                            >
-                              <IconTrash size={15} />
-                            </button>
-                          </div>
 
-                          <h3>{inq.name}</h3>
-                          <p className="sm-adm-inq-contact">Kontak: <strong>{inq.contact}</strong></p>
-
-                          {(inq.event_date || inq.guests) && (
-                            <div className="sm-adm-inq-event">
-                              {inq.event_date && <span>Tanggal: <b>{inq.event_date}</b></span>}
-                              {inq.guests && <span>Estimasi: <b>{inq.guests}</b></span>}
+                            <div className="sm-adm-inq-facts">
+                              <div className="sm-adm-inq-fact">
+                                <span>Kategori</span>
+                                <strong>{inq.topic_label || 'Pertanyaan Umum'}</strong>
+                              </div>
+                              {inq.event_date && (
+                                <div className="sm-adm-inq-fact">
+                                  <span>Tanggal Acara</span>
+                                  <strong>{formatEventDate(inq.event_date)}</strong>
+                                </div>
+                              )}
+                              {inq.guests && (
+                                <div className="sm-adm-inq-fact">
+                                  <span>Estimasi Tamu</span>
+                                  <strong>{formatGuestsLabel(inq.guests)}</strong>
+                                </div>
+                              )}
                             </div>
-                          )}
 
-                          {inq.message && <p className="sm-adm-inq-msg">{inq.message}</p>}
+                            <div className="sm-adm-inq-body">
+                              <div className="sm-adm-inq-col">
+                                <span className="sm-adm-inq-col__label">Pesan Pengunjung</span>
+                                <p className="sm-adm-inq-msg">
+                                  {inq.message || 'Tidak ada catatan tambahan.'}
+                                </p>
+                              </div>
 
-                          <div className="sm-adm-inq-actions">
-                            {inq.status !== 'in_progress' && (
-                              <button
-                                type="button"
-                                className="sm-adm-btn-ghost"
-                                onClick={() => handleInquiryStatus(inq, 'in_progress')}
-                              >
-                                Tandai Diproses
-                              </button>
-                            )}
-                            {inq.status !== 'done' && (
-                              <button
-                                type="button"
-                                className="sm-adm-btn-primary"
-                                onClick={() => handleInquiryStatus(inq, 'done')}
-                              >
-                                <IconCheck size={14} /> Selesai
-                              </button>
-                            )}
-                          </div>
-                        </li>
-                      ))}
+                              <div className="sm-adm-inq-col">
+                                <label
+                                  htmlFor={`inq-note-${inq.id}`}
+                                  className="sm-adm-inq-col__label"
+                                >
+                                  Catatan Internal Tim
+                                </label>
+                                <div className="sm-adm-inq-note-wrap">
+                                  <input
+                                    id={`inq-note-${inq.id}`}
+                                    type="text"
+                                    className="sm-adm-inq-note-input"
+                                    placeholder="Tulis progres follow-up, penawaran, atau DP..."
+                                    value={noteValue}
+                                    onChange={(e) =>
+                                      setInqNoteDrafts((prev) => ({
+                                        ...prev,
+                                        [inq.id]: e.target.value,
+                                      }))
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter' && noteDirty) {
+                                        e.preventDefault();
+                                        handleSaveInquiryNote(inq);
+                                      }
+                                    }}
+                                    maxLength={500}
+                                  />
+                                  <button
+                                    type="button"
+                                    className="sm-adm-inq-note-save"
+                                    disabled={!noteDirty || savingNoteId === inq.id}
+                                    onClick={() => handleSaveInquiryNote(inq)}
+                                  >
+                                    {savingNoteId === inq.id ? '...' : 'Simpan'}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="sm-adm-inq-foot">
+                              <div className="sm-adm-inq-reply-group">
+                                {reply && (
+                                  <a
+                                    href={reply.href}
+                                    target={reply.type === 'whatsapp' ? '_blank' : undefined}
+                                    rel={reply.type === 'whatsapp' ? 'noopener noreferrer' : undefined}
+                                    className={`sm-adm-reply-btn sm-adm-reply-btn--${reply.type}`}
+                                  >
+                                    {reply.type === 'whatsapp' ? (
+                                      <IconWhatsApp size={14} />
+                                    ) : (
+                                      <IconEnvelope size={14} />
+                                    )}
+                                    <span>{reply.label}</span>
+                                  </a>
+                                )}
+                              </div>
+
+                              <div className="sm-adm-inq-actions">
+                                {inq.status === 'done' && (
+                                  <button
+                                    type="button"
+                                    className="sm-adm-btn-ghost"
+                                    onClick={() => handleInquiryStatus(inq, 'in_progress')}
+                                  >
+                                    Buka Kembali
+                                  </button>
+                                )}
+                                {inq.status === 'new' && (
+                                  <button
+                                    type="button"
+                                    className="sm-adm-btn-ghost"
+                                    onClick={() => handleInquiryStatus(inq, 'in_progress')}
+                                  >
+                                    Tandai Diproses
+                                  </button>
+                                )}
+                                {inq.status !== 'done' && (
+                                  <button
+                                    type="button"
+                                    className="sm-adm-btn-primary"
+                                    onClick={() => handleInquiryStatus(inq, 'done')}
+                                  >
+                                    <IconCheck size={14} /> Tandai Selesai
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
                 </section>
