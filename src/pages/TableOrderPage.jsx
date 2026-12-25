@@ -190,6 +190,7 @@ export function TableOrderPage() {
   const [qrisCountdown, setQrisCountdown] = useState(300);
 
   const [tableModalOpen, setTableModalOpen] = useState(false);
+  const [pickerBranch, setPickerBranch] = useState('blok-m');
   const [pendingReviewAfterTable, setPendingReviewAfterTable] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraStatus, setCameraStatus] = useState('');
@@ -357,19 +358,27 @@ export function TableOrderPage() {
     const dlg = tableDialogRef.current;
     if (!dlg) return;
     if (tableModalOpen && !dlg.open) {
+      setPickerBranch(activeOutletSlug === 'subud' ? 'subud' : 'blok-m');
       dlg.showModal();
     } else if (!tableModalOpen && dlg.open) {
       stopCamera();
       dlg.close();
     }
-  }, [tableModalOpen, stopCamera]);
+  }, [tableModalOpen, activeOutletSlug, stopCamera]);
 
   const selectTableNumber = useCallback(
-    (num) => {
+    (num, explicitBranch = '') => {
       const clean = String(num || '').trim();
       if (!clean) return;
       stopCamera();
-      setSearchParams({ meja: clean });
+      const matched = tables.find((t) => String(t.number) === clean);
+      const branch =
+        explicitBranch === 'subud' || explicitBranch === 'blok-m'
+          ? explicitBranch
+          : matched && /subud/i.test(matched.area || '')
+            ? 'subud'
+            : 'blok-m';
+      setSearchParams({ cabang: branch, meja: clean });
       setTableModalOpen(false);
       setCameraStatus('');
       if (pendingReviewAfterTable) {
@@ -379,8 +388,15 @@ export function TableOrderPage() {
         setSheetStep('review');
       }
     },
-    [pendingReviewAfterTable, setSearchParams, stopCamera]
+    [pendingReviewAfterTable, setSearchParams, stopCamera, tables]
   );
+
+  const pickerTables = useMemo(() => {
+    const filtered = tables.filter((t) =>
+      pickerBranch === 'subud' ? /subud/i.test(t.area || '') : !/subud/i.test(t.area || '')
+    );
+    return filtered.length > 0 ? filtered : tables;
+  }, [tables, pickerBranch]);
 
   const startQrCamera = useCallback(async () => {
     setCameraStatus('');
@@ -1430,36 +1446,55 @@ export function TableOrderPage() {
           <span className="cw-to-sheet-grabber" aria-hidden="true" />
           <div className="cw-to-dialog__head">
             <div>
-              <h2 id="to-scan-title">Scan QR Meja</h2>
-              <p>Arahkan kamera ke stiker QR di meja Semampire atau pilih nomor meja.</p>
+              <p className="cw-to-dialog__eyebrow">Lokasi Duduk</p>
+              <h1 id="to-scan-title" className="cw-to-dialog__title">
+                Pilih Meja Anda
+              </h1>
+              <p>Scan stiker QR di meja atau pilih cabang &amp; nomor meja.</p>
             </div>
             <button
               type="button"
               className="cw-to-dialog__close"
-              aria-label="Tutup scan QR"
+              aria-label="Tutup pilihan meja"
               onClick={() => {
                 stopCamera();
                 setTableModalOpen(false);
               }}
             >
-              <IconClose size={18} />
+              <IconClose size={16} />
             </button>
           </div>
 
           <div className="cw-to-scanner">
             {cameraActive ? (
-              <div className="cw-to-scanner__frame">
-                <video ref={videoRef} playsInline muted className="cw-to-scanner__video" />
-                <span className="cw-to-scanner__reticle" aria-hidden="true" />
+              <div className="cw-to-scanner__active">
+                <div className="cw-to-scanner__frame">
+                  <video ref={videoRef} playsInline muted className="cw-to-scanner__video" />
+                  <span className="cw-to-scanner__reticle" aria-hidden="true" />
+                </div>
+                <button
+                  type="button"
+                  className="cw-to-scanner__stop"
+                  onClick={stopCamera}
+                >
+                  Tutup Kamera
+                </button>
               </div>
             ) : (
               <button
                 type="button"
-                className="cw-to-scanner__start"
+                className="cw-to-scanner__hero"
+                autoFocus
                 onClick={startQrCamera}
               >
-                <IconQrCode size={22} />
-                <span>Buka Kamera untuk Scan QR Meja</span>
+                <span className="cw-to-scanner__hero-icon" aria-hidden="true">
+                  <IconQrCode size={22} />
+                </span>
+                <span className="cw-to-scanner__hero-copy">
+                  <strong>Scan QR Stiker Meja</strong>
+                  <small>Otomatis deteksi cabang &amp; nomor meja</small>
+                </span>
+                <span className="cw-to-scanner__hero-cta">Scan</span>
               </button>
             )}
             {cameraStatus && (
@@ -1469,20 +1504,44 @@ export function TableOrderPage() {
             )}
           </div>
 
+          <div className="cw-to-sheet-divider" aria-hidden="true">
+            <span>atau pilih manual</span>
+          </div>
+
           <div className="cw-to-table-picker">
-            <p className="cw-to-table-picker__label">Atau pilih nomor meja secara manual:</p>
+            <div className="cw-to-branch-seg" role="group" aria-label="Pilih cabang Semampire">
+              <button
+                type="button"
+                aria-pressed={pickerBranch === 'blok-m'}
+                onClick={() => setPickerBranch('blok-m')}
+              >
+                <strong>Blok M</strong>
+                <small>Slow Bar</small>
+              </button>
+              <button
+                type="button"
+                aria-pressed={pickerBranch === 'subud'}
+                onClick={() => setPickerBranch('subud')}
+              >
+                <strong>Wisma Subud</strong>
+                <small>Courtyard</small>
+              </button>
+            </div>
+
             <div className="cw-to-table-grid">
-              {tables.map((t) => {
+              {pickerTables.map((t) => {
                 const active = tableNumber === t.number;
                 return (
                   <button
                     key={t.number}
                     type="button"
                     className={`cw-to-table-chip${active ? ' cw-to-table-chip--active' : ''}`}
-                    onClick={() => selectTableNumber(t.number)}
+                    aria-pressed={active}
+                    onClick={() => selectTableNumber(t.number, pickerBranch)}
                   >
-                    <strong>Meja {t.number}</strong>
-                    <span>{t.area}</span>
+                    <span className="cw-to-table-chip__lbl">MEJA</span>
+                    <strong className="cw-to-table-chip__num">{t.number}</strong>
+                    {active && <span className="cw-to-table-chip__dot" aria-hidden="true" />}
                   </button>
                 );
               })}
