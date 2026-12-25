@@ -1827,9 +1827,10 @@ export function AdminPage() {
                             onChange={(e) => setNewTableArea(e.target.value)}
                           >
                             <option value="Blok M Slow Bar">Blok M Slow Bar</option>
+                            <option value="Blok M Outdoor">Blok M Outdoor</option>
                             <option value="Subud Courtyard">Subud Courtyard</option>
-                            <option value="Indoor">Indoor</option>
-                            <option value="Outdoor">Outdoor</option>
+                            <option value="Subud Indoor">Subud Indoor</option>
+                            <option value="Subud Outdoor">Subud Outdoor</option>
                           </select>
                         </label>
                         <button type="submit" className="sm-adm-btn-primary">
@@ -1840,7 +1841,14 @@ export function AdminPage() {
                   </div>
 
                   <ul className="cw-pos-qr-grid" role="list">
-                    {tables.map((t) => {
+                    {[...tables]
+                      .sort((a, b) =>
+                        String(a.number).localeCompare(String(b.number), 'id', {
+                          numeric: true,
+                          sensitivity: 'base',
+                        })
+                      )
+                      .map((t) => {
                       const tableUrl = buildTableOrderUrl(t.number, qrBaseOrigin);
                       return (
                         <li key={t.number} className="cw-pos-qr-card">

@@ -463,7 +463,7 @@ export function KasirPage() {
       setCatalogById(Object.fromEntries(prodRes.products.map((p) => [p.product_id, p])));
       setOrders(ordersRes.orders || []);
       setCurrentShift(shiftRes.shift || null);
-      if (Array.isArray(tablesRes.tables) && tablesRes.tables.length > 0) {
+      if (Array.isArray(tablesRes.tables)) {
         setTables(tablesRes.tables);
       }
     } catch (err) {
@@ -1043,11 +1043,25 @@ export function KasirPage() {
 
   const openBills = useMemo(() => orders.filter((o) => o.status === 'open_bill'), [orders]);
   const branchTables = useMemo(() => {
-    const matched = tables.filter((t) =>
-      effectiveOutlet === 'subud' ? /subud/i.test(t.area || '') : !/subud/i.test(t.area || '')
-    );
-    return matched.length > 0 ? matched : tables;
+    return tables
+      .filter((t) =>
+        effectiveOutlet === 'subud' ? /subud/i.test(t.area || '') : !/subud/i.test(t.area || '')
+      )
+      .sort((a, b) =>
+        String(a.number).localeCompare(String(b.number), 'id', { numeric: true, sensitivity: 'base' })
+      );
   }, [tables, effectiveOutlet]);
+
+  // Keep new table default area aligned with active branch & clear selection if QR table was removed
+  useEffect(() => {
+    setNewTableArea(effectiveOutlet === 'subud' ? 'Subud Courtyard' : 'Blok M Slow Bar');
+  }, [effectiveOutlet]);
+
+  useEffect(() => {
+    if (selectedTable && !branchTables.some((t) => String(t.number) === selectedTable)) {
+      setSelectedTable('');
+    }
+  }, [branchTables, selectedTable]);
   const testTableNumber = branchTables[0]?.number || (effectiveOutlet === 'subud' ? '13' : '01');
   const testTableHref = `/order?meja=${encodeURIComponent(testTableNumber)}&cabang=${encodeURIComponent(effectiveOutlet)}`;
   const tableOrders = useMemo(
@@ -1097,7 +1111,11 @@ export function KasirPage() {
 
   const handleAddTable = async (e) => {
     e.preventDefault();
-    const num = newTableNo.trim() || String(tables.length + 1).padStart(2, '0');
+    const maxNo = tables.reduce(
+      (m, t) => Math.max(m, Number(String(t.number).replace(/\D/g, '')) || 0),
+      0
+    );
+    const num = newTableNo.trim() || String(maxNo + 1).padStart(2, '0');
     await posApi.addTable({ number: num, area: newTableArea });
     setNewTableNo('');
     loadWorkspaceData();
@@ -1562,25 +1580,48 @@ export function KasirPage() {
                       />
                     </>
                   ) : (
-                    <div className="cw-pos-table-picker" role="group" aria-label="Pilih nomor meja">
-                      {branchTables.map((t) => {
-                        const active = selectedTable === String(t.number);
-                        return (
+                    <>
+                      <div className="cw-pos-table-meta">
+                        <span>
+                          Stok QR {OUTLET_LABELS[effectiveOutlet] || 'Blok M'} ({branchTables.length} meja)
+                        </span>
+                        {canManageOps && (
                           <button
-                            key={t.number}
                             type="button"
-                            aria-pressed={active}
-                            className={`cw-pos-table-chip${active ? ' cw-pos-table-chip--active' : ''}`}
-                            onClick={() => {
-                              setSelectedTable(active ? '' : String(t.number));
-                              if (!active) setIdentityError('');
-                            }}
+                            className="cw-pos-text-btn"
+                            onClick={() => setActiveView('table-qr')}
                           >
-                            Meja {t.number}
+                            Atur QR
                           </button>
-                        );
-                      })}
-                    </div>
+                        )}
+                      </div>
+                      {branchTables.length === 0 ? (
+                        <p className="cw-pos-table-empty">
+                          Belum ada stok QR Meja untuk {OUTLET_LABELS[effectiveOutlet] || 'cabang ini'}.
+                          {canManageOps ? ' Tambahkan di tab QR Meja.' : ' Gunakan mode Nama.'}
+                        </p>
+                      ) : (
+                        <div className="cw-pos-table-picker" role="group" aria-label="Pilih nomor meja">
+                          {branchTables.map((t) => {
+                            const active = selectedTable === String(t.number);
+                            return (
+                              <button
+                                key={t.number}
+                                type="button"
+                                aria-pressed={active}
+                                className={`cw-pos-table-chip${active ? ' cw-pos-table-chip--active' : ''}`}
+                                onClick={() => {
+                                  setSelectedTable(active ? '' : String(t.number));
+                                  if (!active) setIdentityError('');
+                                }}
+                              >
+                                Meja {t.number}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
                   )}
 
                   {identityError && (
@@ -2026,12 +2067,19 @@ export function KasirPage() {
           <div className="cw-pos-subpage__inner">
             <div className="cw-pos-subpage__head">
               <div>
-                <h1>QR Pemesanan per Meja</h1>
+                <h1>
+                  QR Meja · {OUTLET_LABELS[effectiveOutlet] || 'Blok M'} ({branchTables.length})
+                </h1>
                 <p>
-                  Cetak kartu QR untuk tiap meja. Pelanggan scan dari HP untuk pesan &amp; bayar QRIS tanpa ke kasir.
+                  Daftar nomor meja di Kasir otomatis mengikuti stok QR Meja aktif di cabang ini.
                 </p>
               </div>
-              <button type="button" className="cw-btn" onClick={() => triggerPrint('table-qr')}>
+              <button
+                type="button"
+                className="cw-btn"
+                disabled={branchTables.length === 0}
+                onClick={() => triggerPrint('table-qr')}
+              >
                 <IconPrinter size={16} />
                 <span>Cetak Semua QR Meja</span>
               </button>
@@ -2060,7 +2108,12 @@ export function KasirPage() {
                     id="pos-new-table-no"
                     type="text"
                     className="cw-input"
-                    placeholder={String(tables.length + 1).padStart(2, '0')}
+                    placeholder={String(
+                      tables.reduce(
+                        (m, t) => Math.max(m, Number(String(t.number).replace(/\D/g, '')) || 0),
+                        0
+                      ) + 1
+                    ).padStart(2, '0')}
                     value={newTableNo}
                     onChange={(e) => setNewTableNo(e.target.value)}
                     maxLength={8}
@@ -2068,7 +2121,7 @@ export function KasirPage() {
                 </div>
                 <div className="cw-field">
                   <label htmlFor="pos-new-table-area" className="cw-field__label">
-                    Area
+                    Area ({OUTLET_LABELS[effectiveOutlet] || 'Blok M'})
                   </label>
                   <select
                     id="pos-new-table-area"
@@ -2076,10 +2129,19 @@ export function KasirPage() {
                     value={newTableArea}
                     onChange={(e) => setNewTableArea(e.target.value)}
                   >
-                    <option value="Indoor">Indoor</option>
-                    <option value="Outdoor">Outdoor</option>
-                    <option value="VIP">VIP</option>
-                    <option value="Bar">Bar</option>
+                    {effectiveOutlet === 'subud' ? (
+                      <>
+                        <option value="Subud Courtyard">Subud Courtyard</option>
+                        <option value="Subud Indoor">Subud Indoor</option>
+                        <option value="Subud Outdoor">Subud Outdoor</option>
+                      </>
+                    ) : (
+                      <>
+                        <option value="Blok M Slow Bar">Blok M Slow Bar</option>
+                        <option value="Blok M Outdoor">Blok M Outdoor</option>
+                        <option value="Blok M VIP">Blok M VIP</option>
+                      </>
+                    )}
                   </select>
                 </div>
                 <button type="submit" className="cw-btn">
@@ -2089,45 +2151,50 @@ export function KasirPage() {
               </form>
             </div>
 
-            <ul className="cw-pos-qr-grid" id="cw-pos-printable-table-qr" role="list">
-              {tables.map((t) => {
-                const tableUrl = buildTableOrderUrl(t.number, qrBaseOrigin);
-                return (
-                  <li key={t.number} className="cw-pos-qr-card">
-                    <div className="cw-pos-qr-card__brand">
-                      <img src={siteConfig.logo} alt={siteConfig.shortName} width="32" height="32" />
-                      <span>SEMAMPIRE COFFEE</span>
-                    </div>
+            {branchTables.length === 0 ? (
+              <div className="cw-pos-empty-state">
+                <p>Belum ada stok QR Meja di {OUTLET_LABELS[effectiveOutlet] || 'cabang ini'}.</p>
+                <span>Tambahkan nomor meja di atas agar muncul di pilihan No. Meja kasir.</span>
+              </div>
+            ) : (
+              <ul className="cw-pos-qr-grid" id="cw-pos-printable-table-qr" role="list">
+                {branchTables.map((t) => {
+                  const tableUrl = buildTableOrderUrl(t.number, qrBaseOrigin);
+                  return (
+                    <li key={t.number} className="cw-pos-qr-card">
+                      <div className="cw-pos-qr-card__brand">
+                        <img src={siteConfig.logo} alt={siteConfig.shortName} width="32" height="32" />
+                        <span>SEMAMPIRE COFFEE</span>
+                      </div>
 
-                    <div className="cw-pos-qr-card__badge">
-                      <strong>MEJA {t.number}</strong>
-                      <span>{t.area}</span>
-                    </div>
+                      <div className="cw-pos-qr-card__badge">
+                        <strong>MEJA {t.number}</strong>
+                        <span>{t.area}</span>
+                      </div>
 
-                    <div className="cw-pos-qr-card__code">
-                      <QrCodeSvg value={tableUrl} size={168} label={`QR Meja ${t.number}`} />
-                    </div>
+                      <div className="cw-pos-qr-card__code">
+                        <QrCodeSvg value={tableUrl} size={168} label={`QR Meja ${t.number}`} />
+                      </div>
 
-                    <p className="cw-pos-qr-card__cta">Scan untuk pesan &amp; bayar QRIS dari meja</p>
-                    <p className="cw-pos-qr-card__url">{tableUrl}</p>
+                      <p className="cw-pos-qr-card__cta">Scan untuk pesan &amp; bayar QRIS dari meja</p>
+                      <p className="cw-pos-qr-card__url">{tableUrl}</p>
 
-                    <div className="cw-pos-qr-card__actions">
-                      <a
-                        href={`/order?meja=${encodeURIComponent(t.number)}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="cw-pos-table-btn"
-                      >
-                        Buka Link
-                      </a>
-                      <button
-                        type="button"
-                        className="cw-pos-table-btn"
-                        onClick={() => handleDownloadTableQr(t.number)}
-                      >
-                        Unduh SVG
-                      </button>
-                      {tables.length > 1 && (
+                      <div className="cw-pos-qr-card__actions">
+                        <a
+                          href={`/order?meja=${encodeURIComponent(t.number)}&cabang=${encodeURIComponent(effectiveOutlet)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="cw-pos-table-btn"
+                        >
+                          Buka Link
+                        </a>
+                        <button
+                          type="button"
+                          className="cw-pos-table-btn"
+                          onClick={() => handleDownloadTableQr(t.number)}
+                        >
+                          Unduh SVG
+                        </button>
                         <button
                           type="button"
                           className="cw-pos-icon-del"
@@ -2136,12 +2203,12 @@ export function KasirPage() {
                         >
                           <IconTrash size={14} />
                         </button>
-                      )}
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </div>
         </main>
       )}

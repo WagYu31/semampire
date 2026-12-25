@@ -984,7 +984,7 @@ export async function handleRequest(req, res) {
       res,
       200,
       { tables: rows },
-      { 'Cache-Control': 'public, max-age=0, s-maxage=30, stale-while-revalidate=120' }
+      { 'Cache-Control': 'no-store' }
     );
   }
 
@@ -1974,7 +1974,7 @@ export async function handleRequest(req, res) {
     if (!requireRole(user, ['manager', 'owner'], req, res)) return;
     const body = await readBody(req);
     const num = String(body.number || '').trim().slice(0, 10);
-    const area = String(body.area || 'Indoor').trim().slice(0, 20);
+    const area = String(body.area || 'Blok M Slow Bar').trim().slice(0, 32);
     if (!num) return sendJson(req, res, 400, { error: 'Nomor meja wajib diisi.' });
     await pool.query(
       'INSERT INTO cafe_tables (table_number, area, active) VALUES ($1, $2, TRUE) ON CONFLICT (table_number) DO UPDATE SET area = EXCLUDED.area, active = TRUE',
