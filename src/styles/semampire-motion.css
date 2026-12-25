@@ -1737,12 +1737,6 @@
   box-shadow: 0 10px 24px rgba(0, 0, 0, 0.22);
 }
 
-.cw-pos-qr-card__brand img {
-  background: #09090b !important;
-  border-radius: 10px !important;
-  padding: 3px !important;
-}
-
 @media (max-width: 960px) {
   .sm-hero__grid,
   .sm-outlets-grid,

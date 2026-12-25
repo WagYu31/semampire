@@ -1853,18 +1853,19 @@ export function AdminPage() {
                       return (
                         <li key={t.number} className="cw-pos-qr-card">
                           <div className="cw-pos-qr-card__brand">
-                            <img src={siteConfig.logo} alt={siteConfig.shortName} width="32" height="32" />
-                            <span>SEMAMPIRE COFFEE</span>
+                            <img src={siteConfig.logoWide} alt={siteConfig.shortName} height="22" />
                           </div>
                           <div className="cw-pos-qr-card__badge">
                             <strong>MEJA {t.number}</strong>
                             <span>{t.area}</span>
                           </div>
                           <div className="cw-pos-qr-card__code">
-                            <QrCodeSvg value={tableUrl} size={160} darkColor="#09090b" label={`QR Meja ${t.number}`} />
+                            <QrCodeSvg value={tableUrl} size={164} darkColor="#111114" label={`QR Meja ${t.number}`} />
                           </div>
                           <p className="cw-pos-qr-card__cta">Scan untuk pesan &amp; bayar QRIS dari meja</p>
-                          <p className="cw-pos-qr-card__url">{tableUrl}</p>
+                          <p className="cw-pos-qr-card__url" title={tableUrl}>
+                            /order?meja={t.number}
+                          </p>
                           <div className="cw-pos-qr-card__actions">
                             <a
                               href={`/order?meja=${encodeURIComponent(t.number)}`}
@@ -1872,25 +1873,25 @@ export function AdminPage() {
                               rel="noopener noreferrer"
                               className="cw-pos-table-btn"
                             >
-                              Buka
+                              <IconExternalLink size={13} />
+                              <span>Buka</span>
                             </a>
                             <button
                               type="button"
                               className="cw-pos-table-btn"
                               onClick={() => handleDownloadTableQr(t.number)}
                             >
-                              <IconDownload size={14} /> SVG
+                              <IconDownload size={13} />
+                              <span>SVG</span>
                             </button>
-                            {tables.length > 1 && (
-                              <button
-                                type="button"
-                                className="sm-adm-icon-del"
-                                aria-label={`Hapus Meja ${t.number}`}
-                                onClick={() => handleRemoveTable(t.number)}
-                              >
-                                <IconTrash size={14} />
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              className="cw-pos-icon-del"
+                              aria-label={`Hapus Meja ${t.number}`}
+                              onClick={() => handleRemoveTable(t.number)}
+                            >
+                              <IconTrash size={14} />
+                            </button>
                           </div>
                         </li>
                       );

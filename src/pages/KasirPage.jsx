@@ -8,6 +8,7 @@ import {
   IconClose,
   IconCreditCard,
   IconDownload,
+  IconExternalLink,
   IconMinus,
   IconPlus,
   IconPrinter,
@@ -1128,12 +1129,12 @@ export function KasirPage() {
 
   const handleDownloadTableQr = (tableNumber) => {
     const url = buildTableOrderUrl(tableNumber, qrBaseOrigin);
-    const svgStr = buildQrSvgString(url);
+    const svgStr = buildQrSvgString(url, { darkColor: '#111114' });
     const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
     const dlUrl = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = dlUrl;
-    a.download = `cw-coffee-meja-${tableNumber}.svg`;
+    a.download = `semampire-meja-${tableNumber}.svg`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(dlUrl), 1000);
   };
@@ -2088,7 +2089,7 @@ export function KasirPage() {
             <div className="cw-pos-qr-controls">
               <div className="cw-field cw-pos-qr-origin">
                 <label htmlFor="pos-qr-origin" className="cw-field__label">
-                  Alamat Website / IP Jaringan Cafe (untuk link QR)
+                  Alamat Website / Domain QR
                 </label>
                 <input
                   id="pos-qr-origin"
@@ -2163,8 +2164,7 @@ export function KasirPage() {
                   return (
                     <li key={t.number} className="cw-pos-qr-card">
                       <div className="cw-pos-qr-card__brand">
-                        <img src={siteConfig.logo} alt={siteConfig.shortName} width="32" height="32" />
-                        <span>SEMAMPIRE COFFEE</span>
+                        <img src={siteConfig.logoWide} alt={siteConfig.shortName} height="22" />
                       </div>
 
                       <div className="cw-pos-qr-card__badge">
@@ -2173,11 +2173,18 @@ export function KasirPage() {
                       </div>
 
                       <div className="cw-pos-qr-card__code">
-                        <QrCodeSvg value={tableUrl} size={168} label={`QR Meja ${t.number}`} />
+                        <QrCodeSvg
+                          value={tableUrl}
+                          size={164}
+                          darkColor="#111114"
+                          label={`QR Meja ${t.number}`}
+                        />
                       </div>
 
                       <p className="cw-pos-qr-card__cta">Scan untuk pesan &amp; bayar QRIS dari meja</p>
-                      <p className="cw-pos-qr-card__url">{tableUrl}</p>
+                      <p className="cw-pos-qr-card__url" title={tableUrl}>
+                        /order?meja={t.number}
+                      </p>
 
                       <div className="cw-pos-qr-card__actions">
                         <a
@@ -2186,14 +2193,16 @@ export function KasirPage() {
                           rel="noopener noreferrer"
                           className="cw-pos-table-btn"
                         >
-                          Buka Link
+                          <IconExternalLink size={13} />
+                          <span>Buka</span>
                         </a>
                         <button
                           type="button"
                           className="cw-pos-table-btn"
                           onClick={() => handleDownloadTableQr(t.number)}
                         >
-                          Unduh SVG
+                          <IconDownload size={13} />
+                          <span>SVG</span>
                         </button>
                         <button
                           type="button"
