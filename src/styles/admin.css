@@ -1267,10 +1267,13 @@
   gap: 7px;
   min-block-size: 38px;
   padding: 0 14px;
+  border: 0;
   border-radius: 10px;
+  font-family: inherit;
   font-size: 0.8rem;
   font-weight: 700;
   text-decoration: none;
+  cursor: pointer;
   transition: filter 0.14s ease, transform 0.12s ease;
 }
 
@@ -1541,6 +1544,60 @@
   gap: 10px;
   padding-block-start: 10px;
   border-block-start: 1px solid rgba(17, 17, 20, 0.08);
+}
+
+/* Inbox CRM Email Reply Composer Dialog */
+.sm-adm-reply-dialog {
+  max-inline-size: min(620px, calc(100dvw - 24px));
+}
+
+.sm-adm-reply-sub {
+  margin: 4px 0 0;
+  font-size: 0.82rem;
+  color: #6b6761;
+}
+
+.sm-adm-reply-sub strong {
+  color: var(--cw-navy);
+  font-weight: 700;
+}
+
+.sm-adm-reply-templates {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sm-adm-reply-templates__label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #7c7771;
+}
+
+.sm-adm-reply-templates__pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sm-adm-reply-foot {
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.sm-adm-reply-foot__right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.sm-adm-reply-foot a.sm-adm-btn-ghost,
+.sm-adm-reply-foot a.sm-adm-btn-primary {
+  text-decoration: none;
 }
 
 /* Embedded POS Backoffice Views inside Admin Studio */

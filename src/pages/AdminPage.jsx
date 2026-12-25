@@ -105,16 +105,58 @@ function formatGuestsLabel(raw) {
   return /^\d+$/.test(s) ? `${s} orang` : s;
 }
 
+function buildEmailLinks(to, subject, body) {
+  const cleanTo = String(to || '').replace(/[\r\n\s]+/g, '');
+  return {
+    gmailHref: `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(cleanTo)}&su=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`,
+    mailtoHref: `mailto:${cleanTo}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`,
+  };
+}
+
+function buildEmailTemplates(inq) {
+  const name = inq?.name || 'Kak';
+  const topic = inq?.topic_label || 'permintaan Anda';
+  const metaParts = [
+    inq?.event_date ? formatEventDate(inq.event_date) : '',
+    inq?.guests ? formatGuestsLabel(inq.guests) : '',
+  ].filter(Boolean);
+  const metaSuffix = metaParts.length ? ` (${metaParts.join(' • ')})` : '';
+  return [
+    {
+      id: 'confirm',
+      label: 'Konfirmasi & Detail',
+      body: `Halo ${name},\n\nTerima kasih telah menghubungi Semampire Coffee terkait ${topic}${metaSuffix}.\n\nTim kami telah menerima permintaan Anda. Mohon konfirmasi jam mulai serta kebutuhan menu atau fasilitas yang diinginkan agar kami dapat menyiapkan penawaran terbaik.\n\nSalam hangat,\nTim Semampire Coffee\nBlok M & Wisma Subud Cilandak`,
+    },
+    {
+      id: 'available',
+      label: 'Slot Tersedia',
+      body: `Halo ${name},\n\nKabar baik — slot untuk ${topic}${metaSuffix} saat ini tersedia di Semampire Coffee.\n\nApakah Anda berkenan menjadwalkan diskusi singkat atau lanjut ke tahap konfirmasi DP untuk mengunci tanggal tersebut?\n\nSalam hangat,\nTim Semampire Coffee`,
+    },
+    {
+      id: 'quote',
+      label: 'Kirim Penawaran',
+      body: `Halo ${name},\n\nMenindaklanjuti permintaan ${topic}${metaSuffix}, berikut kami siapkan estimasi paket kopi, non-kopi, dan pastry dari Semampire Coffee.\n\nSilakan informasikan apabila ada preferensi khusus agar penawaran dapat kami sesuaikan.\n\nSalam hangat,\nTim Semampire Coffee`,
+    },
+  ];
+}
+
 function buildReplyTarget(inq) {
   const contact = String(inq.contact || '').trim();
   if (!contact) return null;
   const greeting = `Halo ${inq.name || 'Kak'}, terima kasih telah menghubungi Semampire Coffee terkait ${inq.topic_label || 'permintaan Anda'}.`;
   if (contact.includes('@')) {
+    const cleanTo = contact.replace(/[\r\n\s]+/g, '');
     const subject = `Re: ${inq.topic_label || 'Permintaan'} — Semampire Coffee`;
+    const defaultBody = buildEmailTemplates(inq)[0].body;
+    const { gmailHref, mailtoHref } = buildEmailLinks(cleanTo, subject, defaultBody);
     return {
       type: 'email',
       label: 'Balas Email',
-      href: `mailto:${encodeURIComponent(contact)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(greeting)}`,
+      to: cleanTo,
+      subject,
+      body: defaultBody,
+      gmailHref,
+      mailtoHref,
     };
   }
   const digits = contact.replace(/\D/g, '');
@@ -202,6 +244,8 @@ export function AdminPage() {
   const [productModalOpen, setProductModalOpen] = useState(false);
   const [productForm, setProductForm] = useState(EMPTY_PRODUCT_FORM);
   const productDialogRef = useRef(null);
+  const [replyModal, setReplyModal] = useState(null);
+  const replyDialogRef = useRef(null);
 
   const showToast = useCallback((msg) => {
     setErrorMsg('');
@@ -285,27 +329,38 @@ export function AdminPage() {
     else if (!productModalOpen && dlg.open) dlg.close();
   }, [productModalOpen]);
 
+  useEffect(() => {
+    const dlg = replyDialogRef.current;
+    if (!dlg) return;
+    if (replyModal && !dlg.open) dlg.showModal();
+    else if (!replyModal && dlg.open) dlg.close();
+  }, [replyModal]);
+
   // Light-dismiss fallback for browsers without native <dialog closedby="any"> (e.g. Safari)
   useEffect(() => {
-    const dlg = productDialogRef.current;
-    if (!dlg || 'closedBy' in HTMLDialogElement.prototype) return undefined;
-    let pressedOutside = false;
-    const isOutside = (e) => {
-      const r = dlg.getBoundingClientRect();
-      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-    };
-    const onDown = (e) => {
-      pressedOutside = isOutside(e);
-    };
-    const onUp = (e) => {
-      if (pressedOutside && isOutside(e)) dlg.close();
-    };
-    dlg.addEventListener('pointerdown', onDown);
-    dlg.addEventListener('pointerup', onUp);
-    return () => {
-      dlg.removeEventListener('pointerdown', onDown);
-      dlg.removeEventListener('pointerup', onUp);
-    };
+    if ('closedBy' in HTMLDialogElement.prototype) return undefined;
+    const dialogs = [productDialogRef.current, replyDialogRef.current].filter(Boolean);
+    if (!dialogs.length) return undefined;
+    const cleanups = dialogs.map((dlg) => {
+      let pressedOutside = false;
+      const isOutside = (e) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      const onDown = (e) => {
+        pressedOutside = isOutside(e);
+      };
+      const onUp = (e) => {
+        if (pressedOutside && isOutside(e)) dlg.close();
+      };
+      dlg.addEventListener('pointerdown', onDown);
+      dlg.addEventListener('pointerup', onUp);
+      return () => {
+        dlg.removeEventListener('pointerdown', onDown);
+        dlg.removeEventListener('pointerup', onUp);
+      };
+    });
+    return () => cleanups.forEach((fn) => fn());
   }, [authChecked, currentUser]);
 
   const handleLogout = async () => {
@@ -487,6 +542,38 @@ export function AdminPage() {
       showToast(`Kontak "${contact}" disalin.`);
     } catch {
       showToast(contact);
+    }
+  };
+
+  const openReplyModal = (inq, reply) => {
+    setReplyModal({
+      inquiry: inq,
+      to: reply.to,
+      subject: reply.subject,
+      body: reply.body,
+      templateId: 'confirm',
+      autoMarkInProgress: inq.status === 'new',
+    });
+  };
+
+  const handleLaunchEmailReply = (channelLabel) => {
+    if (!replyModal) return;
+    const { inquiry, to, autoMarkInProgress } = replyModal;
+    if (autoMarkInProgress && inquiry.status === 'new') {
+      handleInquiryStatus(inquiry, 'in_progress');
+    }
+    showToast(`Membuka ${channelLabel} untuk ${to}`);
+    setTimeout(() => setReplyModal(null), 150);
+  };
+
+  const handleCopyEmailReply = async () => {
+    if (!replyModal) return;
+    const fullText = `Kepada: ${replyModal.to}\nSubjek: ${replyModal.subject}\n\n${replyModal.body}`;
+    try {
+      await navigator.clipboard.writeText(fullText);
+      showToast('Template balasan email disalin ke clipboard.');
+    } catch {
+      showToast('Gagal menyalin otomatis. Silakan salin manual dari kotak teks.');
     }
   };
 
@@ -1256,18 +1343,24 @@ export function AdminPage() {
 
                             <div className="sm-adm-inq-foot">
                               <div className="sm-adm-inq-reply-group">
-                                {reply && (
+                                {reply && reply.type === 'email' && (
+                                  <button
+                                    type="button"
+                                    className="sm-adm-reply-btn sm-adm-reply-btn--email"
+                                    onClick={() => openReplyModal(inq, reply)}
+                                  >
+                                    <IconEnvelope size={14} />
+                                    <span>{reply.label}</span>
+                                  </button>
+                                )}
+                                {reply && reply.type === 'whatsapp' && (
                                   <a
                                     href={reply.href}
-                                    target={reply.type === 'whatsapp' ? '_blank' : undefined}
-                                    rel={reply.type === 'whatsapp' ? 'noopener noreferrer' : undefined}
-                                    className={`sm-adm-reply-btn sm-adm-reply-btn--${reply.type}`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="sm-adm-reply-btn sm-adm-reply-btn--whatsapp"
                                   >
-                                    {reply.type === 'whatsapp' ? (
-                                      <IconWhatsApp size={14} />
-                                    ) : (
-                                      <IconEnvelope size={14} />
-                                    )}
+                                    <IconWhatsApp size={14} />
                                     <span>{reply.label}</span>
                                   </a>
                                 )}
@@ -2560,6 +2653,127 @@ export function AdminPage() {
             </button>
           </div>
         </form>
+      </dialog>
+
+      {/* Modal Balas Email Inbox CRM */}
+      <dialog
+        ref={replyDialogRef}
+        className="sm-adm-dialog sm-adm-reply-dialog"
+        aria-labelledby="adm-reply-title"
+        {...{ closedby: 'any' }}
+        onClose={() => setReplyModal(null)}
+      >
+        {replyModal && (() => {
+          const templates = buildEmailTemplates(replyModal.inquiry);
+          const links = buildEmailLinks(replyModal.to, replyModal.subject, replyModal.body);
+          return (
+            <div className="sm-adm-dialog__box">
+              <div className="sm-adm-dialog__head">
+                <div>
+                  <h1 id="adm-reply-title">Balas Email Pelanggan</h1>
+                  <p className="sm-adm-reply-sub">
+                    {replyModal.inquiry.name} · <strong>{replyModal.to}</strong>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="sm-adm-dialog__close"
+                  aria-label="Tutup modal balasan"
+                  onClick={() => setReplyModal(null)}
+                >
+                  <IconClose size={18} />
+                </button>
+              </div>
+
+              <div className="sm-adm-reply-templates">
+                <span className="sm-adm-reply-templates__label">Template cepat:</span>
+                <div className="sm-adm-reply-templates__pills">
+                  {templates.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      className={`sm-adm-chip${replyModal.templateId === tpl.id ? ' sm-adm-chip--active' : ''}`}
+                      onClick={() =>
+                        setReplyModal((prev) =>
+                          prev ? { ...prev, templateId: tpl.id, body: tpl.body } : prev
+                        )
+                      }
+                    >
+                      {tpl.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="sm-adm-field">
+                <span>Subjek Email</span>
+                <input
+                  type="text"
+                  value={replyModal.subject}
+                  onChange={(e) =>
+                    setReplyModal((prev) => (prev ? { ...prev, subject: e.target.value } : prev))
+                  }
+                />
+              </label>
+
+              <label className="sm-adm-field">
+                <span>Isi Pesan Balasan</span>
+                <textarea
+                  rows={7}
+                  value={replyModal.body}
+                  onChange={(e) =>
+                    setReplyModal((prev) =>
+                      prev ? { ...prev, templateId: 'custom', body: e.target.value } : prev
+                    )
+                  }
+                />
+              </label>
+
+              {replyModal.inquiry.status === 'new' && (
+                <label className="sm-adm-check-field">
+                  <input
+                    type="checkbox"
+                    checked={replyModal.autoMarkInProgress}
+                    onChange={(e) =>
+                      setReplyModal((prev) =>
+                        prev ? { ...prev, autoMarkInProgress: e.target.checked } : prev
+                      )
+                    }
+                  />
+                  <span>Otomatis ubah status tiket ke &ldquo;Diproses&rdquo; saat dibuka</span>
+                </label>
+              )}
+
+              <div className="sm-adm-dialog__foot sm-adm-reply-foot">
+                <button
+                  type="button"
+                  className="sm-adm-btn-ghost"
+                  onClick={handleCopyEmailReply}
+                >
+                  Salin Teks
+                </button>
+                <div className="sm-adm-reply-foot__right">
+                  <a
+                    href={links.mailtoHref}
+                    className="sm-adm-btn-ghost"
+                    onClick={() => handleLaunchEmailReply('Aplikasi Mail')}
+                  >
+                    <IconEnvelope size={14} /> Aplikasi Mail
+                  </a>
+                  <a
+                    href={links.gmailHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="sm-adm-btn-primary"
+                    onClick={() => handleLaunchEmailReply('Gmail')}
+                  >
+                    <IconExternalLink size={14} /> Buka di Gmail
+                  </a>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
       </dialog>
     </div>
   );
