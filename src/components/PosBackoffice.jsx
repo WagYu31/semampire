@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  IconCash,
   IconCheck,
   IconChevronLeft,
+  IconClock,
   IconClose,
   IconDownload,
   IconPlus,
+  IconReceipt,
   IconSearch,
   IconTrash,
 } from './Icons';
@@ -1593,11 +1596,23 @@ function formatShiftTime(iso) {
   }
 }
 
+function formatThousandInput(digits) {
+  const clean = String(digits || '').replace(/\D/g, '');
+  if (!clean) return '';
+  return clean.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+}
+
+const OPENING_PRESETS = [200000, 300000, 500000, 1000000, 1500000];
+const SHIFT_LABEL_PRESETS = ['Shift Pagi', 'Shift Sore', 'Shift Full Day'];
+const CASH_EVENT_PRESETS = [25000, 50000, 100000, 200000];
+
 export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embedded = false, onShiftChanged }) {
   const [selectedOutlet, setSelectedOutlet] = useState(outletSlug);
   const [currentShift, setCurrentShift] = useState(null);
   const [history, setHistory] = useState([]);
+  const [historyStatusFilter, setHistoryStatusFilter] = useState('all'); // 'all' | 'open' | 'closed'
   const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
   const [error, setError] = useState('');
 
@@ -1627,6 +1642,8 @@ export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embe
       setHistory(histRes.shifts || []);
       if (curRes.shift) {
         setClosingCash((prev) => prev || String(curRes.shift.expectedCash || 0));
+      } else {
+        setClosingCash('');
       }
     } catch (err) {
       setError(err.message || 'Gagal memuat data shift.');
@@ -1641,52 +1658,62 @@ export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embe
 
   const handleOpenShift = async (e) => {
     e.preventDefault();
+    if (busy) return;
     setError('');
+    setBusy(true);
     try {
       await posApi.openShift({
         outletSlug: selectedOutlet,
         openingCash: Number(openingCash.replace(/\D/g, '')) || 0,
-        notes: openNotes,
+        notes: openNotes.trim(),
       });
       setOpenNotes('');
-      setFeedback(`Shift ${OUTLET_LABELS[selectedOutlet]} dibuka.`);
+      setFeedback(`Shift ${OUTLET_LABELS[selectedOutlet]} berhasil dibuka.`);
       await loadShifts();
       onShiftChanged?.();
     } catch (err) {
       setError(err.message || 'Gagal membuka shift.');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleRecordCash = async (e) => {
     e.preventDefault();
-    if (!currentShift) return;
+    if (!currentShift || busy) return;
+    const amt = Number(cashAmount.replace(/\D/g, '')) || 0;
+    if (amt <= 0) return;
     setError('');
+    setBusy(true);
     try {
       await posApi.recordShiftCash(currentShift.id, {
         type: cashType,
-        amount: Number(cashAmount.replace(/\D/g, '')) || 0,
-        note: cashNote,
+        amount: amt,
+        note: cashNote.trim(),
       });
       setCashAmount('');
       setCashNote('');
-      setFeedback(cashType === 'in' ? 'Kas masuk dicatat.' : 'Kas keluar dicatat.');
+      setFeedback(cashType === 'in' ? `Kas masuk ${formatIDR(amt)} dicatat.` : `Kas keluar ${formatIDR(amt)} dicatat.`);
       await loadShifts();
       onShiftChanged?.();
     } catch (err) {
       setError(err.message || 'Gagal mencatat mutasi kas.');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleCloseShift = async (e) => {
     e.preventDefault();
-    if (!currentShift) return;
+    if (!currentShift || busy) return;
     const actual = Number(closingCash.replace(/\D/g, '')) || 0;
     if (!window.confirm(`Tutup shift dengan uang fisik ${formatIDR(actual)}?`)) return;
     setError('');
+    setBusy(true);
     try {
       const { shift } = await posApi.closeShift(currentShift.id, {
         closingCash: actual,
-        notes: closeNotes,
+        notes: closeNotes.trim(),
       });
       setCloseNotes('');
       setClosingCash('');
@@ -1697,6 +1724,8 @@ export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embe
       onShiftChanged?.();
     } catch (err) {
       setError(err.message || 'Gagal menutup shift.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -1723,43 +1752,75 @@ export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embe
     );
   };
 
+  const openingNum = Number(openingCash.replace(/\D/g, '')) || 0;
   const closingNum = Number(closingCash.replace(/\D/g, '')) || 0;
   const previewDiff = currentShift ? closingNum - currentShift.expectedCash : 0;
+
+  const branchHistory = useMemo(
+    () => history.filter((s) => (s.outletSlug || 'blok-m') === selectedOutlet),
+    [history, selectedOutlet]
+  );
+  const openOutletSet = useMemo(
+    () => new Set(history.filter((s) => s.status === 'open').map((s) => s.outletSlug || 'blok-m')),
+    [history]
+  );
+  const filteredHistory = useMemo(
+    () =>
+      historyStatusFilter === 'all'
+        ? history
+        : history.filter((s) => s.status === historyStatusFilter),
+    [history, historyStatusFilter]
+  );
+  const closedBranchShifts = useMemo(
+    () => branchHistory.filter((s) => s.status === 'closed'),
+    [branchHistory]
+  );
+  const totalBranchVariance = useMemo(
+    () => closedBranchShifts.reduce((acc, s) => acc + Number(s.cashDiff || 0), 0),
+    [closedBranchShifts]
+  );
+  const lastClosedShift = closedBranchShifts[0] || null;
   const Wrapper = embedded ? 'section' : 'main';
 
   return (
     <Wrapper className={`cw-pos-subpage${embedded ? ' cw-pos-subpage--embedded' : ''}`}>
       <div className="cw-pos-subpage__inner">
-        <div className="cw-pos-subpage__head">
+        <div className="sm-bi-header">
           <div>
             {embedded && <p className="sm-adm-eyebrow">Kontrol Laci &amp; Serah Terima Kasir</p>}
             <h1>Shift Kasir &amp; Cash Drawer</h1>
             <p>
-              Catat modal awal laci, kas masuk/keluar, dan cek otomatis selisih uang tunai saat tutup shift (seperti Moka POS).
+              Kelola modal awal laci, mutasi kas masuk/keluar, dan rekonsiliasi selisih uang tunai otomatis per cabang.
             </p>
           </div>
-          <div className="cw-pos-head-actions">
+          <div className="sm-bi-header__actions">
             {lockedOutlet ? (
-              <span className="cw-pos-badge cw-pos-badge--qris">
+              <span className="sm-sh-branch-pill">
+                <i className={`sm-sh-dot${currentShift ? ' sm-sh-dot--live' : ''}`} />
                 Cabang {OUTLET_LABELS[selectedOutlet] || selectedOutlet}
               </span>
             ) : (
-              <div className="cw-pos-history-filters" role="group" aria-label="Pilih cabang shift">
-                {OUTLETS.map((o) => (
-                  <button
-                    key={o.slug}
-                    type="button"
-                    className="cw-pos-cat-btn"
-                    aria-pressed={selectedOutlet === o.slug}
-                    onClick={() => setSelectedOutlet(o.slug)}
-                  >
-                    {o.short}
-                  </button>
-                ))}
+              <div className="sm-bi-seg" role="group" aria-label="Pilih cabang shift">
+                {OUTLETS.map((o) => {
+                  const hasOpen = openOutletSet.has(o.slug);
+                  return (
+                    <button
+                      key={o.slug}
+                      type="button"
+                      aria-pressed={selectedOutlet === o.slug}
+                      onClick={() => setSelectedOutlet(o.slug)}
+                    >
+                      <span className="sm-sh-seg-label">
+                        {hasOpen && <i className="sm-sh-dot sm-sh-dot--live" aria-hidden="true" />}
+                        {o.short}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
             {history.length > 0 && (
-              <button type="button" className="cw-pos-table-btn" onClick={handleExportShiftCsv}>
+              <button type="button" className="sm-bi-export-btn" onClick={handleExportShiftCsv}>
                 <IconDownload size={14} /> Export CSV
               </button>
             )}
@@ -1785,100 +1846,286 @@ export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embe
         ) : (
           <div className="cw-pos-stack-lg">
             {!currentShift ? (
-              <form className="cw-pos-panel-card" onSubmit={handleOpenShift}>
-                <h2 className="cw-pos-panel-card__title">
-                  Buka Shift Baru · {OUTLET_LABELS[selectedOutlet]}
-                </h2>
-                <p className="cw-pos-muted" style={{ margin: '0 0 12px' }}>
-                  Belum ada shift aktif di cabang ini. Masukkan uang modal kembalian di laci kasir untuk memulai shift.
-                </p>
-                <div className="cw-pos-form-row">
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    className="cw-input cw-pos-tabular"
-                    placeholder="Modal awal laci (Rp)"
-                    value={openingCash}
-                    onChange={(e) => setOpeningCash(e.target.value.replace(/\D/g, ''))}
-                    required
-                  />
-                  <input
-                    type="text"
-                    className="cw-input"
-                    placeholder="Catatan shift (mis. Shift Pagi)"
-                    value={openNotes}
-                    onChange={(e) => setOpenNotes(e.target.value)}
-                  />
-                  <button type="submit" className="cw-btn">
-                    <IconCheck size={16} /> Buka Shift Sekarang
-                  </button>
-                </div>
-              </form>
+              <div className="sm-bi-bento-7-5">
+                <form className="sm-bi-card sm-sh-open-card" onSubmit={handleOpenShift}>
+                  <div className="sm-bi-card__head">
+                    <div>
+                      <span className="sm-bi-eyebrow">Pembukaan Laci Kasir</span>
+                      <h2>Buka Shift Baru · {OUTLET_LABELS[selectedOutlet]}</h2>
+                    </div>
+                    <span className="sm-sh-status-tag sm-sh-status-tag--idle">
+                      <i className="sm-sh-dot" /> Belum Dibuka
+                    </span>
+                  </div>
+
+                  <p className="sm-sh-desc">
+                    Hitung uang modal kembalian fisik di dalam laci kasir lalu masukkan nominalnya untuk memulai pencatatan transaksi tunai shift ini.
+                  </p>
+
+                  <div className="sm-sh-form-stack">
+                    <div className="sm-sh-field">
+                      <label htmlFor="sh-opening-cash">Modal Awal Laci Kasir</label>
+                      <div className="sm-sh-money-input">
+                        <span className="sm-sh-money-input__prefix">Rp</span>
+                        <input
+                          id="sh-opening-cash"
+                          type="text"
+                          inputMode="numeric"
+                          className="cw-pos-tabular"
+                          placeholder="300.000"
+                          value={formatThousandInput(openingCash)}
+                          onChange={(e) => setOpeningCash(e.target.value.replace(/\D/g, '').slice(0, 9))}
+                          required
+                        />
+                      </div>
+                      <div className="sm-sh-presets" role="group" aria-label="Nominal cepat modal awal">
+                        {OPENING_PRESETS.map((amt) => (
+                          <button
+                            key={amt}
+                            type="button"
+                            className={`sm-sh-preset${openingNum === amt ? ' sm-sh-preset--active' : ''}`}
+                            onClick={() => setOpeningCash(String(amt))}
+                          >
+                            {amt >= 1000000
+                              ? `Rp ${(amt / 1000000).toFixed(amt % 1000000 === 0 ? 0 : 1).replace('.', ',')}jt`
+                              : `Rp ${amt / 1000}rb`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="sm-sh-field">
+                      <label htmlFor="sh-open-notes">Nama / Catatan Shift</label>
+                      <input
+                        id="sh-open-notes"
+                        type="text"
+                        className="sm-sh-text-input"
+                        placeholder="mis. Shift Pagi · Kasir Raka"
+                        value={openNotes}
+                        onChange={(e) => setOpenNotes(e.target.value)}
+                        maxLength={80}
+                      />
+                      <div className="sm-sh-presets" role="group" aria-label="Label cepat shift">
+                        {SHIFT_LABEL_PRESETS.map((lbl) => (
+                          <button
+                            key={lbl}
+                            type="button"
+                            className={`sm-sh-preset${openNotes === lbl ? ' sm-sh-preset--active' : ''}`}
+                            onClick={() => setOpenNotes(lbl)}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="sm-sh-open-foot">
+                      <div className="sm-sh-open-summary">
+                        <span>Modal tercatat</span>
+                        <strong className="cw-pos-tabular">{formatIDR(openingNum)}</strong>
+                      </div>
+                      <button type="submit" className="sm-sh-primary-btn" disabled={busy}>
+                        <IconCheck size={16} />
+                        <span>{busy ? 'Membuka Shift...' : `Buka Shift ${OUTLET_LABELS[selectedOutlet]}`}</span>
+                      </button>
+                    </div>
+                  </div>
+                </form>
+
+                <aside className="sm-bi-card sm-sh-guide-card">
+                  <div className="sm-bi-card__head">
+                    <div>
+                      <span className="sm-bi-eyebrow">Ringkasan Cabang</span>
+                      <h2>Status Laci {OUTLET_LABELS[selectedOutlet]}</h2>
+                    </div>
+                  </div>
+
+                  <div className="sm-sh-mini-stats">
+                    <div>
+                      <span>Shift Selesai</span>
+                      <strong className="cw-pos-tabular">{closedBranchShifts.length}</strong>
+                    </div>
+                    <div>
+                      <span>Akumulasi Selisih</span>
+                      <strong className={`cw-pos-tabular ${totalBranchVariance < 0 ? 'sm-bi-neg' : 'sm-bi-pos'}`}>
+                        {totalBranchVariance === 0 ? 'Rp 0 (Pas)' : formatIDR(totalBranchVariance)}
+                      </strong>
+                    </div>
+                  </div>
+
+                  {lastClosedShift && (
+                    <div className="sm-sh-last-box">
+                      <span>Shift Terakhir Ditutup</span>
+                      <strong>
+                        #{lastClosedShift.id} · {lastClosedShift.cashierName}
+                      </strong>
+                      <small>
+                        {formatShiftTime(lastClosedShift.closedAt)} · Fisik {formatIDR(lastClosedShift.closingCash)}
+                      </small>
+                    </div>
+                  )}
+
+                  <ol className="sm-sh-sop">
+                    <li>
+                      <b>1</b>
+                      <span>Hitung uang pecahan kembalian fisik sebelum klik <strong>Buka Shift</strong>.</span>
+                    </li>
+                    <li>
+                      <b>2</b>
+                      <span>Catat semua pengambilan uang laci (beli es, susu, setor) di menu <strong>Mutasi Kas</strong>.</span>
+                    </li>
+                    <li>
+                      <b>3</b>
+                      <span>Saat tutup shift, hitung uang fisik laci untuk rekonsiliasi selisih otomatis.</span>
+                    </li>
+                  </ol>
+                </aside>
+              </div>
             ) : (
               <>
-                <div className="cw-pos-kpis">
-                  <div className="cw-pos-kpi">
-                    <span>Modal Awal Laci</span>
-                    <strong>{formatIDR(currentShift.openingCash)}</strong>
-                    <small className="cw-pos-muted">
-                      Dibuka {formatShiftTime(currentShift.openedAt)} · {currentShift.cashierName}
-                    </small>
+                <div className="sm-sh-live-bar">
+                  <div className="sm-sh-live-bar__left">
+                    <span className="sm-sh-status-tag sm-sh-status-tag--live">
+                      <i className="sm-sh-dot sm-sh-dot--live" /> Shift Aktif #{currentShift.id}
+                    </span>
+                    <strong>{OUTLET_LABELS[selectedOutlet]}</strong>
+                    <span className="sm-sh-live-bar__meta">
+                      <IconClock size={13} /> Dibuka {formatShiftTime(currentShift.openedAt)} · {currentShift.cashierName}
+                    </span>
                   </div>
-                  <div className="cw-pos-kpi">
-                    <span>Penjualan Tunai</span>
-                    <strong>{formatIDR(currentShift.cashSales)}</strong>
-                    <small className="cw-pos-muted">
+                  {currentShift.notes && (
+                    <span className="sm-sh-live-bar__note">{currentShift.notes}</span>
+                  )}
+                </div>
+
+                <div className="sm-sh-kpi-grid">
+                  <article className="sm-bi-kpi">
+                    <div className="sm-bi-kpi__head">
+                      <span className="sm-bi-kpi__title">
+                        <span className="sm-bi-kpi__icon"><IconCash size={14} /></span>
+                        Modal Awal Laci
+                      </span>
+                    </div>
+                    <strong className="cw-pos-tabular">{formatIDR(currentShift.openingCash)}</strong>
+                    <small>Uang kembalian saat buka shift</small>
+                  </article>
+
+                  <article className="sm-bi-kpi">
+                    <div className="sm-bi-kpi__head">
+                      <span className="sm-bi-kpi__title">
+                        <span className="sm-bi-kpi__icon"><IconReceipt size={14} /></span>
+                        Penjualan Tunai
+                      </span>
+                    </div>
+                    <strong className="cw-pos-tabular">{formatIDR(currentShift.cashSales)}</strong>
+                    <small>
                       QRIS {formatIDR(currentShift.qrisSales)} · EDC {formatIDR(currentShift.edcSales)}
                     </small>
-                  </div>
-                  <div className="cw-pos-kpi">
-                    <span>Mutasi Kas Laci</span>
-                    <strong>{formatIDR(currentShift.cashIn - currentShift.cashOut)}</strong>
-                    <small className="cw-pos-muted">
+                  </article>
+
+                  <article className="sm-bi-kpi">
+                    <div className="sm-bi-kpi__head">
+                      <span className="sm-bi-kpi__title">Mutasi Kas Laci</span>
+                      <span className="sm-bi-pill-muted">{currentShift.events?.length || 0} catatan</span>
+                    </div>
+                    <strong className="cw-pos-tabular">{formatIDR(currentShift.cashIn - currentShift.cashOut)}</strong>
+                    <small>
                       Masuk {formatIDR(currentShift.cashIn)} · Keluar {formatIDR(currentShift.cashOut)}
                     </small>
-                  </div>
-                  <div className="cw-pos-kpi cw-pos-kpi--navy">
-                    <span>Estimasi Uang di Laci</span>
-                    <strong>{formatIDR(currentShift.expectedCash)}</strong>
+                  </article>
+
+                  <article className="sm-bi-kpi sm-bi-kpi--profit">
+                    <div className="sm-bi-kpi__head">
+                      <span className="sm-bi-kpi__title">
+                        <span className="sm-bi-kpi__icon"><IconCash size={14} /></span>
+                        Estimasi Uang di Laci
+                      </span>
+                    </div>
+                    <strong className="cw-pos-tabular">{formatIDR(currentShift.expectedCash)}</strong>
                     <small>
                       {currentShift.totalOrders} transaksi
                       {currentShift.voidCount > 0 ? ` · ${currentShift.voidCount} void` : ''}
                     </small>
-                  </div>
+                  </article>
                 </div>
 
-                <div className="cw-pos-profit-split">
-                  <form className="cw-pos-panel-card" onSubmit={handleRecordCash}>
-                    <h2 className="cw-pos-panel-card__title">Catat Kas Masuk / Kas Keluar</h2>
-                    <div className="cw-pos-form-row">
-                      <select
-                        className="cw-select"
-                        value={cashType}
-                        onChange={(e) => setCashType(e.target.value)}
-                      >
-                        <option value="out">Kas Keluar (Belanja / Setor)</option>
-                        <option value="in">Kas Masuk (Tambah Kembalian)</option>
-                      </select>
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        className="cw-input cw-pos-tabular"
-                        placeholder="Nominal (Rp)"
-                        value={cashAmount}
-                        onChange={(e) => setCashAmount(e.target.value.replace(/\D/g, ''))}
-                        required
-                      />
-                      <input
-                        type="text"
-                        className="cw-input"
-                        placeholder="Keterangan (mis. Beli es batu 2 bag)"
-                        value={cashNote}
-                        onChange={(e) => setCashNote(e.target.value)}
-                        required
-                      />
-                      <button type="submit" className="cw-btn">
-                        <IconPlus size={15} /> Catat
+                <div className="sm-bi-grid-2">
+                  <form className="sm-bi-card" onSubmit={handleRecordCash}>
+                    <div className="sm-bi-card__head">
+                      <div>
+                        <span className="sm-bi-eyebrow">Mutasi Laci</span>
+                        <h2>Catat Kas Masuk / Kas Keluar</h2>
+                      </div>
+                      <div className="sm-bi-tabs" role="group" aria-label="Jenis mutasi kas">
+                        <button
+                          type="button"
+                          className="sm-bi-tab"
+                          aria-pressed={cashType === 'out'}
+                          onClick={() => setCashType('out')}
+                        >
+                          Kas Keluar
+                        </button>
+                        <button
+                          type="button"
+                          className="sm-bi-tab"
+                          aria-pressed={cashType === 'in'}
+                          onClick={() => setCashType('in')}
+                        >
+                          Kas Masuk
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="sm-sh-form-stack">
+                      <div className="sm-sh-field">
+                        <label htmlFor="sh-cash-amount">Nominal {cashType === 'in' ? 'Kas Masuk' : 'Kas Keluar'}</label>
+                        <div className="sm-sh-money-input">
+                          <span className="sm-sh-money-input__prefix">Rp</span>
+                          <input
+                            id="sh-cash-amount"
+                            type="text"
+                            inputMode="numeric"
+                            className="cw-pos-tabular"
+                            placeholder="50.000"
+                            value={formatThousandInput(cashAmount)}
+                            onChange={(e) => setCashAmount(e.target.value.replace(/\D/g, '').slice(0, 9))}
+                            required
+                          />
+                        </div>
+                        <div className="sm-sh-presets">
+                          {CASH_EVENT_PRESETS.map((amt) => (
+                            <button
+                              key={amt}
+                              type="button"
+                              className={`sm-sh-preset${Number(cashAmount) === amt ? ' sm-sh-preset--active' : ''}`}
+                              onClick={() => setCashAmount(String(amt))}
+                            >
+                              Rp {amt / 1000}rb
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="sm-sh-field">
+                        <label htmlFor="sh-cash-note">Keterangan</label>
+                        <input
+                          id="sh-cash-note"
+                          type="text"
+                          className="sm-sh-text-input"
+                          placeholder={
+                            cashType === 'out'
+                              ? 'mis. Beli es batu 2 bag / setor tunai'
+                              : 'mis. Tambah uang pecahan kembalian'
+                          }
+                          value={cashNote}
+                          onChange={(e) => setCashNote(e.target.value)}
+                          required
+                        />
+                      </div>
+
+                      <button type="submit" className="sm-sh-secondary-btn" disabled={busy}>
+                        <IconPlus size={15} />
+                        <span>{cashType === 'in' ? 'Simpan Kas Masuk' : 'Simpan Kas Keluar'}</span>
                       </button>
                     </div>
 
@@ -1887,10 +2134,10 @@ export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embe
                         {currentShift.events.map((ev) => (
                           <li key={ev.id}>
                             <span className={`cw-pos-status-pill ${ev.type === 'in' ? 'cw-pos-status-pill--completed' : 'cw-pos-status-pill--new'}`}>
-                              {ev.type === 'in' ? 'Kas Masuk' : 'Kas Keluar'}
+                              {ev.type === 'in' ? 'Masuk' : 'Keluar'}
                             </span>
-                            <strong>{formatIDR(ev.amount)}</strong>
-                            <span>{ev.note}</span>
+                            <strong className="cw-pos-tabular">{formatIDR(ev.amount)}</strong>
+                            <span className="sm-sh-ev-note">{ev.note}</span>
                             <small className="cw-pos-muted">{formatShiftTime(ev.created_at)}</small>
                           </li>
                         ))}
@@ -1898,42 +2145,80 @@ export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embe
                     )}
                   </form>
 
-                  <form className="cw-pos-panel-card" onSubmit={handleCloseShift}>
-                    <h2 className="cw-pos-panel-card__title">Tutup Shift &amp; Hitung Uang Fisik</h2>
-                    <div className="cw-pos-stack-sm">
-                      <label className="cw-field">
-                        <span className="cw-field__label">Uang Tunai Fisik di Laci (Rp)</span>
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          className="cw-input cw-pos-tabular"
-                          placeholder={String(currentShift.expectedCash)}
-                          value={closingCash}
-                          onChange={(e) => setClosingCash(e.target.value.replace(/\D/g, ''))}
-                          required
-                        />
-                      </label>
-                      <div
-                        className={`cw-pos-change-box${previewDiff < 0 ? ' cw-pos-change-box--short' : ''}`}
-                      >
-                        <span>
-                          {previewDiff === 0
-                            ? 'Selisih Kas: PAS'
-                            : previewDiff > 0
-                              ? 'Selisih Kas: LEBIH'
-                              : 'Selisih Kas: KURANG'}
-                        </span>
-                        <strong>{formatIDR(previewDiff)}</strong>
+                  <form className="sm-bi-card" onSubmit={handleCloseShift}>
+                    <div className="sm-bi-card__head">
+                      <div>
+                        <span className="sm-bi-eyebrow">Serah Terima &amp; Rekonsiliasi</span>
+                        <h2>Tutup Shift &amp; Hitung Uang Fisik</h2>
                       </div>
-                      <input
-                        type="text"
-                        className="cw-input"
-                        placeholder="Catatan tutup shift (opsional)"
-                        value={closeNotes}
-                        onChange={(e) => setCloseNotes(e.target.value)}
-                      />
-                      <button type="submit" className="cw-pos-btn-primary">
-                        <IconCheck size={16} /> Tutup Shift &amp; Simpan Rekap
+                      <button
+                        type="button"
+                        className="cw-pos-text-btn"
+                        onClick={() => setClosingCash(String(currentShift.expectedCash || 0))}
+                      >
+                        Sesuai Estimasi
+                      </button>
+                    </div>
+
+                    <div className="sm-sh-form-stack">
+                      <div className="sm-sh-field">
+                        <label htmlFor="sh-closing-cash">Uang Tunai Fisik di Laci</label>
+                        <div className="sm-sh-money-input">
+                          <span className="sm-sh-money-input__prefix">Rp</span>
+                          <input
+                            id="sh-closing-cash"
+                            type="text"
+                            inputMode="numeric"
+                            className="cw-pos-tabular"
+                            placeholder={formatThousandInput(currentShift.expectedCash)}
+                            value={formatThousandInput(closingCash)}
+                            onChange={(e) => setClosingCash(e.target.value.replace(/\D/g, '').slice(0, 9))}
+                            required
+                          />
+                        </div>
+                      </div>
+
+                      <div
+                        className={`sm-sh-reconcile ${
+                          previewDiff === 0
+                            ? 'sm-sh-reconcile--ok'
+                            : previewDiff > 0
+                              ? 'sm-sh-reconcile--over'
+                              : 'sm-sh-reconcile--short'
+                        }`}
+                      >
+                        <div>
+                          <span>
+                            {previewDiff === 0
+                              ? 'Selisih Kas: PAS (Sesuai Sistem)'
+                              : previewDiff > 0
+                                ? 'Selisih Kas: LEBIH'
+                                : 'Selisih Kas: KURANG'}
+                          </span>
+                          <small>
+                            Estimasi {formatIDR(currentShift.expectedCash)} vs Fisik {formatIDR(closingNum)}
+                          </small>
+                        </div>
+                        <strong className="cw-pos-tabular">
+                          {previewDiff > 0 ? `+${formatIDR(previewDiff)}` : formatIDR(previewDiff)}
+                        </strong>
+                      </div>
+
+                      <div className="sm-sh-field">
+                        <label htmlFor="sh-close-notes">Catatan Tutup Shift (opsional)</label>
+                        <input
+                          id="sh-close-notes"
+                          type="text"
+                          className="sm-sh-text-input"
+                          placeholder="mis. Serah terima lancar, uang setor dititip PIC"
+                          value={closeNotes}
+                          onChange={(e) => setCloseNotes(e.target.value)}
+                        />
+                      </div>
+
+                      <button type="submit" className="sm-sh-primary-btn" disabled={busy}>
+                        <IconCheck size={16} />
+                        <span>{busy ? 'Menyimpan Rekap...' : 'Tutup Shift & Simpan Rekap'}</span>
                       </button>
                     </div>
                   </form>
@@ -1941,26 +2226,59 @@ export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embe
               </>
             )}
 
-            <div className="cw-pos-panel-card">
-              <h2 className="cw-pos-panel-card__title">Riwayat Shift Kasir</h2>
-              {history.length === 0 ? (
-                <p className="cw-pos-muted">Belum ada riwayat shift tercatat.</p>
+            <div className="sm-bi-card">
+              <div className="sm-bi-card__head">
+                <div>
+                  <span className="sm-bi-eyebrow">Audit &amp; Rekapitulasi</span>
+                  <h2>Riwayat Shift Kasir ({filteredHistory.length})</h2>
+                </div>
+                {history.length > 0 && (
+                  <div className="sm-bi-tabs" role="group" aria-label="Filter status riwayat shift">
+                    {[
+                      { id: 'all', label: 'Semua' },
+                      { id: 'open', label: 'Aktif' },
+                      { id: 'closed', label: 'Selesai' },
+                    ].map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        className="sm-bi-tab"
+                        aria-pressed={historyStatusFilter === st.id}
+                        onClick={() => setHistoryStatusFilter(st.id)}
+                      >
+                        {st.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {filteredHistory.length === 0 ? (
+                <div className="sm-sh-empty">
+                  <div className="sm-sh-empty__icon" aria-hidden="true">
+                    <IconClock size={20} />
+                  </div>
+                  <strong>Belum ada riwayat shift tercatat</strong>
+                  <p>
+                    Setiap shift yang dibuka dan ditutup akan otomatis tersimpan di sini lengkap dengan total omzet, estimasi laci, dan laporan selisih kas.
+                  </p>
+                </div>
               ) : (
-                <div className="cw-pos-table-wrap">
-                  <table className="cw-pos-table">
+                <div className="sm-bi-top-table-wrap">
+                  <table className="sm-bi-top-table">
                     <thead>
                       <tr>
                         <th scope="col">Shift / Cabang</th>
                         <th scope="col">Kasir</th>
                         <th scope="col">Waktu</th>
-                        <th scope="col">Total Omzet</th>
-                        <th scope="col">Estimasi Kas</th>
-                        <th scope="col">Fisik / Selisih</th>
+                        <th scope="col" className="is-num">Total Omzet</th>
+                        <th scope="col" className="is-num">Estimasi Kas</th>
+                        <th scope="col" className="is-num">Fisik / Selisih</th>
                         <th scope="col">Status</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {history.map((s) => (
+                      {filteredHistory.map((s) => (
                         <tr key={s.id}>
                           <td>
                             <strong>#{s.id}</strong> · {OUTLET_LABELS[s.outletSlug] || s.outletSlug}
@@ -1970,11 +2288,11 @@ export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embe
                             {formatShiftTime(s.openedAt)}
                             {s.closedAt ? ` – ${formatShiftTime(s.closedAt)}` : ''}
                           </td>
-                          <td className="cw-pos-tabular">
+                          <td className="is-num cw-pos-tabular">
                             <strong>{formatIDR(s.totalSales)}</strong>
                           </td>
-                          <td className="cw-pos-tabular">{formatIDR(s.expectedCash)}</td>
-                          <td className="cw-pos-tabular">
+                          <td className="is-num cw-pos-tabular">{formatIDR(s.expectedCash)}</td>
+                          <td className="is-num cw-pos-tabular">
                             {s.status === 'closed' ? (
                               <>
                                 {formatIDR(s.closingCash)}{' '}
