@@ -263,13 +263,36 @@ export function PosInventoryView({ products, onCatalogUpdated, canDeleteExpense,
     }
   };
 
+  const isOwner = Boolean(canDeleteExpense);
+
+  const handleUpdateIngredientCost = async (ing, nextCostRaw) => {
+    const nextCost = Math.max(0, Math.round(Number(String(nextCostRaw || '').replace(/\D/g, '')) || 0));
+    if (nextCost === Number(ing.unit_cost || 0)) return;
+    try {
+      const res = await posApi.updateIngredient(ing.id, { unitCost: nextCost });
+      const syncMsg =
+        res.updatedProductsCount > 0
+          ? ` — HPP ${res.updatedProductsCount} menu otomatis disesuaikan.`
+          : '.';
+      setFeedback(`Harga modal "${ing.name}" diperbarui ke ${formatIDR(nextCost)}/${ing.unit}${syncMsg}`);
+      loadAll();
+      if (res.updatedProductsCount > 0) onCatalogUpdated?.();
+    } catch (err) {
+      setFeedback(err.message);
+    }
+  };
+
   const handleCreateIngredient = async (e) => {
     e.preventDefault();
     try {
-      await posApi.createIngredient(newIng);
+      await posApi.createIngredient({
+        ...newIng,
+        unitCost: isOwner ? Number(String(newIng.unitCost || '').replace(/\D/g, '')) || 0 : undefined,
+      });
       setNewIng({ name: '', category: 'Bahan Baku', unit: 'gram', stockQty: '', minStock: '', unitCost: '' });
       setFeedback('Bahan baku baru berhasil ditambahkan.');
       loadAll();
+      onCatalogUpdated?.();
     } catch (err) {
       setFeedback(err.message);
     }
@@ -370,6 +393,7 @@ export function PosInventoryView({ products, onCatalogUpdated, canDeleteExpense,
                     <th scope="col">Kategori</th>
                     <th scope="col">Stok Saat Ini</th>
                     <th scope="col">Batas Min.</th>
+                    {isOwner && <th scope="col">Harga Modal / Satuan</th>}
                     <th scope="col">Status</th>
                     <th scope="col">Aksi</th>
                   </tr>
@@ -393,6 +417,29 @@ export function PosInventoryView({ products, onCatalogUpdated, canDeleteExpense,
                         <td className="cw-pos-muted cw-pos-tabular">
                           {Number(ing.min_stock).toLocaleString('id-ID')} {ing.unit}
                         </td>
+                        {isOwner && (
+                          <td className="cw-pos-tabular">
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                              <span className="cw-pos-muted" style={{ fontSize: '0.78rem' }}>Rp</span>
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                aria-label={`Harga modal ${ing.name} per ${ing.unit}`}
+                                className="cw-pos-price-input"
+                                style={{ width: 82 }}
+                                defaultValue={String(ing.unit_cost ?? 0)}
+                                key={`cost-${ing.id}-${ing.unit_cost}`}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') e.currentTarget.blur();
+                                }}
+                                onBlur={(e) => handleUpdateIngredientCost(ing, e.target.value)}
+                              />
+                              <span className="cw-pos-muted" style={{ fontSize: '0.76rem' }}>
+                                /{ing.unit}
+                              </span>
+                            </div>
+                          </td>
+                        )}
                         <td>
                           <span
                             className={`cw-pos-status-pill ${isLow ? 'cw-pos-status-pill--new' : 'cw-pos-status-pill--completed'}`}
@@ -505,6 +552,16 @@ export function PosInventoryView({ products, onCatalogUpdated, canDeleteExpense,
                   onChange={(e) => setNewIng({ ...newIng, minStock: e.target.value })}
                   required
                 />
+                {isOwner && (
+                  <input
+                    type="number"
+                    min="0"
+                    className="cw-input"
+                    placeholder="Harga modal / satuan (Rp)"
+                    value={newIng.unitCost}
+                    onChange={(e) => setNewIng({ ...newIng, unitCost: e.target.value })}
+                  />
+                )}
                 <button type="submit" className="cw-btn">
                   <IconPlus size={16} /> Tambah
                 </button>

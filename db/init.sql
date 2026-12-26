@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS product_catalog (
   category_slug TEXT NOT NULL,
   price INTEGER NOT NULL CHECK (price >= 0),
   hpp INTEGER NOT NULL CHECK (hpp >= 0),
+  hpp_mode TEXT NOT NULL DEFAULT 'manual' CHECK (hpp_mode IN ('manual', 'recipe')),
   description TEXT NOT NULL DEFAULT '',
   image_url TEXT NOT NULL DEFAULT '',
   stock_qty INTEGER CHECK (stock_qty IS NULL OR stock_qty >= 0),
@@ -45,6 +46,17 @@ CREATE TABLE IF NOT EXISTS ingredients (
   unit_cost INTEGER NOT NULL DEFAULT 0,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS product_recipes (
+  id SERIAL PRIMARY KEY,
+  product_id INTEGER NOT NULL REFERENCES product_catalog(product_id) ON DELETE CASCADE,
+  ingredient_id INTEGER NOT NULL REFERENCES ingredients(id) ON DELETE CASCADE,
+  qty NUMERIC(12, 3) NOT NULL CHECK (qty > 0),
+  UNIQUE (product_id, ingredient_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_product_recipes_product ON product_recipes(product_id);
+CREATE INDEX IF NOT EXISTS idx_product_recipes_ingredient ON product_recipes(ingredient_id);
 
 CREATE TABLE IF NOT EXISTS stock_movements (
   id SERIAL PRIMARY KEY,

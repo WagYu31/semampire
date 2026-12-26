@@ -132,6 +132,7 @@ export const posApi = {
 
   // Authenticated POS & Backoffice
   getProducts: () => request('/api/products'),
+  getProductRecipe: (id) => request(`/api/products/${id}/recipe`),
   updateProductStock: (id, payload) =>
     request(`/api/products/${id}/stock`, { method: 'PATCH', body: payload }),
   updateProductPricing: (id, payload) =>
@@ -165,6 +166,8 @@ export const posApi = {
 
   getIngredients: () => request('/api/ingredients'),
   createIngredient: (payload) => request('/api/ingredients', { method: 'POST', body: payload }),
+  updateIngredient: (id, payload) =>
+    request(`/api/ingredients/${id}`, { method: 'PATCH', body: payload }),
   adjustIngredient: (id, payload) =>
     request(`/api/ingredients/${id}/adjust`, { method: 'POST', body: payload }),
 

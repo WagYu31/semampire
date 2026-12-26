@@ -65,11 +65,20 @@ const EMPTY_PRODUCT_FORM = {
   categorySlug: 'coffee',
   price: 30000,
   hpp: 12000,
+  hppMode: 'manual',
+  recipe: [],
   stockQty: '',
   isAvailable: true,
   description: '',
   imageUrl: '/images/menu-kopi-susu.jpg',
 };
+
+function getDefaultRecipeQty(unit) {
+  const u = String(unit || '').toLowerCase();
+  if (u === 'pcs' || u === 'buah' || u === 'pack') return '1';
+  if (u === 'ml') return '50';
+  return '15';
+}
 
 function fileToDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -226,9 +235,12 @@ export function AdminPage() {
   });
   const [togglingLoyalty, setTogglingLoyalty] = useState(false);
   const [productsList, setProductsList] = useState([]);
+  const [ingredientsList, setIngredientsList] = useState([]);
   const [inquiries, setInquiries] = useState([]);
   const [orders, setOrders] = useState([]);
   const [tables, setTables] = useState([]);
+  const [recipeLoading, setRecipeLoading] = useState(false);
+  const recipeReqIdRef = useRef(0);
 
   // Filters, QR Meja & modal state
   const [inqFilter, setInqFilter] = useState('all');
@@ -308,6 +320,7 @@ export function AdminPage() {
         });
       }
       setProductsList(Array.isArray(data.products) ? data.products : []);
+      setIngredientsList(Array.isArray(data.ingredients) ? data.ingredients : []);
       setInquiries(Array.isArray(data.inquiries) ? data.inquiries : []);
       setEmailDelivery(data.emailDelivery || { configured: false, provider: null, sender: null });
       setOrders(Array.isArray(ordersRes.orders) ? ordersRes.orders : []);
@@ -482,24 +495,109 @@ export function AdminPage() {
     }
   };
 
+  const ingredientById = useMemo(
+    () => new Map(ingredientsList.map((i) => [Number(i.id), i])),
+    [ingredientsList]
+  );
+
+  const liveRecipeHpp = useMemo(() => {
+    if (!isOwner) return 0;
+    return Math.round(
+      (productForm.recipe || []).reduce((sum, row) => {
+        const ing = ingredientById.get(Number(row.ingredientId));
+        const qty = Number(row.qty) || 0;
+        if (!ing || qty <= 0) return sum;
+        return sum + qty * Number(ing.unit_cost || 0);
+      }, 0)
+    );
+  }, [isOwner, productForm.recipe, ingredientById]);
+
+  const effectiveModalHpp =
+    isOwner && productForm.hppMode === 'recipe' && (productForm.recipe || []).length > 0
+      ? liveRecipeHpp
+      : Number(productForm.hpp) || 0;
+
   const openCreateProduct = () => {
+    recipeReqIdRef.current += 1;
+    setRecipeLoading(false);
     setProductForm(EMPTY_PRODUCT_FORM);
     setProductModalOpen(true);
   };
 
-  const openEditProduct = (p) => {
+  const openEditProduct = async (p) => {
+    const reqId = ++recipeReqIdRef.current;
     setProductForm({
       productId: p.product_id,
       name: p.name || '',
       categorySlug: p.category_slug || 'coffee',
       price: p.price || 0,
       hpp: p.hpp ?? Math.round((p.price || 0) * 0.4),
+      hppMode: p.hpp_mode || 'manual',
+      recipe: [],
       stockQty: p.stock_qty === null || p.stock_qty === undefined ? '' : String(p.stock_qty),
       isAvailable: p.is_available !== false,
       description: p.description || '',
       imageUrl: p.image_url || '/images/menu-kopi-susu.jpg',
     });
     setProductModalOpen(true);
+    setRecipeLoading(true);
+    try {
+      const res = await posApi.getProductRecipe(p.product_id);
+      if (recipeReqIdRef.current !== reqId) return;
+      const rows = (res.items || []).map((it) => ({
+        ingredientId: Number(it.ingredientId),
+        qty: String(it.qty),
+      }));
+      setProductForm((prev) =>
+        prev.productId === p.product_id
+          ? {
+              ...prev,
+              recipe: rows,
+              hppMode: res.hppMode || prev.hppMode,
+            }
+          : prev
+      );
+    } catch {
+      // Keep modal usable even if recipe fetch fails transiently
+    } finally {
+      if (recipeReqIdRef.current === reqId) setRecipeLoading(false);
+    }
+  };
+
+  const handleAddRecipeRow = () => {
+    if (ingredientsList.length === 0) return;
+    const usedIds = new Set((productForm.recipe || []).map((r) => Number(r.ingredientId)));
+    const nextIng = ingredientsList.find((i) => !usedIds.has(Number(i.id))) || ingredientsList[0];
+    setProductForm((f) => {
+      const nextRows = [
+        ...(f.recipe || []),
+        { ingredientId: Number(nextIng.id), qty: getDefaultRecipeQty(nextIng.unit) },
+      ];
+      return {
+        ...f,
+        recipe: nextRows,
+        // Auto-activate recipe HPP on newly created menus when adding the first ingredient
+        hppMode: !f.productId && (f.recipe || []).length === 0 ? 'recipe' : f.hppMode,
+      };
+    });
+  };
+
+  const handleUpdateRecipeRow = (idx, patch) => {
+    setProductForm((f) => ({
+      ...f,
+      recipe: (f.recipe || []).map((r, i) => (i === idx ? { ...r, ...patch } : r)),
+    }));
+  };
+
+  const handleRemoveRecipeRow = (idx) => {
+    setProductForm((f) => {
+      const nextRows = (f.recipe || []).filter((_, i) => i !== idx);
+      return {
+        ...f,
+        recipe: nextRows,
+        hppMode: nextRows.length === 0 ? 'manual' : f.hppMode,
+      };
+    });
   };
 
   const handleSaveProduct = async (e) => {
@@ -507,11 +605,18 @@ export function AdminPage() {
     setSaving(true);
     setErrorMsg('');
     try {
+      const cleanRecipe = (productForm.recipe || [])
+        .map((r) => ({ ingredientId: Number(r.ingredientId), qty: Number(r.qty) }))
+        .filter((r) => Number.isInteger(r.ingredientId) && r.ingredientId > 0 && Number.isFinite(r.qty) && r.qty > 0);
+      const effectiveMode =
+        isOwner && productForm.hppMode === 'recipe' && cleanRecipe.length > 0 ? 'recipe' : 'manual';
       const payload = {
         name: productForm.name.trim(),
         categorySlug: productForm.categorySlug,
         price: Number(productForm.price),
-        hpp: isOwner ? Number(productForm.hpp) : undefined,
+        hpp: isOwner ? (effectiveMode === 'recipe' ? liveRecipeHpp : Number(productForm.hpp)) : undefined,
+        hppMode: isOwner ? effectiveMode : undefined,
+        recipe: cleanRecipe,
         stockQty: productForm.stockQty === '' ? null : Number(productForm.stockQty),
         isAvailable: productForm.isAvailable,
         description: productForm.description.trim(),
@@ -519,7 +624,7 @@ export function AdminPage() {
       };
       if (productForm.productId) {
         await posApi.updateAdminProduct(productForm.productId, payload);
-        showToast(`Menu "${payload.name}" diperbarui.`);
+        showToast(`Menu "${payload.name}" & resep bahan baku diperbarui.`);
       } else {
         await posApi.createAdminProduct(payload);
         showToast(`Menu baru "${payload.name}" ditambahkan.`);
@@ -2233,7 +2338,15 @@ export function AdminPage() {
                           <h3>{p.name}</h3>
                           <p className="sm-adm-menu-card__price">
                             <strong>{formatIDR(p.price)}</strong>
-                            {isOwner && p.hpp !== undefined && <small>HPP {formatIDR(p.hpp)}</small>}
+                            {isOwner && p.hpp !== undefined && (
+                              <small>
+                                HPP {formatIDR(p.hpp)}
+                                {p.hpp_mode === 'recipe' && p.recipe_count > 0 ? ' · Resep' : ''}
+                              </small>
+                            )}
+                            {!isOwner && p.recipe_count > 0 && (
+                              <small>{p.recipe_count} bahan resep</small>
+                            )}
                           </p>
                           {p.description && <p className="sm-adm-menu-card__desc">{p.description}</p>}
                           <div className="sm-adm-menu-card__actions">
@@ -2641,10 +2754,10 @@ export function AdminPage() {
         }}
       />
 
-      {/* Modal Tambah / Edit Menu & Upload Foto */}
+      {/* Modal Tambah / Edit Menu, Foto & Resep Bahan Baku */}
       <dialog
         ref={productDialogRef}
-        className="sm-adm-dialog"
+        className="sm-adm-dialog sm-adm-dialog--menu"
         aria-labelledby="adm-prod-title"
         {...{ closedby: 'any' }}
         onClose={() => setProductModalOpen(false)}
@@ -2652,7 +2765,7 @@ export function AdminPage() {
         <form className="sm-adm-dialog__box" onSubmit={handleSaveProduct}>
           <div className="sm-adm-dialog__head">
             <h1 id="adm-prod-title">
-              {productForm.productId ? 'Edit Menu & Foto' : 'Tambah Menu Baru'}
+              {productForm.productId ? 'Edit Menu, Foto & Resep' : 'Tambah Menu Baru'}
             </h1>
             <button
               type="button"
@@ -2688,7 +2801,7 @@ export function AdminPage() {
                   }}
                 />
               </label>
-              <small>JPG / PNG / WebP maks 5 MB (tersimpan lokal)</small>
+              <small>JPG / PNG / WebP maks 5 MB (tersimpan otomatis)</small>
             </div>
           </div>
 
@@ -2726,18 +2839,178 @@ export function AdminPage() {
               />
             </label>
             {isOwner && (
-              <label className="sm-adm-field">
-                <span>HPP / Modal (Rp)</span>
+              <div className="sm-adm-field">
+                <div className="sm-adm-hpp-head">
+                  <span>HPP / Modal (Rp)</span>
+                  <div className="sm-adm-hpp-mode" role="group" aria-label="Mode hitung HPP">
+                    <button
+                      type="button"
+                      className={productForm.hppMode === 'recipe' ? 'is-active' : ''}
+                      disabled={(productForm.recipe || []).length === 0}
+                      title={
+                        (productForm.recipe || []).length === 0
+                          ? 'Tambahkan bahan baku di resep terlebih dahulu'
+                          : 'Hitung HPP otomatis dari komposisi bahan baku'
+                      }
+                      onClick={() => setProductForm((f) => ({ ...f, hppMode: 'recipe' }))}
+                    >
+                      Auto Resep
+                    </button>
+                    <button
+                      type="button"
+                      className={productForm.hppMode !== 'recipe' ? 'is-active' : ''}
+                      onClick={() =>
+                        setProductForm((f) => ({
+                          ...f,
+                          hppMode: 'manual',
+                          hpp: f.hppMode === 'recipe' ? liveRecipeHpp : f.hpp,
+                        }))
+                      }
+                    >
+                      Manual
+                    </button>
+                  </div>
+                </div>
                 <input
                   type="number"
                   min="0"
-                  step="500"
-                  value={productForm.hpp}
-                  onChange={(e) => setProductForm((f) => ({ ...f, hpp: e.target.value }))}
+                  step="100"
+                  readOnly={productForm.hppMode === 'recipe' && (productForm.recipe || []).length > 0}
+                  value={
+                    productForm.hppMode === 'recipe' && (productForm.recipe || []).length > 0
+                      ? liveRecipeHpp
+                      : productForm.hpp
+                  }
+                  onChange={(e) =>
+                    setProductForm((f) => ({ ...f, hppMode: 'manual', hpp: e.target.value }))
+                  }
                 />
-              </label>
+                {Number(productForm.price) > 0 && (
+                  <small className="sm-adm-hpp-margin">
+                    Est. laba kotor{' '}
+                    <strong>{formatIDR(Math.max(0, Number(productForm.price) - effectiveModalHpp))}</strong>{' '}
+                    ({Math.round(((Number(productForm.price) - effectiveModalHpp) / Number(productForm.price)) * 100)}%)
+                  </small>
+                )}
+              </div>
             )}
           </div>
+
+          {/* Resep / Komposisi Bahan Baku (BOM) */}
+          <fieldset className="sm-adm-recipe-box">
+            <div className="sm-adm-recipe-head">
+              <div>
+                <legend className="sm-adm-recipe-title">Resep &amp; Komposisi Bahan Baku (BOM)</legend>
+                <p className="sm-adm-recipe-sub">
+                  Stok bahan baku otomatis terpotong setiap 1 porsi terjual
+                  {isOwner ? ' · HPP ikut tersinkron otomatis.' : '.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="sm-adm-recipe-add"
+                disabled={ingredientsList.length === 0}
+                onClick={handleAddRecipeRow}
+              >
+                <IconPlus size={14} /> Tambah Bahan
+              </button>
+            </div>
+
+            {recipeLoading ? (
+              <p className="sm-adm-recipe-empty">Memuat resep bahan baku...</p>
+            ) : (productForm.recipe || []).length === 0 ? (
+              <p className="sm-adm-recipe-empty">
+                {ingredientsList.length === 0
+                  ? 'Belum ada daftar bahan baku. Tambahkan bahan di menu Stok Bahan & Porsi terlebih dahulu.'
+                  : 'Belum ada resep khusus untuk menu ini. Klik "+ Tambah Bahan" untuk mengatur takaran per porsi.'}
+              </p>
+            ) : (
+              <div className="sm-adm-recipe-list">
+                {(productForm.recipe || []).map((row, idx) => {
+                  const ing = ingredientById.get(Number(row.ingredientId));
+                  const qtyNum = Number(row.qty) || 0;
+                  const lineCost = isOwner && ing ? Math.round(qtyNum * Number(ing.unit_cost || 0)) : 0;
+                  return (
+                    <div
+                      key={`${row.ingredientId}-${idx}`}
+                      className={`sm-adm-recipe-row${isOwner ? ' sm-adm-recipe-row--owner' : ''}`}
+                    >
+                      <select
+                        aria-label={`Pilih bahan baku baris ${idx + 1}`}
+                        value={row.ingredientId}
+                        onChange={(e) =>
+                          handleUpdateRecipeRow(idx, { ingredientId: Number(e.target.value) })
+                        }
+                      >
+                        {ingredientsList.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.name} ({opt.unit})
+                            {isOwner ? ` · ${formatIDR(opt.unit_cost || 0)}/${opt.unit}` : ''}
+                          </option>
+                        ))}
+                      </select>
+
+                      <div className="sm-adm-recipe-qty">
+                        <input
+                          type="number"
+                          inputMode="decimal"
+                          min="0.1"
+                          step="any"
+                          required
+                          aria-label={`Takaran ${ing?.name || 'bahan'}`}
+                          value={row.qty}
+                          onChange={(e) => handleUpdateRecipeRow(idx, { qty: e.target.value })}
+                        />
+                        <span>{ing?.unit || 'unit'}</span>
+                      </div>
+
+                      {isOwner && (
+                        <span className="sm-adm-recipe-cost cw-pos-tabular">
+                          {formatIDR(lineCost)}
+                        </span>
+                      )}
+
+                      <button
+                        type="button"
+                        className="sm-adm-icon-del"
+                        aria-label={`Hapus bahan ${ing?.name || idx + 1}`}
+                        onClick={() => handleRemoveRecipeRow(idx)}
+                      >
+                        <IconTrash size={14} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {(productForm.recipe || []).length > 0 && (
+              <div className="sm-adm-recipe-foot">
+                <span>{(productForm.recipe || []).length} bahan baku terhubung</span>
+                {isOwner && (
+                  <div className="sm-adm-recipe-foot__sum">
+                    <span>Total HPP Resep:</span>
+                    <strong className="cw-pos-tabular">{formatIDR(liveRecipeHpp)}</strong>
+                    {productForm.hppMode !== 'recipe' && (
+                      <button
+                        type="button"
+                        className="sm-adm-recipe-apply"
+                        onClick={() =>
+                          setProductForm((f) => ({
+                            ...f,
+                            hppMode: 'recipe',
+                            hpp: liveRecipeHpp,
+                          }))
+                        }
+                      >
+                        Pakai HPP Resep
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </fieldset>
 
           <div className="sm-adm-grid-2">
             <label className="sm-adm-field">

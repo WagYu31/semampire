@@ -435,6 +435,107 @@ async function computeShiftSummary(shiftRow) {
   };
 }
 
+function sanitizeIngredientRow(row, includeCost) {
+  if (!row) return row;
+  if (includeCost) return row;
+  const copy = { ...row };
+  delete copy.unit_cost;
+  return copy;
+}
+
+function normalizeRecipeItems(rawRecipe) {
+  if (!Array.isArray(rawRecipe)) return [];
+  const merged = new Map();
+  for (const item of rawRecipe) {
+    const ingredientId = Number(item?.ingredientId ?? item?.ingredient_id);
+    const qty = Number(item?.qty);
+    if (!Number.isInteger(ingredientId) || ingredientId <= 0) continue;
+    if (!Number.isFinite(qty) || qty <= 0) continue;
+    const cleanQty = Math.round(qty * 1000) / 1000;
+    merged.set(ingredientId, (merged.get(ingredientId) || 0) + cleanQty);
+  }
+  return Array.from(merged.entries()).map(([ingredientId, qty]) => ({
+    ingredientId,
+    qty: Math.round(qty * 1000) / 1000,
+  }));
+}
+
+async function attachRecipeSummaries(productsRows, includeHpp) {
+  if (!productsRows || productsRows.length === 0) return productsRows;
+  const ids = productsRows.map((p) => p.product_id);
+  const { rows } = await pool.query(
+    `SELECT r.product_id,
+            COUNT(*)::int AS recipe_count,
+            COALESCE(ROUND(SUM(r.qty * i.unit_cost))::int, 0) AS recipe_hpp
+     FROM product_recipes r
+     JOIN ingredients i ON i.id = r.ingredient_id
+     WHERE r.product_id = ANY($1::int[])
+     GROUP BY r.product_id`,
+    [ids]
+  );
+  const map = new Map(rows.map((r) => [r.product_id, r]));
+  return productsRows.map((p) => {
+    const summary = map.get(p.product_id);
+    const out = {
+      ...p,
+      recipe_count: summary?.recipe_count || 0,
+    };
+    if (includeHpp) {
+      out.recipe_hpp = summary?.recipe_hpp || 0;
+    } else {
+      delete out.hpp;
+      delete out.hpp_mode;
+    }
+    return out;
+  });
+}
+
+async function saveProductRecipeTx(client, productId, recipeItems) {
+  if (recipeItems.length > 0) {
+    const ingIds = recipeItems.map((r) => r.ingredientId);
+    const { rows: foundIngs } = await client.query(
+      'SELECT id, unit_cost FROM ingredients WHERE id = ANY($1::int[])',
+      [ingIds]
+    );
+    if (foundIngs.length !== ingIds.length) {
+      throw Object.assign(new Error('Salah satu bahan baku di resep tidak ditemukan.'), { status: 400 });
+    }
+    const costById = new Map(foundIngs.map((i) => [i.id, Number(i.unit_cost || 0)]));
+    await client.query('DELETE FROM product_recipes WHERE product_id = $1', [productId]);
+    let recipeCost = 0;
+    for (const r of recipeItems) {
+      await client.query(
+        'INSERT INTO product_recipes (product_id, ingredient_id, qty) VALUES ($1, $2, $3)',
+        [productId, r.ingredientId, r.qty]
+      );
+      recipeCost += r.qty * (costById.get(r.ingredientId) || 0);
+    }
+    return { count: recipeItems.length, recipeHpp: Math.round(recipeCost) };
+  }
+  await client.query('DELETE FROM product_recipes WHERE product_id = $1', [productId]);
+  return { count: 0, recipeHpp: 0 };
+}
+
+async function recalcRecipeHppForIngredientTx(client, ingredientId) {
+  const { rows } = await client.query(
+    `UPDATE product_catalog p
+     SET hpp = sub.calc_hpp, updated_at = NOW()
+     FROM (
+       SELECT r.product_id, COALESCE(ROUND(SUM(r.qty * i.unit_cost))::int, 0) AS calc_hpp
+       FROM product_recipes r
+       JOIN ingredients i ON i.id = r.ingredient_id
+       WHERE r.product_id IN (
+         SELECT product_id FROM product_recipes WHERE ingredient_id = $1
+       )
+       GROUP BY r.product_id
+     ) sub
+     WHERE p.product_id = sub.product_id AND p.hpp_mode = 'recipe'
+     RETURNING p.product_id`,
+    [ingredientId]
+  );
+  return rows.length;
+}
+
 async function createOrderTx(
   client,
   {
@@ -510,10 +611,22 @@ async function createOrderTx(
   );
   const catalogById = new Map(catalogRows.map((r) => [r.product_id, r]));
 
+  // Load BOM recipes for ordered products (falls back to heuristic deductions only if a menu has no custom recipe)
+  const { rows: recipeRows } = await client.query(
+    'SELECT product_id, ingredient_id, qty FROM product_recipes WHERE product_id = ANY($1::int[])',
+    [productIds]
+  );
+  const recipesByProduct = new Map();
+  for (const r of recipeRows) {
+    if (!recipesByProduct.has(r.product_id)) recipesByProduct.set(r.product_id, []);
+    recipesByProduct.get(r.product_id).push(r);
+  }
+
   const normalizedItems = [];
   let subtotal = 0;
   let totalHpp = 0;
-  const ingredientTotals = new Map();
+  const ingredientTotalsById = new Map();
+  const ingredientTotalsBySku = new Map();
 
   for (const raw of items) {
     const pid = Number(raw.id);
@@ -551,9 +664,17 @@ async function createOrderTx(
       modifiers: mod.list,
     });
 
-    // Aggregate raw ingredient recipe usage
-    for (const d of getRecipeDeductions(prod.name, prod.category_slug, qty)) {
-      ingredientTotals.set(d.sku, (ingredientTotals.get(d.sku) || 0) + d.amount);
+    // Aggregate raw ingredient recipe usage (DB BOM recipe first, fallback heuristic if unset)
+    const customRecipe = recipesByProduct.get(prod.product_id);
+    if (customRecipe && customRecipe.length > 0) {
+      for (const r of customRecipe) {
+        const amt = Number(r.qty) * qty;
+        ingredientTotalsById.set(r.ingredient_id, (ingredientTotalsById.get(r.ingredient_id) || 0) + amt);
+      }
+    } else {
+      for (const d of getRecipeDeductions(prod.name, prod.category_slug, qty)) {
+        ingredientTotalsBySku.set(d.sku, (ingredientTotalsBySku.get(d.sku) || 0) + d.amount);
+      }
     }
   }
 
@@ -660,16 +781,30 @@ async function createOrderTx(
     }
   }
 
-  // Deduct estimated raw ingredients & record movement
-  for (const [sku, amount] of ingredientTotals.entries()) {
+  // Deduct raw ingredients from BOM recipes (by ID) & fallback SKUs, recording stock movements
+  for (const [ingId, amount] of ingredientTotalsById.entries()) {
+    const cleanAmt = Math.round(amount * 1000) / 1000;
     const { rows: ingRows } = await client.query(
-      'UPDATE ingredients SET stock_qty = GREATEST(0, stock_qty - $1), updated_at = NOW() WHERE sku = $2 RETURNING id',
-      [amount, sku]
+      'UPDATE ingredients SET stock_qty = GREATEST(0, stock_qty - $1), updated_at = NOW() WHERE id = $2 RETURNING id',
+      [cleanAmt, ingId]
     );
     if (ingRows[0]) {
       await client.query(
         'INSERT INTO stock_movements (ingredient_id, type, qty_delta, note, created_by) VALUES ($1, $2, $3, $4, $5)',
-        [ingRows[0].id, 'sale', -amount, `Penjualan ${orderNumber}`, cashierUserId || null]
+        [ingRows[0].id, 'sale', -cleanAmt, `Penjualan ${orderNumber}`, cashierUserId || null]
+      );
+    }
+  }
+  for (const [sku, amount] of ingredientTotalsBySku.entries()) {
+    const cleanAmt = Math.round(amount * 1000) / 1000;
+    const { rows: ingRows } = await client.query(
+      'UPDATE ingredients SET stock_qty = GREATEST(0, stock_qty - $1), updated_at = NOW() WHERE sku = $2 RETURNING id',
+      [cleanAmt, sku]
+    );
+    if (ingRows[0]) {
+      await client.query(
+        'INSERT INTO stock_movements (ingredient_id, type, qty_delta, note, created_by) VALUES ($1, $2, $3, $4, $5)',
+        [ingRows[0].id, 'sale', -cleanAmt, `Penjualan ${orderNumber}`, cashierUserId || null]
       );
     }
   }
@@ -1279,43 +1414,94 @@ export async function handleRequest(req, res) {
     return;
   }
 
-  // Products catalog (includes HPP only for owner)
+  // Products catalog (includes HPP & HPP mode only for owner)
   if (method === 'GET' && pathname === '/api/products') {
     if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
-    const cols =
-      user.role === 'owner'
-        ? 'product_id, slug, name, category_slug, price, hpp, description, image_url, stock_qty, is_available, updated_at'
-        : 'product_id, slug, name, category_slug, price, description, image_url, stock_qty, is_available, updated_at';
+    const isOwner = user.role === 'owner';
+    const cols = isOwner
+      ? 'product_id, slug, name, category_slug, price, hpp, hpp_mode, description, image_url, stock_qty, is_available, updated_at'
+      : 'product_id, slug, name, category_slug, price, description, image_url, stock_qty, is_available, updated_at';
     const { rows } = await pool.query(`SELECT ${cols} FROM product_catalog ORDER BY name ASC`);
-    return sendJson(req, res, 200, { products: rows });
+    const enriched = await attachRecipeSummaries(rows, isOwner);
+    return sendJson(req, res, 200, { products: enriched });
+  }
+
+  // Product BOM recipe detail (Manager sees ingredients & qty; Owner also sees unit_cost & recipeHpp)
+  const recipeDetailMatch = pathname.match(/^\/api\/products\/(\d+)\/recipe$/);
+  if (method === 'GET' && recipeDetailMatch) {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const pid = Number(recipeDetailMatch[1]);
+    const isOwner = user.role === 'owner';
+    const { rows: prodRows } = await pool.query(
+      'SELECT product_id, hpp, hpp_mode FROM product_catalog WHERE product_id = $1',
+      [pid]
+    );
+    if (!prodRows[0]) return sendJson(req, res, 404, { error: 'Menu tidak ditemukan.' });
+    const { rows: items } = await pool.query(
+      `SELECT r.ingredient_id, r.qty, i.sku, i.name, i.unit, i.category, i.unit_cost
+       FROM product_recipes r
+       JOIN ingredients i ON i.id = r.ingredient_id
+       WHERE r.product_id = $1
+       ORDER BY i.category ASC, i.name ASC`,
+      [pid]
+    );
+    const formatted = items.map((r) => {
+      const qty = Number(r.qty);
+      const base = {
+        ingredientId: r.ingredient_id,
+        sku: r.sku,
+        name: r.name,
+        unit: r.unit,
+        category: r.category,
+        qty,
+      };
+      if (isOwner) {
+        const unitCost = Number(r.unit_cost || 0);
+        base.unitCost = unitCost;
+        base.lineCost = Math.round(qty * unitCost);
+      }
+      return base;
+    });
+    const recipeHpp = isOwner
+      ? Math.round(items.reduce((acc, r) => acc + Number(r.qty) * Number(r.unit_cost || 0), 0))
+      : undefined;
+    return sendJson(req, res, 200, {
+      productId: pid,
+      ...(isOwner ? { hppMode: prodRows[0].hpp_mode || 'manual', recipeHpp, hpp: prodRows[0].hpp } : {}),
+      items: formatted,
+    });
   }
 
   // --- ADMIN CMS ROUTES (Manager + Owner Only) ---
   if (method === 'GET' && pathname === '/api/admin/overview') {
     if (!requireRole(user, ['manager', 'owner'], req, res)) return;
-    const [settings, prodRes, inqRes, revRes] = await Promise.all([
+    const isOwner = user.role === 'owner';
+    const [settings, prodRes, inqRes, revRes, ingRes] = await Promise.all([
       loadCmsSettingsMap(),
       pool.query(
-        user.role === 'owner'
-          ? 'SELECT product_id, slug, name, category_slug, price, hpp, description, image_url, stock_qty, is_available, updated_at FROM product_catalog ORDER BY product_id ASC'
+        isOwner
+          ? 'SELECT product_id, slug, name, category_slug, price, hpp, hpp_mode, description, image_url, stock_qty, is_available, updated_at FROM product_catalog ORDER BY product_id ASC'
           : 'SELECT product_id, slug, name, category_slug, price, description, image_url, stock_qty, is_available, updated_at FROM product_catalog ORDER BY product_id ASC'
       ),
       pool.query('SELECT * FROM contact_inquiries ORDER BY created_at DESC LIMIT 100'),
       pool.query(
         "SELECT COUNT(*)::int AS orders_today, COALESCE(SUM(total), 0)::int AS revenue_today FROM orders WHERE payment_paid = TRUE AND status NOT IN ('voided', 'refunded', 'open_bill') AND created_at >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Jakarta') AT TIME ZONE 'Asia/Jakarta'"
       ),
+      pool.query('SELECT * FROM ingredients ORDER BY category ASC, name ASC'),
     ]);
+    const enrichedProducts = await attachRecipeSummaries(prodRes.rows, isOwner);
     return sendJson(req, res, 200, {
       landing: settings.landing,
       outlets: settings.outlets,
       journal: settings.journal,
       features: settings.features,
-      products: prodRes.rows,
+      products: enrichedProducts,
+      ingredients: ingRes.rows.map((i) => sanitizeIngredientRow(i, isOwner)),
       inquiries: inqRes.rows,
       emailDelivery: getMailerStatus(),
       stats: {
         ordersToday: revRes.rows[0]?.orders_today || 0,
-        revenueToday: user.role === 'owner' ? revRes.rows[0]?.revenue_today || 0 : null,
+        revenueToday: isOwner ? revRes.rows[0]?.revenue_today || 0 : null,
         newInquiries: inqRes.rows.filter((i) => i.status === 'new').length,
         activeProducts: prodRes.rows.filter((p) => p.is_available).length,
         totalProducts: prodRes.rows.length,
@@ -1359,16 +1545,13 @@ export async function handleRequest(req, res) {
 
   if (method === 'POST' && pathname === '/api/admin/products') {
     if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const isOwner = user.role === 'owner';
     const body = await readBody(req);
     const name = String(body.name || '').trim().slice(0, 100);
     const categorySlug = ['coffee', 'non-coffee', 'pastry'].includes(body.categorySlug)
       ? body.categorySlug
       : 'coffee';
     const price = Math.max(0, Math.round(Number(body.price) || 0));
-    const hpp =
-      user.role === 'owner' && body.hpp !== undefined && body.hpp !== ''
-        ? Math.max(0, Math.round(Number(body.hpp) || 0))
-        : Math.round(price * 0.4);
     const description = String(body.description || '').trim().slice(0, 400);
     const imageUrl = String(body.imageUrl || '/images/menu-kopi-susu.jpg').trim().slice(0, 300);
     const stockQty =
@@ -1376,73 +1559,173 @@ export async function handleRequest(req, res) {
         ? null
         : Math.max(0, Math.floor(Number(body.stockQty)));
     const isAvailable = body.isAvailable !== false;
+    const hasRecipeField = Array.isArray(body.recipe);
+    const recipeItems = hasRecipeField ? normalizeRecipeItems(body.recipe) : [];
     if (!name || price <= 0) {
       return sendJson(req, res, 400, { error: 'Nama menu dan harga (> 0) wajib diisi.' });
     }
-    const { rows: maxRows } = await pool.query(
-      'SELECT COALESCE(MAX(product_id), 1020)::int AS max_id FROM product_catalog'
-    );
-    const nextId = maxRows[0].max_id + 1;
-    const slug = `${slugifyText(name)}-${nextId}`;
-    const { rows } = await pool.query(
-      `INSERT INTO product_catalog (product_id, slug, name, category_slug, price, hpp, description, image_url, stock_qty, is_available)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-       RETURNING *`,
-      [nextId, slug, name, categorySlug, price, hpp, description, imageUrl, stockQty, isAvailable]
-    );
-    broadcastSse('catalog-updated', { productId: nextId });
-    const createdProduct = { ...rows[0] };
-    if (user.role !== 'owner') delete createdProduct.hpp;
-    return sendJson(req, res, 201, { product: createdProduct });
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: maxRows } = await client.query(
+        'SELECT COALESCE(MAX(product_id), 1020)::int AS max_id FROM product_catalog'
+      );
+      const nextId = maxRows[0].max_id + 1;
+      const slug = `${slugifyText(name)}-${nextId}`;
+      let hpp =
+        isOwner && body.hpp !== undefined && body.hpp !== ''
+          ? Math.max(0, Math.round(Number(body.hpp) || 0))
+          : Math.round(price * 0.4);
+      let hppMode = 'manual';
+
+      await client.query(
+        `INSERT INTO product_catalog (product_id, slug, name, category_slug, price, hpp, hpp_mode, description, image_url, stock_qty, is_available)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+        [nextId, slug, name, categorySlug, price, hpp, hppMode, description, imageUrl, stockQty, isAvailable]
+      );
+
+      let recipeSummary = { count: 0, recipeHpp: 0 };
+      if (recipeItems.length > 0) {
+        recipeSummary = await saveProductRecipeTx(client, nextId, recipeItems);
+        const wantsRecipeHpp = isOwner ? body.hppMode !== 'manual' : true;
+        if (wantsRecipeHpp) {
+          hpp = recipeSummary.recipeHpp;
+          hppMode = 'recipe';
+          await client.query(
+            'UPDATE product_catalog SET hpp = $1, hpp_mode = $2, updated_at = NOW() WHERE product_id = $3',
+            [hpp, hppMode, nextId]
+          );
+        }
+      }
+
+      const { rows } = await client.query('SELECT * FROM product_catalog WHERE product_id = $1', [nextId]);
+      await client.query('COMMIT');
+      broadcastSse('catalog-updated', { productId: nextId });
+      const createdProduct = {
+        ...rows[0],
+        recipe_count: recipeSummary.count,
+        ...(isOwner ? { recipe_hpp: recipeSummary.recipeHpp } : {}),
+      };
+      if (!isOwner) {
+        delete createdProduct.hpp;
+        delete createdProduct.hpp_mode;
+      }
+      return sendJson(req, res, 201, { product: createdProduct });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   const adminProdMatch = pathname.match(/^\/api\/admin\/products\/(\d+)$/);
   if (method === 'PATCH' && adminProdMatch) {
     if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const isOwner = user.role === 'owner';
     const pid = Number(adminProdMatch[1]);
     const body = await readBody(req);
-    const { rows: existingRows } = await pool.query(
-      'SELECT * FROM product_catalog WHERE product_id = $1',
-      [pid]
-    );
-    const cur = existingRows[0];
-    if (!cur) return sendJson(req, res, 404, { error: 'Menu tidak ditemukan.' });
 
-    const name = body.name !== undefined ? String(body.name).trim().slice(0, 100) : cur.name;
-    const categorySlug = ['coffee', 'non-coffee', 'pastry'].includes(body.categorySlug)
-      ? body.categorySlug
-      : cur.category_slug;
-    const price = body.price !== undefined ? Math.max(0, Math.round(Number(body.price) || 0)) : cur.price;
-    const hpp =
-      user.role === 'owner' && body.hpp !== undefined
-        ? Math.max(0, Math.round(Number(body.hpp) || 0))
-        : cur.hpp;
-    const description =
-      body.description !== undefined ? String(body.description).trim().slice(0, 400) : cur.description;
-    const imageUrl =
-      body.imageUrl !== undefined ? String(body.imageUrl).trim().slice(0, 300) : cur.image_url;
-    const stockQty =
-      body.stockQty === undefined
-        ? cur.stock_qty
-        : body.stockQty === null || body.stockQty === ''
-          ? null
-          : Math.max(0, Math.floor(Number(body.stockQty)));
-    const isAvailable = typeof body.isAvailable === 'boolean' ? body.isAvailable : cur.is_available;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: existingRows } = await client.query(
+        'SELECT * FROM product_catalog WHERE product_id = $1 FOR UPDATE',
+        [pid]
+      );
+      const cur = existingRows[0];
+      if (!cur) {
+        await client.query('ROLLBACK');
+        return sendJson(req, res, 404, { error: 'Menu tidak ditemukan.' });
+      }
 
-    if (!name || price <= 0) {
-      return sendJson(req, res, 400, { error: 'Nama menu dan harga (> 0) wajib valid.' });
+      const name = body.name !== undefined ? String(body.name).trim().slice(0, 100) : cur.name;
+      const categorySlug = ['coffee', 'non-coffee', 'pastry'].includes(body.categorySlug)
+        ? body.categorySlug
+        : cur.category_slug;
+      const price = body.price !== undefined ? Math.max(0, Math.round(Number(body.price) || 0)) : cur.price;
+      const description =
+        body.description !== undefined ? String(body.description).trim().slice(0, 400) : cur.description;
+      const imageUrl =
+        body.imageUrl !== undefined ? String(body.imageUrl).trim().slice(0, 300) : cur.image_url;
+      const stockQty =
+        body.stockQty === undefined
+          ? cur.stock_qty
+          : body.stockQty === null || body.stockQty === ''
+            ? null
+            : Math.max(0, Math.floor(Number(body.stockQty)));
+      const isAvailable = typeof body.isAvailable === 'boolean' ? body.isAvailable : cur.is_available;
+
+      if (!name || price <= 0) {
+        await client.query('ROLLBACK');
+        return sendJson(req, res, 400, { error: 'Nama menu dan harga (> 0) wajib valid.' });
+      }
+
+      let recipeSummary = null;
+      if (Array.isArray(body.recipe)) {
+        const recipeItems = normalizeRecipeItems(body.recipe);
+        recipeSummary = await saveProductRecipeTx(client, pid, recipeItems);
+      } else {
+        const { rows: rSum } = await client.query(
+          `SELECT COUNT(*)::int AS cnt, COALESCE(ROUND(SUM(r.qty * i.unit_cost))::int, 0) AS recipe_hpp
+           FROM product_recipes r JOIN ingredients i ON i.id = r.ingredient_id
+           WHERE r.product_id = $1`,
+          [pid]
+        );
+        recipeSummary = { count: rSum[0]?.cnt || 0, recipeHpp: rSum[0]?.recipe_hpp || 0 };
+      }
+
+      let hppMode = cur.hpp_mode || 'manual';
+      let hpp = cur.hpp;
+
+      if (isOwner) {
+        const requestedMode =
+          body.hppMode === 'recipe' || body.hppMode === 'manual' ? body.hppMode : hppMode;
+        if (requestedMode === 'recipe' && recipeSummary.count > 0) {
+          hppMode = 'recipe';
+          hpp = recipeSummary.recipeHpp;
+        } else {
+          hppMode = 'manual';
+          hpp =
+            body.hpp !== undefined && body.hpp !== ''
+              ? Math.max(0, Math.round(Number(body.hpp) || 0))
+              : cur.hpp;
+        }
+      } else if (Array.isArray(body.recipe)) {
+        // Kepala Cafe editing recipe quantities keeps Owner's auto-HPP synchronized without exposing HPP
+        if (hppMode === 'recipe' && recipeSummary.count > 0) {
+          hpp = recipeSummary.recipeHpp;
+        } else if (recipeSummary.count === 0) {
+          hppMode = 'manual';
+        }
+      }
+
+      const { rows } = await client.query(
+        `UPDATE product_catalog
+         SET name = $1, category_slug = $2, price = $3, hpp = $4, hpp_mode = $5, description = $6, image_url = $7, stock_qty = $8, is_available = $9, updated_at = NOW()
+         WHERE product_id = $10
+         RETURNING *`,
+        [name, categorySlug, price, hpp, hppMode, description, imageUrl, stockQty, isAvailable, pid]
+      );
+      await client.query('COMMIT');
+      broadcastSse('catalog-updated', { productId: pid });
+      const updatedProduct = {
+        ...rows[0],
+        recipe_count: recipeSummary.count,
+        ...(isOwner ? { recipe_hpp: recipeSummary.recipeHpp } : {}),
+      };
+      if (!isOwner) {
+        delete updatedProduct.hpp;
+        delete updatedProduct.hpp_mode;
+      }
+      return sendJson(req, res, 200, { product: updatedProduct });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
     }
-    const { rows } = await pool.query(
-      `UPDATE product_catalog
-       SET name = $1, category_slug = $2, price = $3, hpp = $4, description = $5, image_url = $6, stock_qty = $7, is_available = $8, updated_at = NOW()
-       WHERE product_id = $9
-       RETURNING *`,
-      [name, categorySlug, price, hpp, description, imageUrl, stockQty, isAvailable, pid]
-    );
-    broadcastSse('catalog-updated', { productId: pid });
-    const updatedProduct = { ...rows[0] };
-    if (user.role !== 'owner') delete updatedProduct.hpp;
-    return sendJson(req, res, 200, { product: updatedProduct });
   }
 
   if (method === 'DELETE' && adminProdMatch) {
@@ -1616,7 +1899,7 @@ export async function handleRequest(req, res) {
       return sendJson(req, res, 400, { error: 'Harga dan HPP harus berupa angka valid.' });
     }
     const { rows } = await pool.query(
-      'UPDATE product_catalog SET price = $1, hpp = $2, updated_at = NOW() WHERE product_id = $3 RETURNING *',
+      "UPDATE product_catalog SET price = $1, hpp = $2, hpp_mode = CASE WHEN hpp <> $2 THEN 'manual' ELSE hpp_mode END, updated_at = NOW() WHERE product_id = $3 RETURNING *",
       [price, hpp, pid]
     );
     if (!rows[0]) return sendJson(req, res, 404, { error: 'Produk tidak ditemukan.' });
@@ -2014,9 +2297,10 @@ export async function handleRequest(req, res) {
     return sendJson(req, res, 200, { ok: true });
   }
 
-  // --- INGREDIENTS & STOCK MOVEMENTS (Manager + Owner) ---
+  // --- INGREDIENTS & STOCK MOVEMENTS (Manager + Owner; unit_cost Owner ONLY) ---
   if (method === 'GET' && pathname === '/api/ingredients') {
     if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const isOwner = user.role === 'owner';
     const { rows: ingredients } = await pool.query('SELECT * FROM ingredients ORDER BY category ASC, name ASC');
     const { rows: movements } = await pool.query(
       `SELECT m.id, m.type, m.qty_delta, m.note, m.created_at, i.name AS ingredient_name, i.unit, u.display_name AS actor_name
@@ -2026,18 +2310,22 @@ export async function handleRequest(req, res) {
        ORDER BY m.created_at DESC
        LIMIT 40`
     );
-    return sendJson(req, res, 200, { ingredients, movements });
+    return sendJson(req, res, 200, {
+      ingredients: ingredients.map((i) => sanitizeIngredientRow(i, isOwner)),
+      movements,
+    });
   }
 
   if (method === 'POST' && pathname === '/api/ingredients') {
     if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const isOwner = user.role === 'owner';
     const body = await readBody(req);
     const name = String(body.name || '').trim().slice(0, 60);
     const unit = String(body.unit || 'gram').trim().slice(0, 16);
     const category = String(body.category || 'Bahan Baku').trim().slice(0, 30);
     const stockQty = Math.max(0, Number(body.stockQty) || 0);
     const minStock = Math.max(0, Number(body.minStock) || 0);
-    const unitCost = Math.max(0, Math.round(Number(body.unitCost) || 0));
+    const unitCost = isOwner ? Math.max(0, Math.round(Number(body.unitCost) || 0)) : 0;
     if (!name) return sendJson(req, res, 400, { error: 'Nama bahan baku wajib diisi.' });
     const sku = `ING-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
     const { rows } = await pool.query(
@@ -2045,7 +2333,62 @@ export async function handleRequest(req, res) {
        VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
       [sku, name, category, unit, stockQty, minStock, unitCost]
     );
-    return sendJson(req, res, 201, { ingredient: rows[0] });
+    broadcastSse('stock-updated');
+    return sendJson(req, res, 201, { ingredient: sanitizeIngredientRow(rows[0], isOwner) });
+  }
+
+  const ingUpdateMatch = pathname.match(/^\/api\/ingredients\/(\d+)$/);
+  if (method === 'PATCH' && ingUpdateMatch) {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const isOwner = user.role === 'owner';
+    const id = Number(ingUpdateMatch[1]);
+    const body = await readBody(req);
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: existing } = await client.query('SELECT * FROM ingredients WHERE id = $1 FOR UPDATE', [id]);
+      const cur = existing[0];
+      if (!cur) {
+        await client.query('ROLLBACK');
+        return sendJson(req, res, 404, { error: 'Bahan baku tidak ditemukan.' });
+      }
+      const name = body.name !== undefined ? String(body.name).trim().slice(0, 60) : cur.name;
+      const category = body.category !== undefined ? String(body.category).trim().slice(0, 30) : cur.category;
+      const unit = body.unit !== undefined ? String(body.unit).trim().slice(0, 16) : cur.unit;
+      const minStock = body.minStock !== undefined ? Math.max(0, Number(body.minStock) || 0) : Number(cur.min_stock);
+      const unitCost =
+        isOwner && body.unitCost !== undefined
+          ? Math.max(0, Math.round(Number(body.unitCost) || 0))
+          : Number(cur.unit_cost || 0);
+      if (!name || !unit) {
+        await client.query('ROLLBACK');
+        return sendJson(req, res, 400, { error: 'Nama bahan dan satuan wajib diisi.' });
+      }
+      const { rows } = await client.query(
+        `UPDATE ingredients
+         SET name = $1, category = $2, unit = $3, min_stock = $4, unit_cost = $5, updated_at = NOW()
+         WHERE id = $6
+         RETURNING *`,
+        [name, category, unit, minStock, unitCost, id]
+      );
+      let updatedProductsCount = 0;
+      if (isOwner && unitCost !== Number(cur.unit_cost || 0)) {
+        updatedProductsCount = await recalcRecipeHppForIngredientTx(client, id);
+      }
+      await client.query('COMMIT');
+      broadcastSse('stock-updated');
+      if (updatedProductsCount > 0) broadcastSse('catalog-updated');
+      return sendJson(req, res, 200, {
+        ingredient: sanitizeIngredientRow(rows[0], isOwner),
+        updatedProductsCount,
+      });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   const ingAdjustMatch = pathname.match(/^\/api\/ingredients\/(\d+)\/adjust$/);
@@ -2075,7 +2418,7 @@ export async function handleRequest(req, res) {
       );
       await client.query('COMMIT');
       broadcastSse('stock-updated');
-      return sendJson(req, res, 200, { ingredient: rows[0] });
+      return sendJson(req, res, 200, { ingredient: sanitizeIngredientRow(rows[0], user.role === 'owner') });
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;

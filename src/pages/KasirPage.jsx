@@ -589,6 +589,8 @@ export function KasirPage() {
               defaultPrice: base ? getDefaultPrice(base) : db.price,
               price: db.price,
               hpp: db.hpp ?? 0,
+              hppMode: db.hpp_mode || 'manual',
+              recipeCount: db.recipe_count || 0,
               stockQty,
               isAvailable: db.is_available && (stockQty === null || stockQty > 0),
             };
@@ -2329,6 +2331,13 @@ export function KasirPage() {
                               }
                             }}
                           />
+                          {p.recipeCount > 0 && (
+                            <div className="cw-pos-muted" style={{ fontSize: '0.72rem', marginTop: 3 }}>
+                              {p.hppMode === 'recipe'
+                                ? `Auto Resep (${p.recipeCount} bahan)`
+                                : `Manual (${p.recipeCount} bahan)`}
+                            </div>
+                          )}
                         </td>
                         <td className="cw-pos-tabular">
                           <strong>{formatIDR(margin)}</strong>{' '}

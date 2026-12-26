@@ -1663,6 +1663,244 @@
   border-block-start: 1px solid rgba(17, 17, 20, 0.08);
 }
 
+.sm-adm-dialog--menu {
+  max-inline-size: min(700px, calc(100dvw - 24px));
+}
+
+.sm-adm-hpp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sm-adm-hpp-mode {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: #f3f0ea;
+  border: 1px solid rgba(17, 17, 20, 0.08);
+}
+
+.sm-adm-hpp-mode button {
+  border: 0;
+  background: transparent;
+  color: #6b6761;
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.sm-adm-hpp-mode button.is-active {
+  background: #111114;
+  color: #ffffff;
+}
+
+.sm-adm-hpp-mode button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.sm-adm-field input[readonly] {
+  background: #f7f4ee;
+  color: #111114;
+  font-weight: 700;
+  border-color: rgba(255, 85, 0, 0.28);
+}
+
+.sm-adm-hpp-margin {
+  font-size: 0.75rem;
+  color: #5b5751;
+}
+
+.sm-adm-hpp-margin strong {
+  color: #157f4b;
+}
+
+/* BOM / Resep Bahan Baku Editor inside Menu Modal */
+.sm-adm-recipe-box {
+  margin: 0;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid rgba(17, 17, 20, 0.1);
+  background: #faf8f4;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sm-adm-recipe-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sm-adm-recipe-title {
+  padding: 0;
+  font-family: var(--sm-font-display);
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--cw-navy);
+}
+
+.sm-adm-recipe-sub {
+  margin: 3px 0 0;
+  font-size: 0.76rem;
+  color: #6b6761;
+}
+
+.sm-adm-recipe-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 85, 0, 0.35);
+  background: #fff4ee;
+  color: #c84200;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sm-adm-recipe-add:hover:not(:disabled) {
+  background: #ff5500;
+  border-color: #ff5500;
+  color: #ffffff;
+}
+
+.sm-adm-recipe-add:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sm-adm-recipe-empty {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px dashed rgba(17, 17, 20, 0.16);
+  background: #ffffff;
+  font-size: 0.8rem;
+  color: #6b6761;
+  text-align: center;
+}
+
+.sm-adm-recipe-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sm-adm-recipe-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 128px 34px;
+  gap: 8px;
+  align-items: center;
+}
+
+.sm-adm-recipe-row--owner {
+  grid-template-columns: minmax(0, 1fr) 120px 88px 34px;
+}
+
+.sm-adm-recipe-row select,
+.sm-adm-recipe-qty input {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(17, 17, 20, 0.14);
+  background: #ffffff;
+  color: var(--cw-navy);
+  font-size: 0.82rem;
+}
+
+.sm-adm-recipe-qty {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.sm-adm-recipe-qty input {
+  padding-inline-end: 42px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sm-adm-recipe-qty span {
+  position: absolute;
+  inset-inline-end: 9px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #77726b;
+  pointer-events: none;
+}
+
+.sm-adm-recipe-cost {
+  text-align: right;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #111114;
+  white-space: nowrap;
+}
+
+.sm-adm-recipe-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-block-start: 10px;
+  border-block-start: 1px solid rgba(17, 17, 20, 0.08);
+  font-size: 0.8rem;
+  color: #5b5751;
+}
+
+.sm-adm-recipe-foot__sum {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sm-adm-recipe-foot__sum strong {
+  font-size: 0.9rem;
+  color: #111114;
+}
+
+.sm-adm-recipe-apply {
+  border: 0;
+  background: #111114;
+  color: #ffffff;
+  font-size: 0.74rem;
+  font-weight: 700;
+  padding: 5px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.sm-adm-recipe-apply:hover {
+  background: #ff5500;
+}
+
+@media (max-width: 600px) {
+  .sm-adm-recipe-row,
+  .sm-adm-recipe-row--owner {
+    grid-template-columns: minmax(0, 1fr) 104px 34px;
+  }
+
+  .sm-adm-recipe-cost {
+    grid-column: 1 / -1;
+    text-align: left;
+    font-size: 0.76rem;
+    color: #5b5751;
+    margin-block-start: -4px;
+  }
+}
+
 /* Inbox CRM Email Reply Composer Dialog */
 .sm-adm-reply-dialog {
   max-inline-size: min(620px, calc(100dvw - 24px));

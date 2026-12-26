@@ -145,8 +145,8 @@ export function getRecipeDeductions(productName, categorySlug, qty) {
   if (n.includes('butterscotch') || n.includes('mont blanc') || n.includes('refreshment') || n.includes('butterfly')) {
     items.push({ sku: 'ING-SYRUP', amount: 20 * qty });
   }
-  if (n.includes('banana cake') || n.includes('donat') || n.includes('terjangkau 1') || n.includes('terjangkau 2') || n.includes('mampire')) {
-    items.push({ sku: 'ING-TOPPING', amount: 1 * qty });
+  if (n.includes('terjangkau 1') || n.includes('terjangkau 2') || n.includes('mampire')) {
+    items.push({ sku: 'ING-TOPPING', amount: 15 * qty });
   }
 
   return items;
@@ -233,13 +233,18 @@ export function ensureSchemaReady() {
           SELECT
             to_regclass('public.uploaded_assets') IS NOT NULL AS has_assets,
             to_regclass('public.customers') IS NOT NULL AS has_customers,
+            to_regclass('public.product_recipes') IS NOT NULL AS has_recipes,
             EXISTS (
               SELECT 1 FROM information_schema.columns
               WHERE table_schema = 'public' AND table_name = 'orders' AND column_name = 'idempotency_key'
-            ) AS has_idem
+            ) AS has_idem,
+            EXISTS (
+              SELECT 1 FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name = 'product_catalog' AND column_name = 'hpp_mode'
+            ) AS has_hpp_mode
         `);
         const r = rows[0];
-        if (r?.has_assets && r?.has_customers && r?.has_idem) {
+        if (r?.has_assets && r?.has_customers && r?.has_recipes && r?.has_idem && r?.has_hpp_mode) {
           const { rows: counts } = await pool.query(
             'SELECT (SELECT COUNT(*)::int FROM users) AS u, (SELECT COUNT(*)::int FROM product_catalog) AS p'
           );
@@ -264,6 +269,11 @@ export async function ensureSchemaAndSeed() {
   await pool.query("ALTER TABLE product_catalog ADD COLUMN IF NOT EXISTS slug TEXT NOT NULL DEFAULT ''");
   await pool.query("ALTER TABLE product_catalog ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT ''");
   await pool.query("ALTER TABLE product_catalog ADD COLUMN IF NOT EXISTS image_url TEXT NOT NULL DEFAULT ''");
+  await pool.query("ALTER TABLE product_catalog ADD COLUMN IF NOT EXISTS hpp_mode TEXT NOT NULL DEFAULT 'manual'");
+  await pool.query('ALTER TABLE product_catalog DROP CONSTRAINT IF EXISTS product_catalog_hpp_mode_check');
+  await pool.query(
+    "ALTER TABLE product_catalog ADD CONSTRAINT product_catalog_hpp_mode_check CHECK (hpp_mode IN ('manual', 'recipe'))"
+  );
 
   await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS outlet_slug TEXT NOT NULL DEFAULT 'blok-m'");
   await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS shift_id INTEGER REFERENCES shifts(id) ON DELETE SET NULL');
@@ -411,6 +421,40 @@ export async function ensureSchemaAndSeed() {
          ON CONFLICT (sku) DO NOTHING`,
         [ing.sku, ing.name, ing.category, ing.unit, ing.stock_qty, ing.min_stock, ing.unit_cost]
       );
+    }
+  }
+
+  // 6. Seed default drink BOM recipes (once when product_recipes is empty) so Auto-HPP & stock deduction work out of the box
+  const { rows: recipeCountRows } = await pool.query('SELECT COUNT(*)::int AS cnt FROM product_recipes');
+  if (recipeCountRows[0].cnt === 0) {
+    const [{ rows: allIngs }, { rows: allProds }] = await Promise.all([
+      pool.query('SELECT id, sku, unit_cost FROM ingredients'),
+      pool.query('SELECT product_id, name, category_slug FROM product_catalog'),
+    ]);
+    const ingBySku = new Map(allIngs.map((i) => [i.sku, i]));
+    for (const prod of allProds) {
+      const items = getRecipeDeductions(prod.name, prod.category_slug, 1);
+      if (items.length === 0) continue;
+      let recipeCost = 0;
+      let inserted = 0;
+      for (const d of items) {
+        const ing = ingBySku.get(d.sku);
+        if (!ing || d.amount <= 0) continue;
+        await pool.query(
+          `INSERT INTO product_recipes (product_id, ingredient_id, qty)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (product_id, ingredient_id) DO NOTHING`,
+          [prod.product_id, ing.id, d.amount]
+        );
+        recipeCost += d.amount * Number(ing.unit_cost || 0);
+        inserted += 1;
+      }
+      if (inserted > 0 && recipeCost >= 3000) {
+        await pool.query(
+          "UPDATE product_catalog SET hpp = $1, hpp_mode = 'recipe', updated_at = NOW() WHERE product_id = $2",
+          [Math.round(recipeCost), prod.product_id]
+        );
+      }
     }
   }
 }
