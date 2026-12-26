@@ -1701,14 +1701,11 @@ export async function handleRequest(req, res) {
       cur.total,
       cur.source
     );
-    let shiftId = cur.shift_id;
-    if (!shiftId) {
-      const { rows: sRows } = await pool.query(
-        "SELECT id FROM shifts WHERE outlet_slug = $1 AND status = 'open' ORDER BY opened_at DESC LIMIT 1",
-        [cur.outlet_slug || 'blok-m']
-      );
-      shiftId = sRows[0]?.id || null;
-    }
+    const { rows: sRows } = await pool.query(
+      "SELECT id FROM shifts WHERE outlet_slug = $1 AND status = 'open' ORDER BY opened_at DESC LIMIT 1",
+      [cur.outlet_slug || 'blok-m']
+    );
+    const activeShiftId = sRows[0]?.id || cur.shift_id || null;
     const { rows: updated } = await pool.query(
       `UPDATE orders
        SET status = 'completed',
@@ -1716,11 +1713,11 @@ export async function handleRequest(req, res) {
            payment_label = $2,
            payment_paid = TRUE,
            payment_meta = $3::jsonb,
-           shift_id = COALESCE(shift_id, $4),
+           shift_id = COALESCE($4, shift_id),
            updated_at = NOW()
        WHERE id = $5
        RETURNING *`,
-      [payMethod, payLabel, JSON.stringify(payMeta), shiftId, orderId]
+      [payMethod, payLabel, JSON.stringify(payMeta), activeShiftId, orderId]
     );
     const { rows: iRows } = await pool.query(
       'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id ASC',
@@ -1953,9 +1950,20 @@ export async function handleRequest(req, res) {
     );
     if (!found[0]) return sendJson(req, res, 404, { error: 'Pesanan tidak ditemukan.' });
     if (!requireBranchMatch(user, found[0].outlet_slug || 'blok-m', req, res)) return;
+    const { rows: activeShiftRows } = await pool.query(
+      "SELECT id FROM shifts WHERE outlet_slug = $1 AND status = 'open' ORDER BY opened_at DESC LIMIT 1",
+      [found[0].outlet_slug || 'blok-m']
+    );
+    const activeShiftId = activeShiftRows[0]?.id || null;
     await pool.query(
-      "UPDATE orders SET payment_paid = TRUE, payment_label = 'Tunai (Lunas di Kasir)', updated_at = NOW() WHERE id = $1",
-      [orderId]
+      `UPDATE orders
+       SET payment_paid = TRUE,
+           payment_method = 'cash',
+           payment_label = 'Tunai (Lunas di Kasir)',
+           shift_id = COALESCE($2, shift_id),
+           updated_at = NOW()
+       WHERE id = $1`,
+      [orderId, activeShiftId]
     );
     if (!found[0].payment_paid && found[0].customer_id && Number(found[0].total) > 0) {
       const flags = await getFeatureFlags(pool);

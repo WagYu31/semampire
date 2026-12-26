@@ -1656,6 +1656,21 @@ export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embe
     loadShifts();
   }, [loadShifts]);
 
+  // Auto-refresh cash drawer numbers live when transactions settle or shift updates across tabs
+  useEffect(() => {
+    const onFocus = () => loadShifts();
+    window.addEventListener('focus', onFocus);
+    const closeStream = posApi.openEventStream?.((evt) => {
+      if (['orders-updated', 'order-status-updated', 'shift-updated'].includes(evt?.type)) {
+        loadShifts();
+      }
+    });
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      closeStream?.();
+    };
+  }, [loadShifts]);
+
   const handleOpenShift = async (e) => {
     e.preventDefault();
     if (busy) return;
