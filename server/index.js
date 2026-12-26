@@ -2395,7 +2395,26 @@ export async function handleRequest(req, res) {
       for (const b of timeMap.values()) b.netProfit = b.grossProfit - b.expenses;
     } else {
       const daysBack = range === '7d' ? 7 : range === '30d' ? 30 : range === '90d' ? 90 : 0;
-      if (daysBack > 0) {
+      if (useCustomRange && startDate && endDate) {
+        const startMs = Date.parse(`${startDate}T00:00:00Z`);
+        const endMs = Date.parse(`${endDate}T00:00:00Z`);
+        const spanDays = Math.floor((endMs - startMs) / 86400000) + 1;
+        if (Number.isFinite(spanDays) && spanDays >= 1 && spanDays <= 92) {
+          for (let i = 0; i < spanDays; i += 1) {
+            const key = new Date(startMs + i * 86400000).toISOString().slice(0, 10);
+            timeMap.set(key, {
+              key,
+              label: shortDayLabel(key),
+              netSales: 0,
+              totalHpp: 0,
+              grossProfit: 0,
+              expenses: 0,
+              netProfit: 0,
+              orders: 0,
+            });
+          }
+        }
+      } else if (daysBack > 0) {
         const nowJkt = new Date(Date.now() + 7 * 3600 * 1000);
         for (let i = daysBack - 1; i >= 0; i -= 1) {
           const d = new Date(nowJkt.getTime() - i * 86400000);

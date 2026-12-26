@@ -3352,27 +3352,68 @@
 
 .sm-bi-date-range {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  padding: 3px 8px;
+  gap: 8px;
+}
+
+.sm-bi-date-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
   border-radius: 10px;
-  background: #faf9f6;
-  border: 1px solid rgba(17, 17, 20, 0.12);
-  font-size: 0.75rem;
+  background: #ffffff;
+  border: 1px solid rgba(17, 17, 20, 0.14);
+  cursor: pointer;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.sm-bi-date-field:hover {
+  border-color: rgba(17, 17, 20, 0.34);
+}
+
+.sm-bi-date-field:focus-within {
+  border-color: var(--cw-orange);
+  box-shadow: 0 0 0 3px rgba(234, 88, 12, 0.14);
+}
+
+.sm-bi-date-field span {
+  font-size: 0.68rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
   color: #71717a;
 }
 
-.sm-bi-date-range input {
+.sm-bi-date-field input {
   border: 0;
   background: transparent;
-  font-size: 0.78rem;
-  font-weight: 700;
   color: #111114;
-  padding: 4px 2px;
+  color-scheme: light;
+  font-size: 0.8rem;
+  font-weight: 700;
+  padding: 3px 0;
+  cursor: pointer;
 }
 
-.sm-bi-date-range input:focus {
+.sm-bi-date-field input::-webkit-calendar-picker-indicator {
+  cursor: pointer;
+  opacity: 0.78;
+}
+
+.sm-bi-date-field input::-webkit-calendar-picker-indicator:hover {
+  opacity: 1;
+}
+
+.sm-bi-date-field input:focus {
   outline: none;
+}
+
+.sm-bi-date-sep {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #71717a;
 }
 
 .sm-bi-select-pill {
@@ -4253,6 +4294,7 @@
   min-height: 40px;
   border-radius: 10px;
   font-size: 0.84rem;
+  color-scheme: light;
 }
 
 .sm-bi-expense-submit {

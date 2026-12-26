@@ -972,22 +972,40 @@ export function PosProfitView({ embedded = false }) {
 
             {range === 'custom' && (
               <div className="sm-bi-date-range">
-                <input
-                  type="date"
-                  aria-label="Tanggal mulai"
-                  value={startDate}
-                  max={endDate || todayIso}
-                  onChange={(e) => setStartDate(e.target.value)}
-                />
-                <span>s/d</span>
-                <input
-                  type="date"
-                  aria-label="Tanggal akhir"
-                  value={endDate}
-                  min={startDate}
-                  max={todayIso}
-                  onChange={(e) => setEndDate(e.target.value)}
-                />
+                <label className="sm-bi-date-field">
+                  <span>Dari</span>
+                  <input
+                    type="date"
+                    aria-label="Tanggal mulai"
+                    value={startDate}
+                    onClick={(e) => {
+                      try {
+                        e.currentTarget.showPicker?.();
+                      } catch {
+                        // ignore on browsers without showPicker
+                      }
+                    }}
+                    onChange={(e) => setStartDate(e.target.value)}
+                  />
+                </label>
+                <span className="sm-bi-date-sep">→</span>
+                <label className="sm-bi-date-field">
+                  <span>Sampai</span>
+                  <input
+                    type="date"
+                    aria-label="Tanggal akhir"
+                    value={endDate}
+                    min={startDate || undefined}
+                    onClick={(e) => {
+                      try {
+                        e.currentTarget.showPicker?.();
+                      } catch {
+                        // ignore on browsers without showPicker
+                      }
+                    }}
+                    onChange={(e) => setEndDate(e.target.value)}
+                  />
+                </label>
               </div>
             )}
           </div>
