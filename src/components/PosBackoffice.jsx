@@ -13,7 +13,7 @@ import { PwaInstallButton } from './PwaInstallButton';
 import { buildDemoBiReport, PowerBiDashboardSection } from './PosAnalyticsCharts';
 import { siteConfig } from '../data/site';
 import { downloadCsv, OUTLET_LABELS, OUTLETS } from '../utils/modifiers';
-import { formatIDR } from '../utils/pos';
+import { CATEGORY_LABELS, formatIDR } from '../utils/pos';
 import { posApi } from '../utils/posApi';
 
 export const ROLE_LABELS = {
@@ -736,8 +736,22 @@ export function PosInventoryView({ products, onCatalogUpdated, canDeleteExpense,
 }
 
 export function PosProfitView({ embedded = false }) {
+  const todayIso = useMemo(() => new Date().toISOString().slice(0, 10), []);
+  const weekAgoIso = useMemo(
+    () => new Date(Date.now() - 6 * 86400000).toISOString().slice(0, 10),
+    []
+  );
+
   const [range, setRange] = useState('7d');
+  const [startDate, setStartDate] = useState(weekAgoIso);
+  const [endDate, setEndDate] = useState(todayIso);
   const [outlet, setOutlet] = useState('all');
+  const [paymentFilter, setPaymentFilter] = useState('all');
+  const [sourceFilter, setSourceFilter] = useState('all');
+  const [orderTypeFilter, setOrderTypeFilter] = useState('all');
+  const [categoryFilter, setCategoryFilter] = useState('all');
+  const [menuSort, setMenuSort] = useState('profit'); // 'profit' | 'revenue' | 'qty'
+  const [menuSearch, setMenuSearch] = useState('');
   const [demoMode, setDemoMode] = useState(false);
   const [report, setReport] = useState(null);
   const [expenses, setExpenses] = useState([]);
@@ -746,15 +760,49 @@ export function PosProfitView({ embedded = false }) {
     category: 'Listrik & Air',
     description: '',
     amount: '',
-    expenseDate: new Date().toISOString().slice(0, 10),
+    expenseDate: todayIso,
   });
   const [loading, setLoading] = useState(true);
+  const expenseFormRef = useRef(null);
+
+  const extraFilters = useMemo(
+    () => ({
+      startDate: range === 'custom' ? startDate : '',
+      endDate: range === 'custom' ? endDate : '',
+      payment: paymentFilter,
+      source: sourceFilter,
+      orderType: orderTypeFilter,
+      category: categoryFilter,
+    }),
+    [range, startDate, endDate, paymentFilter, sourceFilter, orderTypeFilter, categoryFilter]
+  );
+
+  const activeFilterCount = useMemo(() => {
+    let n = 0;
+    if (outlet !== 'all') n += 1;
+    if (range === 'custom') n += 1;
+    if (paymentFilter !== 'all') n += 1;
+    if (sourceFilter !== 'all') n += 1;
+    if (orderTypeFilter !== 'all') n += 1;
+    if (categoryFilter !== 'all') n += 1;
+    return n;
+  }, [outlet, range, paymentFilter, sourceFilter, orderTypeFilter, categoryFilter]);
+
+  const handleResetFilters = () => {
+    setOutlet('all');
+    setRange('7d');
+    setPaymentFilter('all');
+    setSourceFilter('all');
+    setOrderTypeFilter('all');
+    setCategoryFilter('all');
+    setMenuSearch('');
+  };
 
   const loadReport = useCallback(async () => {
     setLoading(true);
     try {
       const [rep, exp] = await Promise.all([
-        posApi.getProfitReport(range, outlet),
+        posApi.getProfitReport(range, outlet, extraFilters),
         posApi.getExpenses(outlet),
       ]);
       setReport(rep);
@@ -762,16 +810,43 @@ export function PosProfitView({ embedded = false }) {
     } finally {
       setLoading(false);
     }
-  }, [range, outlet]);
+  }, [range, outlet, extraFilters]);
 
   useEffect(() => {
     loadReport();
   }, [loadReport]);
 
   const activeReport = useMemo(
-    () => (demoMode ? buildDemoBiReport(range, outlet) : report),
-    [demoMode, range, outlet, report]
+    () => (demoMode ? buildDemoBiReport(range, outlet, extraFilters) : report),
+    [demoMode, range, outlet, extraFilters, report]
   );
+
+  const sortedTopMenus = useMemo(() => {
+    const list = [...(activeReport?.topMenus || [])];
+    const q = menuSearch.trim().toLowerCase();
+    const filtered = q ? list.filter((m) => String(m.name || '').toLowerCase().includes(q)) : list;
+    filtered.sort((a, b) => {
+      if (menuSort === 'revenue') return (b.revenue || 0) - (a.revenue || 0);
+      if (menuSort === 'qty') return (b.qtySold || 0) - (a.qtySold || 0);
+      return (b.grossProfit || 0) - (a.grossProfit || 0);
+    });
+    return filtered;
+  }, [activeReport, menuSearch, menuSort]);
+
+  const maxTopMenuMetric = useMemo(
+    () =>
+      Math.max(
+        1,
+        ...sortedTopMenus.map((m) =>
+          menuSort === 'revenue' ? m.revenue : menuSort === 'qty' ? m.qtySold : m.grossProfit
+        )
+      ),
+    [sortedTopMenus, menuSort]
+  );
+
+  const handleJumpAddExpense = () => {
+    expenseFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
 
   const handleAddExpense = async (e) => {
     e.preventDefault();
@@ -788,9 +863,13 @@ export function PosProfitView({ embedded = false }) {
   const handleExportProfitCsv = () => {
     if (!activeReport) return;
     const rows = [
-      ['Periode', range],
+      ['Periode', range === 'custom' ? `${startDate} s/d ${endDate}` : range],
       ['Sumber Data', demoMode ? 'Preview Simulasi BI' : 'Database Live PostgreSQL'],
       ['Outlet', outlet === 'all' ? 'Semua Cabang' : OUTLET_LABELS[outlet] || outlet],
+      ['Filter Pembayaran', paymentFilter],
+      ['Filter Channel', sourceFilter],
+      ['Filter Layanan', orderTypeFilter],
+      ['Filter Kategori', categoryFilter],
       ['Transaksi Lunas', activeReport.paidOrders],
       ['Void / Refund', `${activeReport.voidCount} (${activeReport.voidAmount})`],
       ['Omzet Kotor (Rp)', activeReport.grossSales],
@@ -816,64 +895,28 @@ export function PosProfitView({ embedded = false }) {
   return (
     <Wrapper className={`cw-pos-subpage${embedded ? ' cw-pos-subpage--embedded' : ''}`}>
       <div className="cw-pos-subpage__inner">
-        <div className="cw-pos-subpage__head">
+        <div className="sm-bi-header">
           <div>
-            {embedded && <p className="sm-adm-eyebrow">Semampire Executive BI · Power BI Analytics</p>}
-            <h1>Dashboard Penjualan, Laba &amp; Rugi (Owner)</h1>
+            {embedded && <p className="sm-adm-eyebrow">Semampire Executive BI · Analytics Bento</p>}
+            <h1>Dashboard Penjualan, Laba &amp; Rugi</h1>
             <p>
-              Grafik interaktif omzet, keuntungan vs kerugian harian, waterfall P&amp;L, jam ramai, dan perbandingan Blok M vs Wisma Subud.
+              Analitik interaktif omzet, laba/rugi bersih, waterfall P&amp;L, jam ramai, serta performa Blok M &amp; Wisma Subud.
             </p>
           </div>
 
-          <div className="cw-pos-head-actions">
-            <div className="cw-pos-history-filters" role="group" aria-label="Filter outlet">
-              {[
-                { id: 'all', label: 'Semua Cabang' },
-                ...OUTLETS.map((o) => ({ id: o.slug, label: o.short })),
-              ].map((o) => (
-                <button
-                  key={o.id}
-                  type="button"
-                  className="cw-pos-cat-btn"
-                  aria-pressed={outlet === o.id}
-                  onClick={() => setOutlet(o.id)}
-                >
-                  {o.label}
-                </button>
-              ))}
-            </div>
-
-            <div className="cw-pos-history-filters" role="group" aria-label="Rentang waktu laporan">
-              {[
-                { id: 'today', label: 'Hari Ini' },
-                { id: '7d', label: '7 Hari' },
-                { id: '30d', label: '30 Hari' },
-                { id: 'all', label: 'Semua' },
-              ].map((r) => (
-                <button
-                  key={r.id}
-                  type="button"
-                  className="cw-pos-cat-btn"
-                  aria-pressed={range === r.id}
-                  onClick={() => setRange(r.id)}
-                >
-                  {r.label}
-                </button>
-              ))}
-            </div>
-
+          <div className="sm-bi-header__actions">
             <button
               type="button"
               className={`cw-pos-table-btn${demoMode ? ' sm-bi-demo-active' : ''}`}
               aria-pressed={demoMode}
               onClick={() => setDemoMode((v) => !v)}
             >
-              {demoMode ? 'Mode Simulasi Aktif · Kembali ke Data Live' : 'Preview Simulasi BI'}
+              {demoMode ? 'Simulasi Aktif · Kembali Live' : 'Preview Simulasi BI'}
             </button>
 
             <button
               type="button"
-              className="cw-pos-table-btn"
+              className="sm-bi-export-btn"
               disabled={!activeReport}
               onClick={handleExportProfitCsv}
             >
@@ -882,10 +925,129 @@ export function PosProfitView({ embedded = false }) {
           </div>
         </div>
 
+        {/* 21st.dev 2-Tier Executive Filter Dock */}
+        <section className="sm-bi-filter-dock" aria-label="Filter Analitik Bisnis">
+          <div className="sm-bi-filter-row">
+            <div className="sm-bi-filter-group">
+              <span className="sm-bi-filter-label">Cabang</span>
+              <div className="sm-bi-seg" role="group" aria-label="Filter cabang">
+                {[
+                  { id: 'all', label: 'Semua' },
+                  ...OUTLETS.map((o) => ({ id: o.slug, label: o.short })),
+                ].map((o) => (
+                  <button
+                    key={o.id}
+                    type="button"
+                    aria-pressed={outlet === o.id}
+                    onClick={() => setOutlet(o.id)}
+                  >
+                    {o.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="sm-bi-filter-group">
+              <span className="sm-bi-filter-label">Periode</span>
+              <div className="sm-bi-seg" role="group" aria-label="Rentang waktu laporan">
+                {[
+                  { id: 'today', label: 'Hari Ini' },
+                  { id: '7d', label: '7 Hari' },
+                  { id: '30d', label: '30 Hari' },
+                  { id: '90d', label: '90 Hari' },
+                  { id: 'all', label: 'Semua' },
+                  { id: 'custom', label: 'Custom' },
+                ].map((r) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    aria-pressed={range === r.id}
+                    onClick={() => setRange(r.id)}
+                  >
+                    {r.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {range === 'custom' && (
+              <div className="sm-bi-date-range">
+                <input
+                  type="date"
+                  aria-label="Tanggal mulai"
+                  value={startDate}
+                  max={endDate || todayIso}
+                  onChange={(e) => setStartDate(e.target.value)}
+                />
+                <span>s/d</span>
+                <input
+                  type="date"
+                  aria-label="Tanggal akhir"
+                  value={endDate}
+                  min={startDate}
+                  max={todayIso}
+                  onChange={(e) => setEndDate(e.target.value)}
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="sm-bi-filter-row sm-bi-filter-row--facets">
+            <label className="sm-bi-select-pill">
+              <span>Pembayaran</span>
+              <select value={paymentFilter} onChange={(e) => setPaymentFilter(e.target.value)}>
+                <option value="all">Semua Metode</option>
+                <option value="qris">QRIS Dinamis</option>
+                <option value="edc_bca">EDC BCA</option>
+                <option value="cash">Tunai</option>
+                <option value="split">Split Bill</option>
+              </select>
+            </label>
+
+            <label className="sm-bi-select-pill">
+              <span>Channel</span>
+              <select value={sourceFilter} onChange={(e) => setSourceFilter(e.target.value)}>
+                <option value="all">Semua Channel</option>
+                <option value="kasir">Kasir POS</option>
+                <option value="table">QR Meja / Order App</option>
+              </select>
+            </label>
+
+            <label className="sm-bi-select-pill">
+              <span>Layanan</span>
+              <select value={orderTypeFilter} onChange={(e) => setOrderTypeFilter(e.target.value)}>
+                <option value="all">Dine In &amp; Takeaway</option>
+                <option value="dine-in">Dine In</option>
+                <option value="takeaway">Takeaway / Pick-Up</option>
+              </select>
+            </label>
+
+            <label className="sm-bi-select-pill">
+              <span>Kategori</span>
+              <select value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)}>
+                <option value="all">Semua Menu</option>
+                <option value="coffee">Coffee</option>
+                <option value="non-coffee">Non Coffee</option>
+                <option value="pastry">Pastry &amp; Paket</option>
+              </select>
+            </label>
+
+            {activeFilterCount > 0 && (
+              <button
+                type="button"
+                className="sm-bi-reset-btn"
+                onClick={handleResetFilters}
+              >
+                <IconClose size={12} /> Reset ({activeFilterCount})
+              </button>
+            )}
+          </div>
+        </section>
+
         {demoMode ? (
           <div className="sm-bi-banner sm-bi-banner--demo" role="status">
             <span>
-              <strong>Mode Preview Simulasi BI</strong> — Menampilkan contoh data 14 hari Blok M &amp; Wisma Subud (termasuk hari rugi/beban tinggi) untuk eksplorasi grafik. Database asli Anda tetap 100% bersih.
+              <strong>Mode Preview Simulasi BI</strong> — Menampilkan data simulasi interaktif sesuai seluruh filter aktif. Database live Anda tetap 100% bersih.
             </span>
             <button type="button" className="cw-pos-table-btn" onClick={() => setDemoMode(false)}>
               Tampilkan Data Live
@@ -897,7 +1059,7 @@ export function PosProfitView({ embedded = false }) {
           report.paidOrders === 0 && (
             <div className="sm-bi-banner" role="status">
               <span>
-                Belum ada transaksi lunas pada periode ini di database. Buat transaksi di <strong>/kasir</strong> atau aktifkan simulasi untuk melihat tampilan penuh grafik Power BI.
+                Belum ada transaksi lunas pada kombinasi filter ini. Ubah filter, buat transaksi di <strong>/kasir</strong>, atau aktifkan simulasi untuk eksplorasi penuh.
               </span>
               <button type="button" className="sm-adm-pill-btn sm-adm-pill-btn--accent" onClick={() => setDemoMode(true)}>
                 Lihat Contoh Grafik BI
@@ -910,11 +1072,19 @@ export function PosProfitView({ embedded = false }) {
           <p className="cw-pos-muted">Menghitung analitik &amp; laporan laba...</p>
         ) : activeReport ? (
           <div className="cw-pos-stack-lg">
-            <PowerBiDashboardSection report={activeReport} />
+            <PowerBiDashboardSection
+              report={activeReport}
+              onJumpAddExpense={handleJumpAddExpense}
+            />
 
-            <div className="cw-pos-profit-split">
-              <div className="cw-pos-panel-card">
-                <h2 className="cw-pos-panel-card__title">Rincian Laporan Laba Rugi (P&amp;L)</h2>
+            <div className="sm-bi-bento-5-7">
+              <div className="sm-bi-card">
+                <div className="sm-bi-card__head">
+                  <div>
+                    <span className="sm-bi-eyebrow">Laporan Keuangan</span>
+                    <h2>Rincian Laba Rugi (P&amp;L)</h2>
+                  </div>
+                </div>
                 <dl className="cw-pos-pl-list">
                   <div>
                     <dt>Omzet Penjualan Kotor</dt>
@@ -959,34 +1129,92 @@ export function PosProfitView({ embedded = false }) {
                 </dl>
               </div>
 
-              <div className="cw-pos-panel-card">
-                <h2 className="cw-pos-panel-card__title">Top Menu Penyumbang Laba Tertinggi</h2>
-                {activeReport.topMenus.length === 0 ? (
-                  <p className="cw-pos-muted">Belum ada transaksi lunas pada periode ini.</p>
+              <div className="sm-bi-card">
+                <div className="sm-bi-card__head">
+                  <div>
+                    <span className="sm-bi-eyebrow">Performa Produk</span>
+                    <h2>Top Menu Penyumbang Laba</h2>
+                  </div>
+                  <div className="sm-bi-menu-controls">
+                    <label className="sm-bi-mini-search">
+                      <IconSearch size={13} />
+                      <input
+                        type="search"
+                        placeholder="Cari menu..."
+                        value={menuSearch}
+                        onChange={(e) => setMenuSearch(e.target.value)}
+                      />
+                    </label>
+                    <div className="sm-bi-tabs" role="group" aria-label="Urutkan top menu">
+                      {[
+                        { id: 'profit', label: 'Laba' },
+                        { id: 'revenue', label: 'Omzet' },
+                        { id: 'qty', label: 'Qty' },
+                      ].map((s) => (
+                        <button
+                          key={s.id}
+                          type="button"
+                          className="sm-bi-tab"
+                          aria-pressed={menuSort === s.id}
+                          onClick={() => setMenuSort(s.id)}
+                        >
+                          {s.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {sortedTopMenus.length === 0 ? (
+                  <p className="sm-bi-empty">Belum ada penjualan menu yang cocok dengan filter ini.</p>
                 ) : (
-                  <div className="cw-pos-table-wrap">
-                    <table className="cw-pos-table">
+                  <div className="sm-bi-top-table-wrap">
+                    <table className="sm-bi-top-table">
                       <thead>
                         <tr>
+                          <th scope="col">#</th>
                           <th scope="col">Menu</th>
-                          <th scope="col">Terjual</th>
-                          <th scope="col">Omzet</th>
-                          <th scope="col">Laba Kotor</th>
+                          <th scope="col" className="is-num">Qty</th>
+                          <th scope="col" className="is-num">Omzet</th>
+                          <th scope="col" className="is-num">Laba Kotor</th>
+                          <th scope="col" className="is-num">Margin</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {activeReport.topMenus.map((m) => (
-                          <tr key={m.name}>
-                            <td>
-                              <strong>{m.name}</strong>
-                            </td>
-                            <td className="cw-pos-tabular">{m.qtySold}</td>
-                            <td className="cw-pos-tabular">{formatIDR(m.revenue)}</td>
-                            <td className="cw-pos-tabular">
-                              <strong>{formatIDR(m.grossProfit)}</strong>
-                            </td>
-                          </tr>
-                        ))}
+                        {sortedTopMenus.map((m, idx) => {
+                          const margin = m.revenue > 0 ? Math.round((m.grossProfit / m.revenue) * 100) : 0;
+                          const metricVal =
+                            menuSort === 'revenue' ? m.revenue : menuSort === 'qty' ? m.qtySold : m.grossProfit;
+                          const barPct = Math.max(6, Math.round((metricVal / maxTopMenuMetric) * 100));
+                          return (
+                            <tr key={m.name}>
+                              <td className="sm-bi-rank-cell">
+                                <span className={`sm-bi-rank${idx < 3 ? ' sm-bi-rank--top' : ''}`}>
+                                  {String(idx + 1).padStart(2, '0')}
+                                </span>
+                              </td>
+                              <td>
+                                <div className="sm-bi-menu-cell">
+                                  <strong>{m.name}</strong>
+                                  <div className="sm-bi-menu-cell__sub">
+                                    <span>{CATEGORY_LABELS[m.categorySlug] || 'Menu'}</span>
+                                    <div className="sm-bi-mini-bar" aria-hidden="true">
+                                      <i style={{ width: `${barPct}%` }} />
+                                    </div>
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="is-num cw-pos-tabular">{m.qtySold}</td>
+                              <td className="is-num cw-pos-tabular">{formatIDR(m.revenue)}</td>
+                              <td className="is-num cw-pos-tabular">
+                                <strong>{formatIDR(m.grossProfit)}</strong>
+                              </td>
+                              <td className="is-num">
+                                <span className="sm-bi-margin-pill">{margin}%</span>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -994,59 +1222,84 @@ export function PosProfitView({ embedded = false }) {
               </div>
             </div>
 
-            <form className="cw-pos-panel-card" onSubmit={handleAddExpense}>
-              <h2 className="cw-pos-panel-card__title">Tambah Biaya Operasional (Pengurang Laba Bersih)</h2>
-              <div className="cw-pos-form-row">
-                <select
-                  className="cw-select"
-                  value={outlet === 'all' ? expForm.outletSlug : outlet}
-                  disabled={outlet !== 'all'}
-                  onChange={(e) => setExpForm({ ...expForm, outletSlug: e.target.value })}
-                >
-                  {OUTLETS.map((o) => (
-                    <option key={o.slug} value={o.slug}>
-                      {o.short}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="date"
-                  className="cw-input"
-                  value={expForm.expenseDate}
-                  onChange={(e) => setExpForm({ ...expForm, expenseDate: e.target.value })}
-                  required
-                />
-                <select
-                  className="cw-select"
-                  value={expForm.category}
-                  onChange={(e) => setExpForm({ ...expForm, category: e.target.value })}
-                >
-                  <option value="Listrik & Air">Listrik &amp; Air</option>
-                  <option value="Gaji">Gaji Staf</option>
-                  <option value="Sewa">Sewa Tempat</option>
-                  <option value="Bahan & Kemasan">Bahan &amp; Kemasan</option>
-                  <option value="Marketing">Marketing</option>
-                  <option value="Lainnya">Lainnya</option>
-                </select>
-                <input
-                  type="text"
-                  className="cw-input"
-                  placeholder="Keterangan biaya..."
-                  value={expForm.description}
-                  onChange={(e) => setExpForm({ ...expForm, description: e.target.value })}
-                  required
-                />
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  className="cw-input cw-pos-tabular"
-                  placeholder="Nominal (Rp)"
-                  value={expForm.amount}
-                  onChange={(e) => setExpForm({ ...expForm, amount: e.target.value.replace(/\D/g, '') })}
-                  required
-                />
-                <button type="submit" className="cw-btn">
-                  <IconPlus size={16} /> Simpan
+            <form ref={expenseFormRef} className="sm-bi-card" onSubmit={handleAddExpense}>
+              <div className="sm-bi-card__head">
+                <div>
+                  <span className="sm-bi-eyebrow">Pencatatan Pengeluaran</span>
+                  <h2>Tambah Biaya Operasional (Pengurang Laba Bersih)</h2>
+                </div>
+              </div>
+              <div className="sm-bi-expense-grid">
+                <label className="sm-bi-field">
+                  <span>Cabang</span>
+                  <select
+                    className="cw-select"
+                    value={outlet === 'all' ? expForm.outletSlug : outlet}
+                    disabled={outlet !== 'all'}
+                    onChange={(e) => setExpForm({ ...expForm, outletSlug: e.target.value })}
+                  >
+                    {OUTLETS.map((o) => (
+                      <option key={o.slug} value={o.slug}>
+                        {o.short}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="sm-bi-field">
+                  <span>Tanggal</span>
+                  <input
+                    type="date"
+                    className="cw-input"
+                    value={expForm.expenseDate}
+                    onChange={(e) => setExpForm({ ...expForm, expenseDate: e.target.value })}
+                    required
+                  />
+                </label>
+
+                <label className="sm-bi-field">
+                  <span>Kategori</span>
+                  <select
+                    className="cw-select"
+                    value={expForm.category}
+                    onChange={(e) => setExpForm({ ...expForm, category: e.target.value })}
+                  >
+                    <option value="Listrik & Air">Listrik &amp; Air</option>
+                    <option value="Gaji">Gaji Staf</option>
+                    <option value="Sewa">Sewa Tempat</option>
+                    <option value="Bahan & Kemasan">Bahan &amp; Kemasan</option>
+                    <option value="Marketing">Marketing</option>
+                    <option value="Lainnya">Lainnya</option>
+                  </select>
+                </label>
+
+                <label className="sm-bi-field sm-bi-field--desc">
+                  <span>Keterangan Biaya</span>
+                  <input
+                    type="text"
+                    className="cw-input"
+                    placeholder="cth. Token listrik Blok M / es batu..."
+                    value={expForm.description}
+                    onChange={(e) => setExpForm({ ...expForm, description: e.target.value })}
+                    required
+                  />
+                </label>
+
+                <label className="sm-bi-field">
+                  <span>Nominal (Rp)</span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    className="cw-input cw-pos-tabular"
+                    placeholder="250000"
+                    value={expForm.amount}
+                    onChange={(e) => setExpForm({ ...expForm, amount: e.target.value.replace(/\D/g, '') })}
+                    required
+                  />
+                </label>
+
+                <button type="submit" className="cw-btn sm-bi-expense-submit">
+                  <IconPlus size={15} /> Simpan
                 </button>
               </div>
             </form>

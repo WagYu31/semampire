@@ -173,8 +173,16 @@ export const posApi = {
   createExpense: (payload) => request('/api/expenses', { method: 'POST', body: payload }),
   deleteExpense: (id) => request(`/api/expenses/${id}`, { method: 'DELETE' }),
 
-  getProfitReport: (range = 'today', outlet = 'all') =>
-    request(`/api/reports/profit?range=${encodeURIComponent(range)}&outlet=${encodeURIComponent(outlet)}`),
+  getProfitReport: (range = 'today', outlet = 'all', extra = {}) => {
+    const params = new URLSearchParams({ range, outlet });
+    if (extra.startDate) params.set('startDate', extra.startDate);
+    if (extra.endDate) params.set('endDate', extra.endDate);
+    if (extra.payment && extra.payment !== 'all') params.set('payment', extra.payment);
+    if (extra.source && extra.source !== 'all') params.set('source', extra.source);
+    if (extra.orderType && extra.orderType !== 'all') params.set('orderType', extra.orderType);
+    if (extra.category && extra.category !== 'all') params.set('category', extra.category);
+    return request(`/api/reports/profit?${params.toString()}`);
+  },
 
   getUsers: () => request('/api/users'),
   createUser: (payload) => request('/api/users', { method: 'POST', body: payload }),

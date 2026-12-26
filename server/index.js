@@ -681,6 +681,7 @@ function getDateRangeFilter(range) {
   if (range === 'today') return "created_at >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Jakarta') AT TIME ZONE 'Asia/Jakarta'";
   if (range === '7d') return "created_at >= NOW() - INTERVAL '7 days'";
   if (range === '30d') return "created_at >= NOW() - INTERVAL '30 days'";
+  if (range === '90d') return "created_at >= NOW() - INTERVAL '90 days'";
   return 'TRUE';
 }
 
@@ -688,6 +689,7 @@ function getExpenseRangeFilter(range) {
   if (range === 'today') return "expense_date >= (NOW() AT TIME ZONE 'Asia/Jakarta')::date";
   if (range === '7d') return "expense_date >= ((NOW() AT TIME ZONE 'Asia/Jakarta')::date - INTERVAL '6 days')";
   if (range === '30d') return "expense_date >= ((NOW() AT TIME ZONE 'Asia/Jakarta')::date - INTERVAL '29 days')";
+  if (range === '90d') return "expense_date >= ((NOW() AT TIME ZONE 'Asia/Jakarta')::date - INTERVAL '89 days')";
   return 'TRUE';
 }
 
@@ -2118,15 +2120,77 @@ export async function handleRequest(req, res) {
   // --- OWNER PROFIT & LOSS REPORT (Power BI-grade P&L, Trends, Peak Hours, Mix & Multi-Outlet) ---
   if (method === 'GET' && pathname === '/api/reports/profit') {
     if (!requireRole(user, ['owner'], req, res)) return;
-    const range = searchParams.get('range') || 'today';
+    const rawRange = searchParams.get('range') || '7d';
+    const range = ['today', '7d', '30d', '90d', 'all', 'custom'].includes(rawRange) ? rawRange : '7d';
     const outletFilter = normalizeOutletFilter(searchParams.get('outlet'));
-    const orderFilter = getDateRangeFilter(range);
-    const expFilter = getExpenseRangeFilter(range);
-    const outletParams = outletFilter === 'all' ? [] : [outletFilter];
-    const outletSql = outletFilter === 'all' ? '' : ' AND outlet_slug = $1';
-    const outletSqlPrefixed = outletFilter === 'all' ? '' : ' AND o.outlet_slug = $1';
+    const rawPay = searchParams.get('payment') || 'all';
+    const paymentFilter = ['qris', 'edc_bca', 'cash', 'split'].includes(rawPay) ? rawPay : 'all';
+    const rawSource = searchParams.get('source') || 'all';
+    const sourceFilter = ['kasir', 'table'].includes(rawSource) ? rawSource : 'all';
+    const rawOrderType = searchParams.get('orderType') || 'all';
+    const orderTypeFilter = ['dine-in', 'takeaway'].includes(rawOrderType) ? rawOrderType : 'all';
+    const rawCat = searchParams.get('category') || 'all';
+    const categoryFilter = ['coffee', 'non-coffee', 'pastry'].includes(rawCat) ? rawCat : 'all';
 
-    // Previous period filter for Power BI period-over-period delta badges
+    const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
+    let startDate = isoDateRe.test(searchParams.get('startDate') || '') ? searchParams.get('startDate') : '';
+    let endDate = isoDateRe.test(searchParams.get('endDate') || '') ? searchParams.get('endDate') : '';
+    if (startDate && endDate && startDate > endDate) {
+      [startDate, endDate] = [endDate, startDate];
+    }
+    const useCustomRange = range === 'custom' && Boolean(startDate || endDate);
+
+    // Parameterized order filter builder
+    const buildOrderWhere = ({ alias = '', includeOutlet = true, dateSqlOverride = null } = {}) => {
+      const p = alias ? `${alias}.` : '';
+      const clauses = [];
+      const params = [];
+      const push = (val) => {
+        params.push(val);
+        return `$${params.length}`;
+      };
+
+      if (dateSqlOverride) {
+        clauses.push(dateSqlOverride.replace(/created_at/g, `${p}created_at`));
+      } else if (useCustomRange) {
+        if (startDate) clauses.push(`(${p}created_at AT TIME ZONE 'Asia/Jakarta')::date >= ${push(startDate)}::date`);
+        if (endDate) clauses.push(`(${p}created_at AT TIME ZONE 'Asia/Jakarta')::date <= ${push(endDate)}::date`);
+      } else {
+        clauses.push(getDateRangeFilter(range).replace(/created_at/g, `${p}created_at`));
+      }
+
+      if (includeOutlet && outletFilter !== 'all') clauses.push(`${p}outlet_slug = ${push(outletFilter)}`);
+      if (paymentFilter !== 'all') clauses.push(`${p}payment_method = ${push(paymentFilter)}`);
+      if (sourceFilter !== 'all') clauses.push(`${p}source = ${push(sourceFilter)}`);
+      if (orderTypeFilter !== 'all') clauses.push(`${p}order_type = ${push(orderTypeFilter)}`);
+      if (categoryFilter !== 'all') {
+        clauses.push(
+          `EXISTS (SELECT 1 FROM order_items oi_f LEFT JOIN product_catalog pc_f ON pc_f.product_id = oi_f.product_id WHERE oi_f.order_id = ${p}id AND COALESCE(pc_f.category_slug, 'coffee') = ${push(categoryFilter)})`
+        );
+      }
+      return { sql: clauses.join(' AND '), params };
+    };
+
+    const buildExpenseWhere = ({ includeOutlet = true, dateSqlOverride = null } = {}) => {
+      const clauses = [];
+      const params = [];
+      const push = (val) => {
+        params.push(val);
+        return `$${params.length}`;
+      };
+      if (dateSqlOverride) {
+        clauses.push(dateSqlOverride);
+      } else if (useCustomRange) {
+        if (startDate) clauses.push(`expense_date >= ${push(startDate)}::date`);
+        if (endDate) clauses.push(`expense_date <= ${push(endDate)}::date`);
+      } else {
+        clauses.push(getExpenseRangeFilter(range));
+      }
+      if (includeOutlet && outletFilter !== 'all') clauses.push(`outlet_slug = ${push(outletFilter)}`);
+      return { sql: clauses.join(' AND '), params };
+    };
+
+    // Previous period filter for period-over-period delta badges
     let prevOrderFilter = null;
     let prevExpFilter = null;
     if (range === 'today') {
@@ -2143,7 +2207,25 @@ export async function handleRequest(req, res) {
         "created_at >= NOW() - INTERVAL '60 days' AND created_at < NOW() - INTERVAL '30 days'";
       prevExpFilter =
         "expense_date >= ((NOW() AT TIME ZONE 'Asia/Jakarta')::date - INTERVAL '59 days') AND expense_date < ((NOW() AT TIME ZONE 'Asia/Jakarta')::date - INTERVAL '29 days')";
+    } else if (range === '90d') {
+      prevOrderFilter =
+        "created_at >= NOW() - INTERVAL '180 days' AND created_at < NOW() - INTERVAL '90 days'";
+      prevExpFilter =
+        "expense_date >= ((NOW() AT TIME ZONE 'Asia/Jakarta')::date - INTERVAL '179 days') AND expense_date < ((NOW() AT TIME ZONE 'Asia/Jakarta')::date - INTERVAL '89 days')";
     }
+
+    const qOrders = buildOrderWhere();
+    const qExp = buildExpenseWhere();
+    const qTopMenus = buildOrderWhere({ alias: 'o' });
+    const topMenusCatSql =
+      categoryFilter !== 'all'
+        ? ` AND COALESCE(pc.category_slug, 'coffee') = $${qTopMenus.params.push(categoryFilter)}`
+        : '';
+    const qCatMix = buildOrderWhere({ alias: 'o' });
+    const qByOutletOrd = buildOrderWhere({ includeOutlet: false });
+    const qByOutletExp = buildExpenseWhere({ includeOutlet: false });
+    const qPrevOrd = prevOrderFilter ? buildOrderWhere({ dateSqlOverride: prevOrderFilter }) : null;
+    const qPrevExp = prevExpFilter ? buildExpenseWhere({ dateSqlOverride: prevExpFilter }) : null;
 
     const [
       ordersRes,
@@ -2156,36 +2238,38 @@ export async function handleRequest(req, res) {
       prevExpRes,
     ] = await Promise.all([
       pool.query(
-        `SELECT status, outlet_slug, subtotal, discount, tax, total, total_hpp, payment_method, payment_paid, payment_meta,
+        `SELECT status, outlet_slug, source, order_type, subtotal, discount, tax, total, total_hpp, payment_method, payment_paid, payment_meta,
                 to_char(created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD') AS jkt_day,
                 EXTRACT(HOUR FROM created_at AT TIME ZONE 'Asia/Jakarta')::int AS jkt_hour
          FROM orders
-         WHERE ${orderFilter}${outletSql}
+         WHERE ${qOrders.sql}
          ORDER BY created_at ASC`,
-        outletParams
+        qOrders.params
       ),
       pool.query(
         `SELECT category, outlet_slug, amount, to_char(expense_date, 'YYYY-MM-DD') AS exp_day
          FROM expenses
-         WHERE ${expFilter}${outletSql}`,
-        outletParams
+         WHERE ${qExp.sql}`,
+        qExp.params
       ),
       pool.query(
         `SELECT
            oi.product_name AS name,
+           COALESCE(pc.category_slug, 'coffee') AS category_slug,
            SUM(oi.qty)::int AS qty_sold,
            SUM(oi.qty * oi.unit_price)::bigint AS revenue,
            SUM(oi.qty * oi.unit_hpp)::bigint AS hpp,
            SUM(oi.qty * (oi.unit_price - oi.unit_hpp))::bigint AS gross_profit
          FROM order_items oi
          JOIN orders o ON o.id = oi.order_id
+         LEFT JOIN product_catalog pc ON pc.product_id = oi.product_id
          WHERE o.payment_paid = TRUE
            AND o.status NOT IN ('voided', 'refunded', 'open_bill')
-           AND ${orderFilter.replace(/created_at/g, 'o.created_at')}${outletSqlPrefixed}
-         GROUP BY oi.product_name
+           AND ${qTopMenus.sql}${topMenusCatSql}
+         GROUP BY oi.product_name, COALESCE(pc.category_slug, 'coffee')
          ORDER BY gross_profit DESC
-         LIMIT 10`,
-        outletParams
+         LIMIT 20`,
+        qTopMenus.params
       ),
       pool.query(
         `SELECT
@@ -2199,10 +2283,10 @@ export async function handleRequest(req, res) {
          LEFT JOIN product_catalog pc ON pc.product_id = oi.product_id
          WHERE o.payment_paid = TRUE
            AND o.status NOT IN ('voided', 'refunded', 'open_bill')
-           AND ${orderFilter.replace(/created_at/g, 'o.created_at')}${outletSqlPrefixed}
+           AND ${qCatMix.sql}
          GROUP BY COALESCE(pc.category_slug, 'coffee')
          ORDER BY revenue DESC`,
-        outletParams
+        qCatMix.params
       ),
       pool.query(
         `SELECT
@@ -2214,16 +2298,18 @@ export async function handleRequest(req, res) {
          FROM orders
          WHERE payment_paid = TRUE
            AND status NOT IN ('voided', 'refunded', 'open_bill')
-           AND ${orderFilter}
-         GROUP BY outlet_slug`
+           AND ${qByOutletOrd.sql}
+         GROUP BY outlet_slug`,
+        qByOutletOrd.params
       ),
       pool.query(
         `SELECT outlet_slug, COALESCE(SUM(amount), 0)::bigint AS total_expenses
          FROM expenses
-         WHERE ${expFilter}
-         GROUP BY outlet_slug`
+         WHERE ${qByOutletExp.sql}
+         GROUP BY outlet_slug`,
+        qByOutletExp.params
       ),
-      prevOrderFilter
+      qPrevOrd
         ? pool.query(
             `SELECT
                COUNT(*)::int AS paid_orders,
@@ -2232,14 +2318,14 @@ export async function handleRequest(req, res) {
              FROM orders
              WHERE payment_paid = TRUE
                AND status NOT IN ('voided', 'refunded', 'open_bill')
-               AND ${prevOrderFilter}${outletSql}`,
-            outletParams
+               AND ${qPrevOrd.sql}`,
+            qPrevOrd.params
           )
         : Promise.resolve({ rows: [] }),
-      prevExpFilter
+      qPrevExp
         ? pool.query(
-            `SELECT COALESCE(SUM(amount), 0)::bigint AS total_expenses FROM expenses WHERE ${prevExpFilter}${outletSql}`,
-            outletParams
+            `SELECT COALESCE(SUM(amount), 0)::bigint AS total_expenses FROM expenses WHERE ${qPrevExp.sql}`,
+            qPrevExp.params
           )
         : Promise.resolve({ rows: [] }),
     ]);
@@ -2308,7 +2394,7 @@ export async function handleRequest(req, res) {
       }
       for (const b of timeMap.values()) b.netProfit = b.grossProfit - b.expenses;
     } else {
-      const daysBack = range === '7d' ? 7 : range === '30d' ? 30 : 0;
+      const daysBack = range === '7d' ? 7 : range === '30d' ? 30 : range === '90d' ? 90 : 0;
       if (daysBack > 0) {
         const nowJkt = new Date(Date.now() + 7 * 3600 * 1000);
         for (let i = daysBack - 1; i >= 0; i -= 1) {
@@ -2422,9 +2508,42 @@ export async function handleRequest(req, res) {
       };
     }
 
+    // Channel & Service breakdown
+    const channelMix = { kasir: { orders: 0, netSales: 0 }, table: { orders: 0, netSales: 0 } };
+    const serviceMix = { dineIn: { orders: 0, netSales: 0 }, takeaway: { orders: 0, netSales: 0 } };
+    for (const o of paidOrders) {
+      const ns = Number(o.subtotal || 0) - Number(o.discount || 0);
+      if (o.source === 'table') {
+        channelMix.table.orders += 1;
+        channelMix.table.netSales += ns;
+      } else {
+        channelMix.kasir.orders += 1;
+        channelMix.kasir.netSales += ns;
+      }
+      if (o.order_type === 'takeaway') {
+        serviceMix.takeaway.orders += 1;
+        serviceMix.takeaway.netSales += ns;
+      } else {
+        serviceMix.dineIn.orders += 1;
+        serviceMix.dineIn.netSales += ns;
+      }
+    }
+
     return sendJson(req, res, 200, {
       range,
       outlet: outletFilter,
+      filters: {
+        range,
+        startDate,
+        endDate,
+        outlet: outletFilter,
+        payment: paymentFilter,
+        source: sourceFilter,
+        orderType: orderTypeFilter,
+        category: categoryFilter,
+      },
+      channelMix,
+      serviceMix,
       paidOrders: paidOrders.length,
       voidCount: voidOrders.length,
       voidAmount: voidOrders.reduce((acc, o) => acc + Number(o.total || 0), 0),
@@ -2458,6 +2577,7 @@ export async function handleRequest(req, res) {
       byOutlet,
       topMenus: topMenusRes.rows.map((m) => ({
         name: m.name,
+        categorySlug: m.category_slug || 'coffee',
         qtySold: m.qty_sold,
         revenue: Number(m.revenue),
         hpp: Number(m.hpp),
