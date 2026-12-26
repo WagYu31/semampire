@@ -918,7 +918,7 @@ export async function handleRequest(req, res) {
         features: settings.features,
         products: prodRes.rows,
       },
-      { 'Cache-Control': 'public, max-age=0, s-maxage=15, stale-while-revalidate=60' }
+      { 'Cache-Control': 'no-store' }
     );
   }
 
@@ -960,7 +960,7 @@ export async function handleRequest(req, res) {
       res,
       200,
       { products: menuRes.rows, tables: tablesRes.rows, features },
-      { 'Cache-Control': 'public, max-age=0, s-maxage=15, stale-while-revalidate=60' }
+      { 'Cache-Control': 'no-store' }
     );
   }
 
@@ -973,7 +973,7 @@ export async function handleRequest(req, res) {
       res,
       200,
       { products: rows },
-      { 'Cache-Control': 'public, max-age=0, s-maxage=15, stale-while-revalidate=60' }
+      { 'Cache-Control': 'no-store' }
     );
   }
 
@@ -1365,7 +1365,10 @@ export async function handleRequest(req, res) {
       ? body.categorySlug
       : 'coffee';
     const price = Math.max(0, Math.round(Number(body.price) || 0));
-    const hpp = Math.max(0, Math.round(Number(body.hpp) || Math.round(price * 0.4)));
+    const hpp =
+      user.role === 'owner' && body.hpp !== undefined && body.hpp !== ''
+        ? Math.max(0, Math.round(Number(body.hpp) || 0))
+        : Math.round(price * 0.4);
     const description = String(body.description || '').trim().slice(0, 400);
     const imageUrl = String(body.imageUrl || '/images/menu-kopi-susu.jpg').trim().slice(0, 300);
     const stockQty =
@@ -1388,7 +1391,9 @@ export async function handleRequest(req, res) {
       [nextId, slug, name, categorySlug, price, hpp, description, imageUrl, stockQty, isAvailable]
     );
     broadcastSse('catalog-updated', { productId: nextId });
-    return sendJson(req, res, 201, { product: rows[0] });
+    const createdProduct = { ...rows[0] };
+    if (user.role !== 'owner') delete createdProduct.hpp;
+    return sendJson(req, res, 201, { product: createdProduct });
   }
 
   const adminProdMatch = pathname.match(/^\/api\/admin\/products\/(\d+)$/);
@@ -1435,7 +1440,9 @@ export async function handleRequest(req, res) {
       [name, categorySlug, price, hpp, description, imageUrl, stockQty, isAvailable, pid]
     );
     broadcastSse('catalog-updated', { productId: pid });
-    return sendJson(req, res, 200, { product: rows[0] });
+    const updatedProduct = { ...rows[0] };
+    if (user.role !== 'owner') delete updatedProduct.hpp;
+    return sendJson(req, res, 200, { product: updatedProduct });
   }
 
   if (method === 'DELETE' && adminProdMatch) {
@@ -1592,7 +1599,9 @@ export async function handleRequest(req, res) {
     );
     if (!rows[0]) return sendJson(req, res, 404, { error: 'Produk tidak ditemukan.' });
     broadcastSse('catalog-updated', { productId: pid });
-    return sendJson(req, res, 200, { product: rows[0] });
+    const updatedProduct = { ...rows[0] };
+    if (user.role !== 'owner') delete updatedProduct.hpp;
+    return sendJson(req, res, 200, { product: updatedProduct });
   }
 
   // Update product price & HPP (Owner ONLY)
@@ -1612,7 +1621,9 @@ export async function handleRequest(req, res) {
     );
     if (!rows[0]) return sendJson(req, res, 404, { error: 'Produk tidak ditemukan.' });
     broadcastSse('catalog-updated', { productId: pid });
-    return sendJson(req, res, 200, { product: rows[0] });
+    const updatedProduct = { ...rows[0] };
+    if (user.role !== 'owner') delete updatedProduct.hpp;
+    return sendJson(req, res, 200, { product: updatedProduct });
   }
 
   // Orders list & create (Kasir + Manager + Owner; branch-locked accounts strictly scoped)

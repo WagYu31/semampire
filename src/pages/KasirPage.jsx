@@ -583,7 +583,7 @@ export function KasirPage() {
               name: db.name,
               thumbnail: img,
               image: img,
-              categories: base?.categories || [{ slug: catSlug, name: CATEGORY_LABELS[catSlug] || 'Menu' }],
+              categories: [{ slug: catSlug, name: CATEGORY_LABELS[catSlug] || 'Menu' }],
               catSlug,
               catLabel: CATEGORY_LABELS[catSlug] || 'Menu',
               defaultPrice: base ? getDefaultPrice(base) : db.price,

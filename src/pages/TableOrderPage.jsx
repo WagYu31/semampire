@@ -383,6 +383,9 @@ export function TableOrderPage() {
 
   useEffect(() => {
     loadRemoteCatalog();
+    const onFocus = () => loadRemoteCatalog();
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
   }, [loadRemoteCatalog]);
 
   // Sync mobile status bar theme-color to Apple Light canvas while inside /order
@@ -730,7 +733,7 @@ export function TableOrderPage() {
               name: remote.name,
               thumbnail: img,
               image: img,
-              categories: base?.categories || [{ slug: catSlug, name: CATEGORY_LABELS[catSlug] || 'Menu' }],
+              categories: [{ slug: catSlug, name: CATEGORY_LABELS[catSlug] || 'Menu' }],
               catSlug,
               catLabel: CATEGORY_LABELS[catSlug] || 'Menu',
               price: remote.price,

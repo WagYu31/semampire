@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { posts } from '../data/posts';
-import { products } from '../data/products';
+import { useCms } from '../context/CmsContext';
 import { categories } from '../data/taxonomies';
 import { IconClose, IconSearch } from './Icons';
 
 export function SearchModal({ open, onClose }) {
+  const { products, allPosts: posts } = useCms();
   const dialogRef = useRef(null);
   const [query, setQuery] = useState('');
   const navigate = useNavigate();
@@ -76,7 +76,7 @@ export function SearchModal({ open, onClose }) {
       }));
 
     return [...matchedProducts, ...matchedPosts];
-  }, [query, catNameById]);
+  }, [query, catNameById, products, posts]);
 
   const handleSubmit = (e) => {
     e.preventDefault();
