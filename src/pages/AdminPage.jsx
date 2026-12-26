@@ -2762,288 +2762,348 @@ export function AdminPage() {
         {...{ closedby: 'any' }}
         onClose={() => setProductModalOpen(false)}
       >
-        <form className="sm-adm-dialog__box" onSubmit={handleSaveProduct}>
-          <div className="sm-adm-dialog__head">
-            <h1 id="adm-prod-title">
-              {productForm.productId ? 'Edit Menu, Foto & Resep' : 'Tambah Menu Baru'}
-            </h1>
+        <form className="sm-adm-dialog__box sm-adm-menu-sheet" onSubmit={handleSaveProduct}>
+          <div className="sm-adm-dialog__head sm-adm-menu-sheet__head">
+            <div>
+              <h1 id="adm-prod-title">
+                {productForm.productId ? 'Edit Menu & Resep' : 'Tambah Menu Baru'}
+              </h1>
+              <p className="sm-adm-menu-sheet__sub">
+                Atur katalog, harga jual, dan komposisi bahan baku per porsi.
+              </p>
+            </div>
             <button
               type="button"
               className="sm-adm-dialog__close"
               aria-label="Tutup modal"
               onClick={() => setProductModalOpen(false)}
             >
-              <IconClose size={18} />
+              <IconClose size={16} />
             </button>
           </div>
 
-          <div className="sm-adm-photo-row">
-            <img
-              src={productForm.imageUrl || '/images/menu-kopi-susu.jpg'}
-              alt={productForm.name || 'Preview'}
-              className="sm-adm-photo-preview"
-            />
-            <div className="sm-adm-photo-controls">
-              <label className="sm-adm-upload-btn">
-                <IconUpload size={14} />
-                <span>
-                  {uploadingKey === 'product-modal' ? 'Mengupload...' : 'Upload Foto Produk'}
-                </span>
+          <div className="sm-adm-menu-sheet__body">
+            <div className="sm-adm-photo-card">
+              <img
+                src={productForm.imageUrl || '/images/menu-kopi-susu.jpg'}
+                alt={productForm.name || 'Preview'}
+                className="sm-adm-photo-preview"
+              />
+              <div className="sm-adm-photo-controls">
+                <label className="sm-adm-upload-btn sm-adm-upload-btn--apple">
+                  <IconUpload size={14} />
+                  <span>
+                    {uploadingKey === 'product-modal' ? 'Mengupload...' : 'Ganti Foto Produk'}
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    hidden
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      handleUploadFile(file, 'product-modal', (url) =>
+                        setProductForm((f) => ({ ...f, imageUrl: url }))
+                      );
+                    }}
+                  />
+                </label>
+                <small>JPG, PNG, atau WebP · Maks. 5 MB</small>
+              </div>
+            </div>
+
+            <div className="sm-adm-grid-2">
+              <label className="sm-adm-field">
+                <span>Nama Menu *</span>
                 <input
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  hidden
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    handleUploadFile(file, 'product-modal', (url) =>
-                      setProductForm((f) => ({ ...f, imageUrl: url }))
-                    );
-                  }}
+                  type="text"
+                  required
+                  autoFocus
+                  value={productForm.name}
+                  onChange={(e) => setProductForm((f) => ({ ...f, name: e.target.value }))}
                 />
               </label>
-              <small>JPG / PNG / WebP maks 5 MB (tersimpan otomatis)</small>
-            </div>
-          </div>
-
-          <div className="sm-adm-grid-2">
-            <label className="sm-adm-field">
-              <span>Nama Menu *</span>
-              <input
-                type="text"
-                required
-                autoFocus
-                value={productForm.name}
-                onChange={(e) => setProductForm((f) => ({ ...f, name: e.target.value }))}
-              />
-            </label>
-            <label className="sm-adm-field">
-              <span>Kategori</span>
-              <select
-                value={productForm.categorySlug}
-                onChange={(e) => setProductForm((f) => ({ ...f, categorySlug: e.target.value }))}
-              >
-                <option value="coffee">Coffee</option>
-                <option value="non-coffee">Non Coffee</option>
-                <option value="pastry">Pastry &amp; Paket</option>
-              </select>
-            </label>
-            <label className="sm-adm-field">
-              <span>Harga Jual (Rp) *</span>
-              <input
-                type="number"
-                min="1000"
-                step="500"
-                required
-                value={productForm.price}
-                onChange={(e) => setProductForm((f) => ({ ...f, price: e.target.value }))}
-              />
-            </label>
-            {isOwner && (
-              <div className="sm-adm-field">
-                <div className="sm-adm-hpp-head">
-                  <span>HPP / Modal (Rp)</span>
-                  <div className="sm-adm-hpp-mode" role="group" aria-label="Mode hitung HPP">
-                    <button
-                      type="button"
-                      className={productForm.hppMode === 'recipe' ? 'is-active' : ''}
-                      disabled={(productForm.recipe || []).length === 0}
-                      title={
-                        (productForm.recipe || []).length === 0
-                          ? 'Tambahkan bahan baku di resep terlebih dahulu'
-                          : 'Hitung HPP otomatis dari komposisi bahan baku'
-                      }
-                      onClick={() => setProductForm((f) => ({ ...f, hppMode: 'recipe' }))}
-                    >
-                      Auto Resep
-                    </button>
-                    <button
-                      type="button"
-                      className={productForm.hppMode !== 'recipe' ? 'is-active' : ''}
-                      onClick={() =>
-                        setProductForm((f) => ({
-                          ...f,
-                          hppMode: 'manual',
-                          hpp: f.hppMode === 'recipe' ? liveRecipeHpp : f.hpp,
-                        }))
-                      }
-                    >
-                      Manual
-                    </button>
-                  </div>
-                </div>
+              <label className="sm-adm-field">
+                <span>Kategori</span>
+                <select
+                  className="sm-adm-select-apple"
+                  value={productForm.categorySlug}
+                  onChange={(e) => setProductForm((f) => ({ ...f, categorySlug: e.target.value }))}
+                >
+                  <option value="coffee">Coffee</option>
+                  <option value="non-coffee">Non Coffee</option>
+                  <option value="pastry">Pastry &amp; Paket</option>
+                </select>
+              </label>
+              <label className="sm-adm-field">
+                <span>Harga Jual (Rp) *</span>
                 <input
                   type="number"
-                  min="0"
-                  step="100"
-                  readOnly={productForm.hppMode === 'recipe' && (productForm.recipe || []).length > 0}
-                  value={
-                    productForm.hppMode === 'recipe' && (productForm.recipe || []).length > 0
-                      ? liveRecipeHpp
-                      : productForm.hpp
-                  }
-                  onChange={(e) =>
-                    setProductForm((f) => ({ ...f, hppMode: 'manual', hpp: e.target.value }))
-                  }
+                  min="1000"
+                  step="500"
+                  required
+                  value={productForm.price}
+                  onChange={(e) => setProductForm((f) => ({ ...f, price: e.target.value }))}
                 />
-                {Number(productForm.price) > 0 && (
-                  <small className="sm-adm-hpp-margin">
-                    Est. laba kotor{' '}
-                    <strong>{formatIDR(Math.max(0, Number(productForm.price) - effectiveModalHpp))}</strong>{' '}
-                    ({Math.round(((Number(productForm.price) - effectiveModalHpp) / Number(productForm.price)) * 100)}%)
-                  </small>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Resep / Komposisi Bahan Baku (BOM) */}
-          <fieldset className="sm-adm-recipe-box">
-            <div className="sm-adm-recipe-head">
-              <div>
-                <legend className="sm-adm-recipe-title">Resep &amp; Komposisi Bahan Baku (BOM)</legend>
-                <p className="sm-adm-recipe-sub">
-                  Stok bahan baku otomatis terpotong setiap 1 porsi terjual
-                  {isOwner ? ' · HPP ikut tersinkron otomatis.' : '.'}
-                </p>
-              </div>
-              <button
-                type="button"
-                className="sm-adm-recipe-add"
-                disabled={ingredientsList.length === 0}
-                onClick={handleAddRecipeRow}
-              >
-                <IconPlus size={14} /> Tambah Bahan
-              </button>
-            </div>
-
-            {recipeLoading ? (
-              <p className="sm-adm-recipe-empty">Memuat resep bahan baku...</p>
-            ) : (productForm.recipe || []).length === 0 ? (
-              <p className="sm-adm-recipe-empty">
-                {ingredientsList.length === 0
-                  ? 'Belum ada daftar bahan baku. Tambahkan bahan di menu Stok Bahan & Porsi terlebih dahulu.'
-                  : 'Belum ada resep khusus untuk menu ini. Klik "+ Tambah Bahan" untuk mengatur takaran per porsi.'}
-              </p>
-            ) : (
-              <div className="sm-adm-recipe-list">
-                {(productForm.recipe || []).map((row, idx) => {
-                  const ing = ingredientById.get(Number(row.ingredientId));
-                  const qtyNum = Number(row.qty) || 0;
-                  const lineCost = isOwner && ing ? Math.round(qtyNum * Number(ing.unit_cost || 0)) : 0;
-                  return (
-                    <div
-                      key={`${row.ingredientId}-${idx}`}
-                      className={`sm-adm-recipe-row${isOwner ? ' sm-adm-recipe-row--owner' : ''}`}
-                    >
-                      <select
-                        aria-label={`Pilih bahan baku baris ${idx + 1}`}
-                        value={row.ingredientId}
-                        onChange={(e) =>
-                          handleUpdateRecipeRow(idx, { ingredientId: Number(e.target.value) })
+              </label>
+              {isOwner && (
+                <div className="sm-adm-field">
+                  <div className="sm-adm-hpp-head">
+                    <span>HPP / Modal (Rp)</span>
+                    <div className="sm-adm-hpp-mode" role="group" aria-label="Mode hitung HPP">
+                      <button
+                        type="button"
+                        className={productForm.hppMode === 'recipe' ? 'is-active' : ''}
+                        disabled={(productForm.recipe || []).length === 0}
+                        title={
+                          (productForm.recipe || []).length === 0
+                            ? 'Tambahkan bahan baku di resep terlebih dahulu'
+                            : 'Hitung HPP otomatis dari komposisi bahan baku'
                         }
+                        onClick={() => setProductForm((f) => ({ ...f, hppMode: 'recipe' }))}
                       >
-                        {ingredientsList.map((opt) => (
-                          <option key={opt.id} value={opt.id}>
-                            {opt.name} ({opt.unit})
-                            {isOwner ? ` · ${formatIDR(opt.unit_cost || 0)}/${opt.unit}` : ''}
-                          </option>
-                        ))}
-                      </select>
-
-                      <div className="sm-adm-recipe-qty">
-                        <input
-                          type="number"
-                          inputMode="decimal"
-                          min="0.1"
-                          step="any"
-                          required
-                          aria-label={`Takaran ${ing?.name || 'bahan'}`}
-                          value={row.qty}
-                          onChange={(e) => handleUpdateRecipeRow(idx, { qty: e.target.value })}
-                        />
-                        <span>{ing?.unit || 'unit'}</span>
-                      </div>
-
-                      {isOwner && (
-                        <span className="sm-adm-recipe-cost cw-pos-tabular">
-                          {formatIDR(lineCost)}
-                        </span>
-                      )}
-
-                      <button
-                        type="button"
-                        className="sm-adm-icon-del"
-                        aria-label={`Hapus bahan ${ing?.name || idx + 1}`}
-                        onClick={() => handleRemoveRecipeRow(idx)}
-                      >
-                        <IconTrash size={14} />
+                        Auto Resep
                       </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {(productForm.recipe || []).length > 0 && (
-              <div className="sm-adm-recipe-foot">
-                <span>{(productForm.recipe || []).length} bahan baku terhubung</span>
-                {isOwner && (
-                  <div className="sm-adm-recipe-foot__sum">
-                    <span>Total HPP Resep:</span>
-                    <strong className="cw-pos-tabular">{formatIDR(liveRecipeHpp)}</strong>
-                    {productForm.hppMode !== 'recipe' && (
                       <button
                         type="button"
-                        className="sm-adm-recipe-apply"
+                        className={productForm.hppMode !== 'recipe' ? 'is-active' : ''}
                         onClick={() =>
                           setProductForm((f) => ({
                             ...f,
-                            hppMode: 'recipe',
-                            hpp: liveRecipeHpp,
+                            hppMode: 'manual',
+                            hpp: f.hppMode === 'recipe' ? liveRecipeHpp : f.hpp,
                           }))
                         }
                       >
-                        Pakai HPP Resep
+                        Manual
                       </button>
-                    )}
+                    </div>
                   </div>
-                )}
-              </div>
-            )}
-          </fieldset>
+                  <input
+                    type="number"
+                    min="0"
+                    step="100"
+                    readOnly={productForm.hppMode === 'recipe' && (productForm.recipe || []).length > 0}
+                    value={
+                      productForm.hppMode === 'recipe' && (productForm.recipe || []).length > 0
+                        ? liveRecipeHpp
+                        : productForm.hpp
+                    }
+                    onChange={(e) =>
+                      setProductForm((f) => ({ ...f, hppMode: 'manual', hpp: e.target.value }))
+                    }
+                  />
+                </div>
+              )}
+            </div>
 
-          <div className="sm-adm-grid-2">
+            {/* Resep / Komposisi Bahan Baku (BOM) — Apple Inset Grouped Card */}
+            <fieldset className="sm-adm-recipe-box">
+              <div className="sm-adm-recipe-head">
+                <div className="sm-adm-recipe-head__text">
+                  <legend className="sm-adm-recipe-title">Resep &amp; Bahan Baku</legend>
+                  <p className="sm-adm-recipe-sub">
+                    Otomatis potong stok tiap porsi terjual
+                    {isOwner ? ' · HPP tersinkron otomatis' : ''}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="sm-adm-recipe-add"
+                  disabled={ingredientsList.length === 0}
+                  onClick={handleAddRecipeRow}
+                >
+                  <IconPlus size={13} /> Tambah Bahan
+                </button>
+              </div>
+
+              {recipeLoading ? (
+                <div className="sm-adm-recipe-card">
+                  <p className="sm-adm-recipe-empty">Memuat resep bahan baku...</p>
+                </div>
+              ) : (productForm.recipe || []).length === 0 ? (
+                <div className="sm-adm-recipe-card">
+                  <p className="sm-adm-recipe-empty">
+                    {ingredientsList.length === 0
+                      ? 'Belum ada daftar bahan baku. Tambahkan bahan di menu Stok Bahan & Porsi terlebih dahulu.'
+                      : 'Belum ada komposisi bahan baku. Klik "+ Tambah Bahan" untuk mengatur takaran per porsi.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="sm-adm-recipe-card">
+                  <div
+                    className={`sm-adm-recipe-cols${isOwner ? ' sm-adm-recipe-cols--owner' : ''}`}
+                    aria-hidden="true"
+                  >
+                    <span>Bahan Baku</span>
+                    <span>Takaran</span>
+                    {isOwner && <span className="is-right">Modal</span>}
+                    <span />
+                  </div>
+
+                  <div className="sm-adm-recipe-list">
+                    {(productForm.recipe || []).map((row, idx) => {
+                      const ing = ingredientById.get(Number(row.ingredientId));
+                      const qtyNum = Number(row.qty) || 0;
+                      const lineCost = isOwner && ing ? Math.round(qtyNum * Number(ing.unit_cost || 0)) : 0;
+                      return (
+                        <div
+                          key={`${row.ingredientId}-${idx}`}
+                          className={`sm-adm-recipe-row${isOwner ? ' sm-adm-recipe-row--owner' : ''}`}
+                        >
+                          <select
+                            className="sm-adm-select-apple sm-adm-recipe-select"
+                            aria-label={`Pilih bahan baku baris ${idx + 1}`}
+                            value={row.ingredientId}
+                            onChange={(e) =>
+                              handleUpdateRecipeRow(idx, { ingredientId: Number(e.target.value) })
+                            }
+                          >
+                            {ingredientsList.map((opt) => (
+                              <option key={opt.id} value={opt.id}>
+                                {opt.name}
+                                {isOwner ? ` · ${formatIDR(opt.unit_cost || 0)}/${opt.unit}` : ` (${opt.unit})`}
+                              </option>
+                            ))}
+                          </select>
+
+                          <div className="sm-adm-recipe-qty">
+                            <input
+                              type="number"
+                              inputMode="decimal"
+                              min="0.1"
+                              step="any"
+                              required
+                              aria-label={`Takaran ${ing?.name || 'bahan'}`}
+                              value={row.qty}
+                              onChange={(e) => handleUpdateRecipeRow(idx, { qty: e.target.value })}
+                            />
+                            <span>{ing?.unit || 'unit'}</span>
+                          </div>
+
+                          {isOwner && (
+                            <span className="sm-adm-recipe-cost cw-pos-tabular">
+                              {formatIDR(lineCost)}
+                            </span>
+                          )}
+
+                          <button
+                            type="button"
+                            className="sm-adm-recipe-del"
+                            aria-label={`Hapus bahan ${ing?.name || idx + 1}`}
+                            onClick={() => handleRemoveRecipeRow(idx)}
+                          >
+                            <IconTrash size={14} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="sm-adm-recipe-foot">
+                    <span className="sm-adm-recipe-count">
+                      {(productForm.recipe || []).length} bahan terhubung
+                    </span>
+                    {isOwner && (() => {
+                      const sellPrice = Number(productForm.price) || 0;
+                      const grossProfit = sellPrice - effectiveModalHpp;
+                      const marginPct = sellPrice > 0 ? Math.round((grossProfit / sellPrice) * 100) : 0;
+                      return (
+                        <div className="sm-adm-recipe-foot__sum">
+                          <span className="sm-adm-recipe-metric">
+                            <span>HPP Resep</span>
+                            <strong className="cw-pos-tabular">{formatIDR(liveRecipeHpp)}</strong>
+                          </span>
+                          {sellPrice > 0 && (
+                            <>
+                              <span className="sm-adm-recipe-sep" aria-hidden="true" />
+                              <span className="sm-adm-recipe-metric">
+                                <span>Laba</span>
+                                <strong className="cw-pos-tabular">{formatIDR(grossProfit)}</strong>
+                              </span>
+                              <span
+                                className={`sm-adm-margin-pill${grossProfit < 0 ? ' is-neg' : ''}`}
+                              >
+                                {marginPct}%
+                              </span>
+                            </>
+                          )}
+                          {productForm.hppMode !== 'recipe' && (
+                            <button
+                              type="button"
+                              className="sm-adm-recipe-apply"
+                              onClick={() =>
+                                setProductForm((f) => ({
+                                  ...f,
+                                  hppMode: 'recipe',
+                                  hpp: liveRecipeHpp,
+                                }))
+                              }
+                            >
+                              Pakai Resep
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
+                  </div>
+                </div>
+              )}
+
+              {isOwner && (productForm.recipe || []).length === 0 && Number(productForm.price) > 0 && (
+                <div className="sm-adm-manual-margin">
+                  <span>Estimasi laba kotor (HPP manual)</span>
+                  <div className="sm-adm-recipe-foot__sum">
+                    <strong className="cw-pos-tabular">
+                      {formatIDR(Number(productForm.price) - effectiveModalHpp)}
+                    </strong>
+                    <span
+                      className={`sm-adm-margin-pill${Number(productForm.price) - effectiveModalHpp < 0 ? ' is-neg' : ''}`}
+                    >
+                      {Math.round(((Number(productForm.price) - effectiveModalHpp) / Number(productForm.price)) * 100)}%
+                    </span>
+                  </div>
+                </div>
+              )}
+            </fieldset>
+
+            <div className="sm-adm-grid-2 sm-adm-stock-row">
+              <label className="sm-adm-field">
+                <span>Stok Porsi (kosong = tak terbatas)</span>
+                <input
+                  type="number"
+                  min="0"
+                  placeholder="Tak terbatas"
+                  value={productForm.stockQty}
+                  onChange={(e) => setProductForm((f) => ({ ...f, stockQty: e.target.value }))}
+                />
+              </label>
+              <label className="sm-adm-switch-card">
+                <div className="sm-adm-switch-card__copy">
+                  <strong>Tampilkan di Katalog</strong>
+                  <small>Aktif di Website &amp; Mesin Kasir</small>
+                </div>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  className="sm-ios-switch"
+                  checked={productForm.isAvailable}
+                  onChange={(e) => setProductForm((f) => ({ ...f, isAvailable: e.target.checked }))}
+                />
+              </label>
+            </div>
+
             <label className="sm-adm-field">
-              <span>Stok Porsi (kosongkan = tak terbatas)</span>
-              <input
-                type="number"
-                min="0"
-                placeholder="Tak terbatas"
-                value={productForm.stockQty}
-                onChange={(e) => setProductForm((f) => ({ ...f, stockQty: e.target.value }))}
+              <span>Deskripsi Singkat Menu</span>
+              <textarea
+                rows={3}
+                value={productForm.description}
+                onChange={(e) => setProductForm((f) => ({ ...f, description: e.target.value }))}
+                placeholder="cth. Espresso house-blend dengan susu creamy dan gula aren..."
               />
-            </label>
-            <label className="sm-adm-check-field">
-              <input
-                type="checkbox"
-                checked={productForm.isAvailable}
-                onChange={(e) => setProductForm((f) => ({ ...f, isAvailable: e.target.checked }))}
-              />
-              <span>Tampilkan di Website &amp; Kasir (Tersedia)</span>
             </label>
           </div>
 
-          <label className="sm-adm-field">
-            <span>Deskripsi Singkat Menu</span>
-            <textarea
-              rows={3}
-              value={productForm.description}
-              onChange={(e) => setProductForm((f) => ({ ...f, description: e.target.value }))}
-              placeholder="cth. Espresso house-blend dengan susu creamy dan gula aren..."
-            />
-          </label>
-
-          <div className="sm-adm-dialog__foot">
+          <div className="sm-adm-dialog__foot sm-adm-menu-sheet__foot">
             <button
               type="button"
               className="sm-adm-btn-ghost"
