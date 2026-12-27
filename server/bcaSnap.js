@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
  * Credentials MUST live strictly in environment variables (.env / Vercel Environment Variables).
  */
 
-const DEFAULT_SANDBOX_URL = 'https://devapi.klikbca.com';
+const DEFAULT_SANDBOX_URL = 'https://sandbox.bca.co.id';
 
 let tokenCache = { token: '', expiresAt: 0, baseUrl: '', clientId: '' };
 
@@ -137,6 +137,7 @@ export async function getBcaB2bToken(cfg = getBcaSnapConfig()) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      'User-Agent': 'SemampirePOS/1.0',
       'X-TIMESTAMP': timestamp,
       'X-CLIENT-KEY': cfg.clientId,
       'X-SIGNATURE': signature,
@@ -185,6 +186,7 @@ async function callBcaSnapApi(endpointPath, payload, cfg = getBcaSnapConfig()) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      'User-Agent': 'SemampirePOS/1.0',
       Authorization: `Bearer ${accessToken}`,
       'X-TIMESTAMP': timestamp,
       'X-SIGNATURE': signature,
