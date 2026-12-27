@@ -51,7 +51,7 @@ function rsComputeEcc(data, ecCount) {
   return rem;
 }
 
-// Versions 1–10 at ECC Level L: [maxDataBytes, ecCodewordsPerBlock, group1Blocks, group1Data, group2Blocks, group2Data, alignCoords]
+// Versions 1–12 at ECC Level L: [maxDataBytes, ecCodewordsPerBlock, group1Blocks, group1Data, group2Blocks, group2Data, alignCoords]
 const VERSION_SPECS = [
   null,
   [17, 7, 1, 19, 0, 0, []],
@@ -64,14 +64,18 @@ const VERSION_SPECS = [
   [192, 24, 2, 97, 0, 0, [6, 24, 42]],
   [230, 30, 2, 116, 0, 0, [6, 26, 46]],
   [271, 18, 2, 68, 2, 69, [6, 28, 50]],
+  [321, 20, 4, 81, 0, 0, [6, 30, 54]],
+  [367, 24, 2, 92, 2, 93, [6, 32, 58]],
 ];
 
-// Version information bits (18-bit BCH) for versions 7–10
+// Version information bits (18-bit BCH(18,6) mod 0x1f25) for versions 7–12
 const VERSION_INFO_BITS = {
   7: 0x07c94,
   8: 0x085bc,
   9: 0x09a99,
   10: 0x0a4d3,
+  11: 0x0bbf6,
+  12: 0x0c762,
 };
 
 // Precomputed 15-bit format strings for ECC Level L (01) and masks 0–7 (XORed with 0x5412)
@@ -93,11 +97,11 @@ const MASK_FNS = [
 function encodeBytes(text) {
   const bytes = new TextEncoder().encode(String(text));
   let version = 1;
-  while (version <= 10 && bytes.length > VERSION_SPECS[version][0]) {
+  while (version <= 12 && bytes.length > VERSION_SPECS[version][0]) {
     version += 1;
   }
-  if (version > 10) {
-    throw new Error('QR payload exceeds 271 bytes');
+  if (version > 12) {
+    throw new Error('QR payload exceeds 367 bytes');
   }
 
   const [, ecPerBlock, g1Blocks, g1Data, g2Blocks, g2Data] = VERSION_SPECS[version];
@@ -201,11 +205,19 @@ function buildBaseMatrix(version) {
     setFunc(i, 6, i % 2 === 0);
   }
 
-  // Alignment patterns
+  // Alignment patterns (skip only the 3 finder corners, NOT timing pattern intersections on V7+!)
   const align = VERSION_SPECS[version][6];
+  const firstAlign = align[0];
+  const lastAlign = align[align.length - 1];
   for (const r0 of align) {
     for (const c0 of align) {
-      if (isFunc[r0][c0]) continue;
+      if (
+        (r0 === firstAlign && c0 === firstAlign) ||
+        (r0 === firstAlign && c0 === lastAlign) ||
+        (r0 === lastAlign && c0 === firstAlign)
+      ) {
+        continue;
+      }
       for (let dr = -2; dr <= 2; dr += 1) {
         for (let dc = -2; dc <= 2; dc += 1) {
           const dark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
@@ -369,7 +381,7 @@ export function encodeQrMatrix(text) {
 /**
  * Builds a clean standalone SVG markup string (for downloading a table QR card).
  */
-export function buildQrSvgString(text, { darkColor = '#0a225e', lightColor = '#ffffff', quietZone = 3 } = {}) {
+export function buildQrSvgString(text, { darkColor = '#0a225e', lightColor = '#ffffff', quietZone = 4 } = {}) {
   const matrix = encodeQrMatrix(text);
   const n = matrix.length;
   const total = n + quietZone * 2;

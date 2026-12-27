@@ -4,7 +4,7 @@ import { encodeQrMatrix } from '../utils/qr';
 export function QrCodeSvg({
   value,
   size = 188,
-  quietZone = 3,
+  quietZone = 4,
   darkColor = '#0a225e',
   lightColor = '#ffffff',
   label,
