@@ -100,8 +100,22 @@ async function decodeQrFromImageFile(file) {
     el.onerror = () => reject(new Error('File gambar tidak bisa dibaca.'));
     el.src = dataUrl;
   });
+
+  // 1. Try native hardware BarcodeDetector first (Chrome/Edge/macOS/Android — handles tilted & glossy metallic stickers)
+  if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
+    try {
+      const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+      const results = await detector.detect(img);
+      const hit = results.find((r) => r?.rawValue);
+      if (hit?.rawValue) return String(hit.rawValue).trim();
+    } catch {
+      // Fall through to jsQR
+    }
+  }
+
+  // 2. Fallback: jsQR with standard + high-contrast grayscale passes for glossy/gold QRIS standees
   const { default: jsQR } = await import('jsqr');
-  for (const maxDim of [1200, 760]) {
+  for (const maxDim of [1100, 760]) {
     const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
     const w = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
     const h = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
@@ -113,10 +127,34 @@ async function decodeQrFromImageFile(file) {
     ctx.fillRect(0, 0, w, h);
     ctx.drawImage(img, 0, 0, w, h);
     const imgData = ctx.getImageData(0, 0, w, h);
-    const decoded = jsQR(imgData.data, w, h, { inversionAttempts: 'attemptBoth' });
-    if (decoded?.data) return decoded.data.trim();
+    const direct = jsQR(imgData.data, w, h, { inversionAttempts: 'attemptBoth' });
+    if (direct?.data) return direct.data.trim();
+
+    // High-contrast binarization pass for shadowed/metallic gold backgrounds
+    const data = imgData.data;
+    let sum = 0;
+    const gray = new Uint8Array(w * h);
+    for (let i = 0, p = 0; i < data.length; i += 4, p += 1) {
+      const g = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+      gray[p] = g;
+      sum += g;
+    }
+    const mean = sum / Math.max(1, gray.length);
+    for (const offset of [-12, 0, -24]) {
+      const thr = mean + offset;
+      const bw = new Uint8ClampedArray(data.length);
+      for (let p = 0, i = 0; p < gray.length; p += 1, i += 4) {
+        const v = gray[p] < thr ? 0 : 255;
+        bw[i] = v;
+        bw[i + 1] = v;
+        bw[i + 2] = v;
+        bw[i + 3] = 255;
+      }
+      const binHit = jsQR(bw, w, h, { inversionAttempts: 'attemptBoth' });
+      if (binHit?.data) return binHit.data.trim();
+    }
   }
-  throw new Error('Kode QR tidak terdeteksi di foto. Pastikan foto stiker QRIS jelas, terang, dan tidak terpotong.');
+  throw new Error('Kode QR tidak terdeteksi di foto. Coba foto tegak lurus dari depan stiker QRIS atau paste string-nya.');
 }
 
 function formatEventDate(raw) {
