@@ -200,11 +200,11 @@ const TAB_META = {
   orders: { label: 'Transaksi & Antrean', group: 'Manajemen Kasir & POS' },
   shifts: { label: 'Shift & Kas Laci', group: 'Manajemen Kasir & POS' },
   profit: { label: 'Grafik BI & Laba Rugi', group: 'Manajemen Kasir & POS' },
+  menu: { label: 'Menu, Resep & Foto', group: 'Manajemen Kasir & POS' },
   inventory: { label: 'Stok Bahan & Porsi', group: 'Manajemen Kasir & POS' },
   tables: { label: 'QR Meja', group: 'Manajemen Kasir & POS' },
   staff: { label: 'Akun Staf & Kasir', group: 'Manajemen Kasir & POS' },
   landing: { label: 'Konten Landing Page', group: 'Manajemen Konten' },
-  menu: { label: 'Menu & Foto', group: 'Manajemen Konten' },
   outlets: { label: 'Lokasi & Jam Buka', group: 'Manajemen Konten' },
   journal: { label: 'Journal & Cerita', group: 'Manajemen Konten' },
 };
@@ -1130,6 +1130,21 @@ export function AdminPage() {
 
             <button
               type="button"
+              aria-current={activeTab === 'menu' ? 'page' : undefined}
+              className={`sm-adm-nav__btn${activeTab === 'menu' ? ' sm-adm-nav__btn--active' : ''}`}
+              onClick={() => setActiveTab('menu')}
+            >
+              <span className="sm-adm-nav__left">
+                <span className="sm-adm-nav__icon">
+                  <IconCoffee size={17} />
+                </span>
+                <span className="sm-adm-nav__label">Menu, Resep &amp; Foto</span>
+              </span>
+              <span className="sm-adm-count">{productsList.length}</span>
+            </button>
+
+            <button
+              type="button"
               aria-current={activeTab === 'inventory' ? 'page' : undefined}
               className={`sm-adm-nav__btn${activeTab === 'inventory' ? ' sm-adm-nav__btn--active' : ''}`}
               onClick={() => setActiveTab('inventory')}
@@ -1188,21 +1203,6 @@ export function AdminPage() {
                 </span>
                 <span className="sm-adm-nav__label">Konten Landing Page</span>
               </span>
-            </button>
-
-            <button
-              type="button"
-              aria-current={activeTab === 'menu' ? 'page' : undefined}
-              className={`sm-adm-nav__btn${activeTab === 'menu' ? ' sm-adm-nav__btn--active' : ''}`}
-              onClick={() => setActiveTab('menu')}
-            >
-              <span className="sm-adm-nav__left">
-                <span className="sm-adm-nav__icon">
-                  <IconCoffee size={17} />
-                </span>
-                <span className="sm-adm-nav__label">Menu &amp; Foto</span>
-              </span>
-              <span className="sm-adm-count">{productsList.length}</span>
             </button>
 
             <button
@@ -2305,8 +2305,8 @@ export function AdminPage() {
                 <section className="sm-adm-section">
                   <header className="sm-adm-head">
                     <div>
-                      <p className="sm-adm-eyebrow">Sinkron Website · QR Meja · Kasir POS</p>
-                      <h1>Kelola Menu &amp; Foto Produk</h1>
+                      <p className="sm-adm-eyebrow">Manajemen Kasir &amp; POS · Sinkron Website &amp; QR Meja</p>
+                      <h1>Kelola Menu, Resep &amp; Foto</h1>
                       <p className="sm-adm-head__desc">
                         Tambah menu baru, atur harga jual &amp; stok, atau ganti foto produk langsung dari satu tempat.
                       </p>
