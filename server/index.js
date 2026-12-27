@@ -15,6 +15,12 @@ import {
   verifyPin,
 } from './db.js';
 import { getMailerStatus, isValidEmail, sendInquiryReplyEmail } from './mailer.js';
+import {
+  generateBcaDynamicQris,
+  getBcaSnapPublicStatus,
+  queryBcaQrisStatus,
+  verifyBcaNotifySignature,
+} from './bcaSnap.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UPLOADS_DIR = path.resolve(__dirname, '../public/uploads');
@@ -131,6 +137,29 @@ function readBody(req, maxBytes = MAX_BODY_BYTES) {
         reject(Object.assign(new Error('Invalid JSON body'), { status: 400 }));
       }
     });
+    req.on('error', reject);
+  });
+}
+
+function readRawBody(req, maxBytes = 1024 * 1024) {
+  if (req.body !== undefined && req.body !== null) {
+    if (typeof req.body === 'string') return Promise.resolve(req.body);
+    if (Buffer.isBuffer(req.body)) return Promise.resolve(req.body.toString('utf8'));
+    if (typeof req.body === 'object') return Promise.resolve(JSON.stringify(req.body));
+  }
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(Object.assign(new Error('Payload too large'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
 }
@@ -1108,7 +1137,7 @@ export async function handleRequest(req, res) {
     return sendJson(req, res, 201, { inquiry: rows[0] });
   }
 
-  // Fast combined catalog + tables + feature flags endpoint for /order
+  // Fast combined catalog + tables + feature flags + BCA SNAP status endpoint for /order & /kasir
   if (method === 'GET' && pathname === '/api/public/order-catalog') {
     const [menuRes, tablesRes, features] = await Promise.all([
       pool.query(
@@ -1119,13 +1148,204 @@ export async function handleRequest(req, res) {
       ),
       getFeatureFlags(pool),
     ]);
+    const bcaSnap = getBcaSnapPublicStatus();
     return sendJson(
       req,
       res,
       200,
-      { products: menuRes.rows, tables: tablesRes.rows, features },
+      {
+        products: menuRes.rows,
+        tables: tablesRes.rows,
+        features,
+        bcaSnap: { enabled: bcaSnap.enabled, mode: bcaSnap.mode },
+      },
       { 'Cache-Control': 'no-store' }
     );
+  }
+
+  // --- BCA OPEN API SNAP BI: QRIS MPM GENERATE, QUERY & AUTO-LUNAS WEBHOOK ---
+  if (method === 'GET' && pathname === '/api/payments/bca/status') {
+    const st = getBcaSnapPublicStatus();
+    return sendJson(req, res, 200, { enabled: st.enabled, mode: st.mode }, { 'Cache-Control': 'no-store' });
+  }
+
+  if (method === 'POST' && pathname === '/api/payments/bca/qris') {
+    const st = getBcaSnapPublicStatus();
+    if (!st.enabled) {
+      return sendJson(req, res, 503, {
+        error: 'BCA SNAP BI belum dikonfigurasi di environment server.',
+        code: 'BCA_SNAP_NOT_CONFIGURED',
+      });
+    }
+    const body = await readBody(req);
+    const amount = Math.round(Number(body.amount) || 0);
+    const outletSlug = normalizeOutletSlug(body.outletSlug);
+    if (!Number.isFinite(amount) || amount < 100 || amount > 50000000) {
+      return sendJson(req, res, 400, { error: 'Nominal QRIS tidak valid.' });
+    }
+    const partnerRef = `SM${Date.now()}${crypto.randomInt(1000, 9999)}`;
+    const qr = await generateBcaDynamicQris({
+      partnerReferenceNo: partnerRef,
+      amount,
+      validityMinutes: 10,
+      outletSlug,
+    });
+    await pool.query(
+      `INSERT INTO qris_payments (partner_ref, bca_ref, outlet_slug, amount, qr_content, provider, status, meta)
+       VALUES ($1, $2, $3, $4, $5, 'bca_snap', 'pending', $6::jsonb)`,
+      [
+        qr.partnerReferenceNo,
+        qr.referenceNo,
+        outletSlug,
+        amount,
+        qr.qrContent,
+        JSON.stringify({ mode: qr.mode, validUntil: qr.validUntil }),
+      ]
+    );
+    return sendJson(
+      req,
+      res,
+      201,
+      {
+        partnerRef: qr.partnerReferenceNo,
+        bcaRef: qr.referenceNo,
+        qrContent: qr.qrContent,
+        amount,
+        validUntil: qr.validUntil,
+        mode: qr.mode,
+      },
+      { 'Cache-Control': 'no-store' }
+    );
+  }
+
+  const bcaQrisStatusMatch = pathname.match(/^\/api\/payments\/bca\/qris\/([A-Za-z0-9_-]{6,64})$/);
+  if (method === 'GET' && bcaQrisStatusMatch) {
+    const partnerRef = bcaQrisStatusMatch[1];
+    const { rows } = await pool.query('SELECT * FROM qris_payments WHERE partner_ref = $1', [partnerRef]);
+    const rec = rows[0];
+    if (!rec) return sendJson(req, res, 404, { error: 'Referensi QRIS tidak ditemukan.' });
+    if (rec.status === 'paid') {
+      return sendJson(
+        req,
+        res,
+        200,
+        {
+          partnerRef: rec.partner_ref,
+          bcaRef: rec.bca_ref,
+          status: 'paid',
+          paid: true,
+          paidAt: rec.paid_at,
+          amount: rec.amount,
+        },
+        { 'Cache-Control': 'no-store' }
+      );
+    }
+
+    // Active SNAP Inquiry fallback when webhook has not arrived yet
+    if (getBcaSnapPublicStatus().enabled) {
+      try {
+        const q = await queryBcaQrisStatus({
+          originalPartnerReferenceNo: rec.partner_ref,
+          originalReferenceNo: rec.bca_ref,
+        });
+        if (q.paid) {
+          const { rows: updated } = await pool.query(
+            `UPDATE qris_payments
+             SET status = 'paid', paid_at = NOW(), bca_ref = COALESCE(NULLIF($2, ''), bca_ref),
+                 meta = meta || $3::jsonb, updated_at = NOW()
+             WHERE partner_ref = $1
+             RETURNING *`,
+            [rec.partner_ref, q.referenceNo || '', JSON.stringify({ queryResult: q.raw })]
+          );
+          broadcastSse('payment-paid', { partnerRef: rec.partner_ref, amount: rec.amount });
+          return sendJson(
+            req,
+            res,
+            200,
+            {
+              partnerRef: rec.partner_ref,
+              bcaRef: updated[0]?.bca_ref || rec.bca_ref,
+              status: 'paid',
+              paid: true,
+              paidAt: updated[0]?.paid_at,
+              amount: rec.amount,
+            },
+            { 'Cache-Control': 'no-store' }
+          );
+        }
+      } catch {
+        // Keep status pending if transient sandbox/network hiccup occurs during poll
+      }
+    }
+
+    return sendJson(
+      req,
+      res,
+      200,
+      {
+        partnerRef: rec.partner_ref,
+        bcaRef: rec.bca_ref,
+        status: rec.status,
+        paid: false,
+        amount: rec.amount,
+      },
+      { 'Cache-Control': 'no-store' }
+    );
+  }
+
+  // Official BCA SNAP BI QRIS MPM Payment Notification Webhook
+  if (
+    method === 'POST' &&
+    (pathname === '/api/v1.0/qr/qr-mpm-notify' || pathname === '/openapi/v1.0/qr/qr-mpm-notify')
+  ) {
+    const rawBody = await readRawBody(req);
+    const sigCheck = verifyBcaNotifySignature({ req, rawBody, endpointPath: pathname });
+    if (!sigCheck.valid) {
+      return sendJson(req, res, 401, {
+        responseCode: '4015200',
+        responseMessage: `Unauthorized. ${sigCheck.reason}`,
+      });
+    }
+    let body = {};
+    try {
+      body = rawBody ? JSON.parse(rawBody) : {};
+    } catch {
+      return sendJson(req, res, 400, { responseCode: '4005200', responseMessage: 'Invalid JSON payload' });
+    }
+    const partnerRef = String(body.originalPartnerReferenceNo || body.partnerReferenceNo || '').trim();
+    const bcaRef = String(body.originalReferenceNo || body.referenceNo || '').trim();
+    const txStatus = String(body.latestTransactionStatus || '');
+    const isPaid = txStatus === '00' || String(body.transactionStatusDesc || '').toLowerCase() === 'success';
+    if (!partnerRef) {
+      return sendJson(req, res, 400, {
+        responseCode: '4005202',
+        responseMessage: 'Missing Mandatory Field originalPartnerReferenceNo',
+      });
+    }
+    if (isPaid) {
+      const { rows } = await pool.query(
+        `UPDATE qris_payments
+         SET status = 'paid',
+             paid_at = COALESCE(paid_at, NOW()),
+             bca_ref = COALESCE(NULLIF($2, ''), bca_ref),
+             meta = meta || $3::jsonb,
+             updated_at = NOW()
+         WHERE partner_ref = $1
+         RETURNING *`,
+        [partnerRef, bcaRef, JSON.stringify({ webhook: body, verifiedBy: sigCheck.method })]
+      );
+      if (rows[0]?.order_id) {
+        await pool.query(
+          "UPDATE orders SET payment_paid = TRUE, updated_at = NOW() WHERE id = $1",
+          [rows[0].order_id]
+        );
+      }
+      broadcastSse('payment-paid', { partnerRef, bcaRef, amount: rows[0]?.amount || null });
+    }
+    return sendJson(req, res, 200, {
+      responseCode: '2005200',
+      responseMessage: 'Successful',
+    });
   }
 
   if (method === 'GET' && pathname === '/api/public/menu') {
@@ -1528,6 +1748,7 @@ export async function handleRequest(req, res) {
       ingredients: ingRes.rows.map((i) => sanitizeIngredientRow(i, isOwner)),
       inquiries: inqRes.rows,
       emailDelivery: getMailerStatus(),
+      bcaSnapStatus: isOwner ? getBcaSnapPublicStatus() : { enabled: getBcaSnapPublicStatus().enabled, mode: getBcaSnapPublicStatus().mode },
       stats: {
         ordersToday: revRes.rows[0]?.orders_today || 0,
         revenueToday: isOwner ? revRes.rows[0]?.revenue_today || 0 : null,

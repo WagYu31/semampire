@@ -306,6 +306,10 @@ export function TableOrderPage() {
     const cached = readCachedCatalog();
     return cached?.features && typeof cached.features === 'object' ? cached.features : {};
   });
+  const [bcaSnap, setBcaSnap] = useState({ enabled: false, mode: 'sandbox' });
+  const [bcaQrisSession, setBcaQrisSession] = useState(null);
+  const [bcaQrisLoading, setBcaQrisLoading] = useState(false);
+  const bcaAutoPaidRef = useRef('');
   const [priceOverrides, setPriceOverrides] = useState(() => loadPriceOverrides());
 
   const tableNumber = mejaParam;
@@ -376,6 +380,9 @@ export function TableOrderPage() {
       if (res.features && typeof res.features === 'object') {
         setLoyaltyPointsEnabled(res.features.loyaltyPointsEnabled !== false);
         setSiteFeatures(res.features);
+      }
+      if (res.bcaSnap) {
+        setBcaSnap(res.bcaSnap);
       }
       if (Array.isArray(res.products) && Array.isArray(res.tables)) {
         writeCachedCatalog(res.products, res.tables, res.features);
@@ -795,16 +802,55 @@ export function TableOrderPage() {
   const totalItems = useMemo(() => liveCart.reduce((s, i) => s + i.qty, 0), [liveCart]);
   const totals = useMemo(() => computeTotals(liveCart, { taxEnabled: true }), [liveCart]);
 
-  const qrisInfo = useMemo(() => {
-    if (!pendingOrderNumber || totals.total <= 0) {
-      return { payload: '', isLive: false, merchantName: 'SEMAMPIRE COFFEE', acquirer: 'Simulasi' };
+  // Auto-generate official BCA SNAP dynamic QRIS for customer /order when configured
+  useEffect(() => {
+    if (sheetStep !== 'qris' || totals.total <= 0) {
+      setBcaQrisSession(null);
+      setBcaQrisLoading(false);
+      bcaAutoPaidRef.current = '';
+      return undefined;
     }
-    return buildQrisPayload({
-      staticQris: resolveBranchQrisStatic(siteFeatures, activeOutletSlug),
-      orderNumber: pendingOrderNumber,
-      amount: totals.total,
-    });
-  }, [siteFeatures, activeOutletSlug, pendingOrderNumber, totals.total]);
+    if (!bcaSnap.enabled) return undefined;
+    let cancelled = false;
+    setBcaQrisLoading(true);
+    posApi
+      .createBcaQris({ amount: totals.total, outletSlug: activeOutletSlug })
+      .then((res) => {
+        if (!cancelled) setBcaQrisSession(res);
+      })
+      .catch(() => {
+        // Fallback seamlessly to configured static-to-dynamic EMVCo QRIS
+      })
+      .finally(() => {
+        if (!cancelled) setBcaQrisLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sheetStep, totals.total, bcaSnap.enabled, activeOutletSlug]);
+
+  const qrisInfo = useMemo(() => {
+    if (bcaQrisSession?.qrContent) {
+      return {
+        payload: bcaQrisSession.qrContent,
+        isLive: true,
+        isAutoSnap: true,
+        merchantName: 'SEMAMPIRE COFFEE',
+        acquirer: 'BCA SNAP',
+      };
+    }
+    if (!pendingOrderNumber || totals.total <= 0) {
+      return { payload: '', isLive: false, isAutoSnap: false, merchantName: 'SEMAMPIRE COFFEE', acquirer: 'Simulasi' };
+    }
+    return {
+      ...buildQrisPayload({
+        staticQris: resolveBranchQrisStatic(siteFeatures, activeOutletSlug),
+        orderNumber: pendingOrderNumber,
+        amount: totals.total,
+      }),
+      isAutoSnap: false,
+    };
+  }, [bcaQrisSession, siteFeatures, activeOutletSlug, pendingOrderNumber, totals.total]);
   const qrisPayload = qrisInfo.payload;
 
   const addItem = (product) => {
@@ -1043,12 +1089,47 @@ export function TableOrderPage() {
   const handleSimulateQrisPaid = () => {
     submitOrder({
       method: 'qris',
-      label: 'QRIS Meja',
+      label: qrisInfo.isAutoSnap
+        ? 'QRIS BCA Auto'
+        : qrisInfo.isLive
+          ? `QRIS ${qrisInfo.acquirer}`
+          : 'QRIS Meja',
       paid: true,
-      refId: `QRM${Date.now().toString().slice(-7)}`,
-      simulated: true,
+      refId: bcaQrisSession?.bcaRef || bcaQrisSession?.partnerRef || `QRM${Date.now().toString().slice(-7)}`,
+      simulated: !qrisInfo.isLive,
     });
   };
+
+  // Auto-poll BCA SNAP status on customer /order QRIS sheet -> auto-complete on paid webhook
+  useEffect(() => {
+    const partnerRef = bcaQrisSession?.partnerRef;
+    if (sheetStep !== 'qris' || !partnerRef || submitting) return undefined;
+    let stopped = false;
+    const poll = async () => {
+      if (stopped || bcaAutoPaidRef.current === partnerRef) return;
+      try {
+        const res = await posApi.checkBcaQrisStatus(partnerRef);
+        if (!stopped && res?.paid && bcaAutoPaidRef.current !== partnerRef) {
+          bcaAutoPaidRef.current = partnerRef;
+          submitOrder({
+            method: 'qris',
+            label: 'QRIS BCA Auto',
+            paid: true,
+            refId: res.bcaRef || partnerRef,
+            partnerRef,
+            simulated: false,
+          });
+        }
+      } catch {
+        // retry next tick
+      }
+    };
+    const timer = setInterval(poll, 2500);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [sheetStep, bcaQrisSession, submitting]);
 
   const currentStepIdx = trackedOrder
     ? Math.max(0, STATUS_STEPS.indexOf(trackedOrder.status || 'new'))
@@ -2114,18 +2195,26 @@ export function TableOrderPage() {
                 <p className="cw-to-qris__amount">{formatIDR(totals.total)}</p>
 
                 <div className="cw-to-qris__code">
-                  <QrCodeSvg
-                    value={qrisPayload}
-                    size={210}
-                    darkColor="#09090b"
-                    label={`QRIS ${qrisInfo.acquirer} sebesar ${formatIDR(totals.total)}`}
-                  />
+                  {bcaQrisLoading ? (
+                    <p style={{ padding: '72px 12px', fontSize: '0.84rem', color: '#6e6e73' }}>
+                      Menyiapkan QRIS BCA...
+                    </p>
+                  ) : (
+                    <QrCodeSvg
+                      value={qrisPayload}
+                      size={210}
+                      darkColor="#09090b"
+                      label={`QRIS ${qrisInfo.acquirer} sebesar ${formatIDR(totals.total)}`}
+                    />
+                  )}
                 </div>
 
                 <p className="cw-to-qris__timer" role="status" aria-live="polite">
-                  {qrisInfo.isLive
-                    ? `QRIS ${qrisInfo.acquirer} · Nominal otomatis terkunci · Berlaku ${formatCountdown(qrisCountdown)}`
-                    : `Berlaku ${formatCountdown(qrisCountdown)} · Nominal otomatis terkunci`}
+                  {qrisInfo.isAutoSnap
+                    ? `Menunggu verifikasi otomatis BCA · Berlaku ${formatCountdown(qrisCountdown)}`
+                    : qrisInfo.isLive
+                      ? `QRIS ${qrisInfo.acquirer} · Nominal otomatis terkunci · Berlaku ${formatCountdown(qrisCountdown)}`
+                      : `Berlaku ${formatCountdown(qrisCountdown)} · Nominal otomatis terkunci`}
                 </p>
               </div>
 

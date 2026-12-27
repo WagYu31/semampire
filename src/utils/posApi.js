@@ -106,6 +106,12 @@ export const posApi = {
     request(`/api/public/orders/batch?ids=${encodeURIComponent((ids || []).join(','))}`),
   getGoogleReviews: (slug) => request(`/api/public/google-reviews/${encodeURIComponent(slug)}`),
 
+  // BCA Open API SNAP BI — Dynamic QRIS Auto-LUNAS
+  getBcaSnapStatus: () => request('/api/payments/bca/status'),
+  createBcaQris: (payload) => request('/api/payments/bca/qris', { method: 'POST', body: payload }),
+  checkBcaQrisStatus: (partnerRef) =>
+    request(`/api/payments/bca/qris/${encodeURIComponent(partnerRef)}`),
+
   // Customer Member App (isolated session & loyalty points)
   customerMe: () => request('/api/customer/me'),
   customerRegister: (payload) =>

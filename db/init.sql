@@ -210,3 +210,20 @@ CREATE TABLE IF NOT EXISTS uploaded_assets (
   data BYTEA NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS qris_payments (
+  partner_ref TEXT PRIMARY KEY,
+  bca_ref TEXT NOT NULL DEFAULT '',
+  order_id TEXT REFERENCES orders(id) ON DELETE SET NULL,
+  outlet_slug TEXT NOT NULL DEFAULT 'blok-m',
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  qr_content TEXT NOT NULL,
+  provider TEXT NOT NULL DEFAULT 'bca_snap',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'paid', 'expired', 'failed')),
+  paid_at TIMESTAMPTZ,
+  meta JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_qris_payments_status ON qris_payments(status, created_at DESC);

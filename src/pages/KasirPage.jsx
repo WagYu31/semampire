@@ -355,6 +355,11 @@ export function KasirPage() {
   const [orders, setOrders] = useState([]);
   const [tables, setTables] = useState(DEFAULT_TABLES);
   const [siteFeatures, setSiteFeatures] = useState(() => loadOfflineSnapshot()?.features || {});
+  const [bcaSnap, setBcaSnap] = useState({ enabled: false, mode: 'sandbox' });
+  const [bcaQrisSession, setBcaQrisSession] = useState(null);
+  const [bcaQrisLoading, setBcaQrisLoading] = useState(false);
+  const [bcaQrisError, setBcaQrisError] = useState('');
+  const bcaAutoPaidRef = useRef('');
 
   // Offline-First Ring 1 Resilience & Closing Sync Queue state
   const [offlineMode, setOfflineMode] = useState(false);
@@ -514,6 +519,9 @@ export function KasirPage() {
       }
       if (publicCatRes?.features) {
         setSiteFeatures(publicCatRes.features);
+      }
+      if (publicCatRes?.bcaSnap) {
+        setBcaSnap(publicCatRes.bcaSnap);
       }
       setOfflineMode(false);
       saveOfflineSnapshot({
@@ -845,16 +853,90 @@ export function KasirPage() {
     return () => clearInterval(id);
   }, [checkoutOpen, payTab]);
 
-  const qrisInfo = useMemo(() => {
-    if (!pendingOrderNumber || checkoutTotal <= 0) {
-      return { payload: '', isLive: false, merchantName: 'SEMAMPIRE COFFEE', acquirer: 'Simulasi' };
+  // Auto-generate official BCA SNAP dynamic QRIS when configured & online
+  useEffect(() => {
+    if (!checkoutOpen || payTab !== 'qris' || checkoutTotal <= 0) {
+      setBcaQrisSession(null);
+      setBcaQrisLoading(false);
+      setBcaQrisError('');
+      bcaAutoPaidRef.current = '';
+      return undefined;
     }
-    return buildQrisPayload({
-      staticQris: resolveBranchQrisStatic(siteFeatures, effectiveOutlet),
-      orderNumber: pendingOrderNumber,
-      amount: checkoutTotal,
-    });
-  }, [siteFeatures, effectiveOutlet, pendingOrderNumber, checkoutTotal]);
+    if (!bcaSnap.enabled || !isOnline || offlineMode) return undefined;
+    let cancelled = false;
+    setBcaQrisLoading(true);
+    setBcaQrisError('');
+    setBcaQrisSession(null);
+    posApi
+      .createBcaQris({ amount: checkoutTotal, outletSlug: effectiveOutlet })
+      .then((res) => {
+        if (!cancelled) setBcaQrisSession(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setBcaQrisError(err.message || 'BCA SNAP sementara tidak merespons, beralih ke QRIS statis.');
+      })
+      .finally(() => {
+        if (!cancelled) setBcaQrisLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [checkoutOpen, payTab, checkoutTotal, bcaSnap.enabled, isOnline, offlineMode, effectiveOutlet]);
+
+  // Auto-poll BCA SNAP payment status every 2.5s -> auto-finalize order the instant BCA marks PAID
+  useEffect(() => {
+    const partnerRef = bcaQrisSession?.partnerRef;
+    if (!checkoutOpen || payTab !== 'qris' || !partnerRef || submittingOrder) return undefined;
+    let stopped = false;
+    const poll = async () => {
+      if (stopped || bcaAutoPaidRef.current === partnerRef) return;
+      try {
+        const res = await posApi.checkBcaQrisStatus(partnerRef);
+        if (!stopped && res?.paid && bcaAutoPaidRef.current !== partnerRef) {
+          bcaAutoPaidRef.current = partnerRef;
+          toast.success('Pembayaran QRIS BCA Diterima!', `Otomatis LUNAS · Ref ${res.bcaRef || partnerRef}`);
+          finalizeOrder({
+            method: 'qris',
+            label: 'QRIS BCA Auto',
+            refId: res.bcaRef || partnerRef,
+            partnerRef,
+            simulated: false,
+          });
+        }
+      } catch {
+        // Retry on next interval
+      }
+    };
+    const timer = setInterval(poll, 2500);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [checkoutOpen, payTab, bcaQrisSession, submittingOrder, finalizeOrder, toast]);
+
+  const qrisInfo = useMemo(() => {
+    if (bcaQrisSession?.qrContent) {
+      return {
+        payload: bcaQrisSession.qrContent,
+        isLive: true,
+        isAutoSnap: true,
+        snapMode: bcaQrisSession.mode || bcaSnap.mode,
+        merchantName: 'SEMAMPIRE COFFEE',
+        acquirer: 'BCA SNAP',
+      };
+    }
+    if (!pendingOrderNumber || checkoutTotal <= 0) {
+      return { payload: '', isLive: false, isAutoSnap: false, merchantName: 'SEMAMPIRE COFFEE', acquirer: 'Simulasi' };
+    }
+    return {
+      ...buildQrisPayload({
+        staticQris: resolveBranchQrisStatic(siteFeatures, effectiveOutlet),
+        orderNumber: pendingOrderNumber,
+        amount: checkoutTotal,
+      }),
+      isAutoSnap: false,
+    };
+  }, [bcaQrisSession, bcaSnap.mode, siteFeatures, effectiveOutlet, pendingOrderNumber, checkoutTotal]);
   const qrisPayload = qrisInfo.payload;
 
   const addToCart = (product, modifierIds = [], customNote = '') => {
@@ -2897,9 +2979,11 @@ export function KasirPage() {
                   <span
                     className={`cw-pos-qris-sim-tag${qrisInfo.isLive ? ' cw-pos-qris-sim-tag--live' : ''}`}
                   >
-                    {qrisInfo.isLive
-                      ? `QRIS ${qrisInfo.acquirer} · Nominal Terkunci`
-                      : 'Simulasi · Atur QRIS BCA di Admin Studio'}
+                    {qrisInfo.isAutoSnap
+                      ? `BCA SNAP Auto-LUNAS (${qrisInfo.snapMode === 'production' ? 'Live' : 'Sandbox'})`
+                      : qrisInfo.isLive
+                        ? `QRIS ${qrisInfo.acquirer} · Nominal Terkunci`
+                        : 'Simulasi · Atur QRIS BCA di Admin Studio'}
                   </span>
                 </div>
 
@@ -2907,19 +2991,32 @@ export function KasirPage() {
                 <p className="cw-pos-qris-amount">{formatIDR(checkoutTotal)}</p>
 
                 <div className="cw-pos-qris-matrix">
-                  <QrCodeSvg
-                    value={qrisPayload}
-                    size={196}
-                    darkColor="#09090b"
-                    label={`Kode QRIS ${qrisInfo.acquirer} sebesar ${formatIDR(checkoutTotal)}`}
-                  />
+                  {bcaQrisLoading ? (
+                    <p className="cw-pos-muted" style={{ padding: '72px 12px', textAlign: 'center' }}>
+                      Membuat QRIS Dinamis dari BCA SNAP...
+                    </p>
+                  ) : (
+                    <QrCodeSvg
+                      value={qrisPayload}
+                      size={196}
+                      darkColor="#09090b"
+                      label={`Kode QRIS ${qrisInfo.acquirer} sebesar ${formatIDR(checkoutTotal)}`}
+                    />
+                  )}
                 </div>
 
                 <p className="cw-pos-qris-status" role="status" aria-live="polite">
-                  {qrisInfo.isLive
-                    ? `Scan dengan mobile banking / e-wallet · Cek notif Merchant ${qrisInfo.acquirer} · ${formatCountdown(qrisCountdown)}`
-                    : `Menunggu pembayaran pelanggan · Berlaku ${formatCountdown(qrisCountdown)}`}
+                  {qrisInfo.isAutoSnap
+                    ? `Menunggu webhook otomatis BCA · Cek status tiap 2,5 dtk · ${formatCountdown(qrisCountdown)}`
+                    : qrisInfo.isLive
+                      ? `Scan dengan mobile banking / e-wallet · Cek notif Merchant ${qrisInfo.acquirer} · ${formatCountdown(qrisCountdown)}`
+                      : `Menunggu pembayaran pelanggan · Berlaku ${formatCountdown(qrisCountdown)}`}
                 </p>
+                {bcaQrisError && (
+                  <p className="cw-pos-muted" style={{ fontSize: '0.74rem', marginTop: 4 }}>
+                    {bcaQrisError}
+                  </p>
+                )}
 
                 <details className="cw-pos-qris-payload">
                   <summary>Lihat Payload EMVCo Dinamis (Tag 54 terkunci)</summary>

@@ -345,6 +345,12 @@ export function AdminPage() {
     provider: null,
     sender: null,
   });
+  const [bcaSnapStatus, setBcaSnapStatus] = useState({
+    enabled: false,
+    mode: 'sandbox',
+    missing: [],
+    webhookPath: '/api/v1.0/qr/qr-mpm-notify',
+  });
   const replyDialogRef = useRef(null);
 
   const showToast = useCallback(
@@ -407,6 +413,7 @@ export function AdminPage() {
       setIngredientsList(Array.isArray(data.ingredients) ? data.ingredients : []);
       setInquiries(Array.isArray(data.inquiries) ? data.inquiries : []);
       setEmailDelivery(data.emailDelivery || { configured: false, provider: null, sender: null });
+      if (data.bcaSnapStatus) setBcaSnapStatus(data.bcaSnapStatus);
       setOrders(Array.isArray(ordersRes.orders) ? ordersRes.orders : []);
       setTables(Array.isArray(tablesRes.tables) ? tablesRes.tables : []);
       setOpenShiftsCount(
@@ -1773,6 +1780,30 @@ export function AdminPage() {
                                   )}
                                 </div>
                               )}
+                            </div>
+
+                            <div className="sm-adm-qris-slot">
+                              <div className="sm-adm-qris-slot__head">
+                                <div>
+                                  <strong>
+                                    Auto-LUNAS Webhook (BCA Open API SNAP BI) ·{' '}
+                                    {bcaSnapStatus.enabled
+                                      ? `Aktif (${bcaSnapStatus.mode === 'production' ? 'Production' : 'Sandbox'})`
+                                      : 'Menunggu Env Variable'}
+                                  </strong>
+                                  <small>
+                                    {bcaSnapStatus.enabled
+                                      ? 'Kasir & /order otomatis membuat QR dari BCA SNAP dan berubah LUNAS real-time tanpa klik manual.'
+                                      : `Pasang di Vercel Environment Variables: ${(bcaSnapStatus.missing || []).join(', ')}`}
+                                  </small>
+                                </div>
+                              </div>
+                              <div style={{ fontSize: '0.74rem', color: '#6e6e73', lineHeight: 1.5 }}>
+                                Webhook Callback URL:{' '}
+                                <code style={{ background: '#ffffff', padding: '2px 7px', borderRadius: 6, color: '#1d1d1f' }}>
+                                  {`${typeof window !== 'undefined' ? window.location.origin : 'https://semampire.vercel.app'}${bcaSnapStatus.webhookPath || '/api/v1.0/qr/qr-mpm-notify'}`}
+                                </code>
+                              </div>
                             </div>
 
                             <div className="sm-adm-qris-foot">
