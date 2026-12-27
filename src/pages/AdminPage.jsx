@@ -46,10 +46,12 @@ import { useCms } from '../context/CmsContext';
 import { siteConfig } from '../data/site';
 import { downloadCsv, OUTLET_LABELS, OUTLETS } from '../utils/modifiers';
 import {
+  buildQrisPayload,
   buildTableOrderUrl,
   CATEGORY_LABELS,
   formatIDR,
   ORDER_STATUS_META,
+  parseQrisPayload,
 } from '../utils/pos';
 import { posApi } from '../utils/posApi';
 import { buildQrSvgString } from '../utils/qr';
@@ -88,6 +90,33 @@ function fileToDataUrl(file) {
     reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
     reader.readAsDataURL(file);
   });
+}
+
+async function decodeQrFromImageFile(file) {
+  const dataUrl = await fileToDataUrl(file);
+  const img = await new Promise((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('File gambar tidak bisa dibaca.'));
+    el.src = dataUrl;
+  });
+  const { default: jsQR } = await import('jsqr');
+  for (const maxDim of [1200, 760]) {
+    const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+    const w = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
+    const h = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const decoded = jsQR(imgData.data, w, h, { inversionAttempts: 'attemptBoth' });
+    if (decoded?.data) return decoded.data.trim();
+  }
+  throw new Error('Kode QR tidak terdeteksi di foto. Pastikan foto stiker QRIS jelas, terang, dan tidak terpotong.');
 }
 
 function formatEventDate(raw) {
@@ -234,8 +263,15 @@ export function AdminPage() {
   const [featuresDraft, setFeaturesDraft] = useState({
     loyaltyPointsEnabled: true,
     pointsPerAmount: 10000,
+    qrisStaticBlokM: '',
+    qrisStaticSubud: '',
   });
   const [togglingLoyalty, setTogglingLoyalty] = useState(false);
+  const [qrisPanelOpen, setQrisPanelOpen] = useState(false);
+  const [qrisDraftBlokM, setQrisDraftBlokM] = useState('');
+  const [qrisDraftSubud, setQrisDraftSubud] = useState('');
+  const [savingQris, setSavingQris] = useState(false);
+  const [decodingQrSlot, setDecodingQrSlot] = useState('');
   const [productsList, setProductsList] = useState([]);
   const [ingredientsList, setIngredientsList] = useState([]);
   const [inquiries, setInquiries] = useState([]);
@@ -318,10 +354,16 @@ export function AdminPage() {
       setOutletsDraft(Array.isArray(data.outlets) ? data.outlets : []);
       setJournalDraft(Array.isArray(data.journal) ? data.journal : []);
       if (data.features && typeof data.features === 'object') {
+        const qBlokM = String(data.features.qrisStaticBlokM || '');
+        const qSubud = String(data.features.qrisStaticSubud || '');
         setFeaturesDraft({
           loyaltyPointsEnabled: data.features.loyaltyPointsEnabled !== false,
           pointsPerAmount: Number(data.features.pointsPerAmount) || 10000,
+          qrisStaticBlokM: qBlokM,
+          qrisStaticSubud: qSubud,
         });
+        setQrisDraftBlokM(qBlokM);
+        setQrisDraftSubud(qSubud);
       }
       setProductsList(Array.isArray(data.products) ? data.products : []);
       setIngredientsList(Array.isArray(data.ingredients) ? data.ingredients : []);
@@ -438,6 +480,114 @@ export function AdminPage() {
       setErrorMsg(err.message || 'Gagal menyimpan Landing Page.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const qrisBlokMParsed = useMemo(
+    () => (qrisDraftBlokM.trim() ? parseQrisPayload(qrisDraftBlokM) : null),
+    [qrisDraftBlokM]
+  );
+  const qrisSubudParsed = useMemo(
+    () => (qrisDraftSubud.trim() ? parseQrisPayload(qrisDraftSubud) : null),
+    [qrisDraftSubud]
+  );
+  const savedQrisInfo = useMemo(
+    () => (featuresDraft.qrisStaticBlokM ? parseQrisPayload(featuresDraft.qrisStaticBlokM) : null),
+    [featuresDraft.qrisStaticBlokM]
+  );
+  const qrisTestPreview = useMemo(() => {
+    if (!qrisBlokMParsed?.valid) return null;
+    return buildQrisPayload({
+      staticQris: qrisBlokMParsed.raw,
+      orderNumber: 'TEST01',
+      amount: 25000,
+    });
+  }, [qrisBlokMParsed]);
+
+  const handleDecodeQrisPhoto = async (file, slot) => {
+    if (!file) return;
+    setDecodingQrSlot(slot);
+    try {
+      const raw = await decodeQrFromImageFile(file);
+      const parsed = parseQrisPayload(raw);
+      if (!parsed.valid) {
+        uiToast.error('Foto bukan QRIS yang valid', parsed.error);
+        return;
+      }
+      if (slot === 'subud') setQrisDraftSubud(parsed.raw);
+      else setQrisDraftBlokM(parsed.raw);
+      showToast(
+        `QRIS ${parsed.acquirer} berhasil dibaca!`,
+        `Merchant: ${parsed.merchantName} · Klik "Simpan QRIS BCA" untuk mengaktifkan.`
+      );
+    } catch (err) {
+      uiToast.error('Gagal membaca foto QRIS', err.message);
+    } finally {
+      setDecodingQrSlot('');
+    }
+  };
+
+  const handleSaveQrisSettings = async (e) => {
+    e.preventDefault();
+    if (!isOwner || savingQris) return;
+    if (qrisDraftBlokM.trim() && !qrisBlokMParsed?.valid) {
+      uiToast.error('QRIS Utama / Blok M tidak valid', qrisBlokMParsed?.error || '');
+      return;
+    }
+    if (qrisDraftSubud.trim() && !qrisSubudParsed?.valid) {
+      uiToast.error('QRIS Wisma Subud tidak valid', qrisSubudParsed?.error || '');
+      return;
+    }
+    setSavingQris(true);
+    try {
+      const next = {
+        ...featuresDraft,
+        qrisStaticBlokM: qrisBlokMParsed?.valid ? qrisBlokMParsed.raw : '',
+        qrisStaticSubud: qrisSubudParsed?.valid ? qrisSubudParsed.raw : '',
+      };
+      const res = await posApi.saveAdminSetting('features', next);
+      if (res?.value) {
+        setFeaturesDraft(res.value);
+        setQrisDraftBlokM(res.value.qrisStaticBlokM || '');
+        setQrisDraftSubud(res.value.qrisStaticSubud || '');
+      }
+      await refreshCms();
+      showToast(
+        next.qrisStaticBlokM ? 'QRIS BCA aktif di Kasir & QR Meja!' : 'QRIS dikembalikan ke mode simulasi.',
+        next.qrisStaticBlokM
+          ? `Merchant: ${qrisBlokMParsed.merchantName} · Nominal otomatis terkunci per transaksi.`
+          : ''
+      );
+      setQrisPanelOpen(false);
+    } catch (err) {
+      uiToast.error('Gagal menyimpan QRIS BCA', err.message);
+    } finally {
+      setSavingQris(false);
+    }
+  };
+
+  const handleResetQrisSettings = async () => {
+    const ok = await confirm({
+      title: 'Reset QRIS ke Mode Simulasi?',
+      message: 'String QRIS BCA akan dihapus dan kasir/pelanggan akan kembali menampilkan QRIS simulasi.',
+      confirmLabel: 'Reset ke Simulasi',
+      tone: 'warning',
+    });
+    if (!ok) return;
+    setSavingQris(true);
+    try {
+      const next = { ...featuresDraft, qrisStaticBlokM: '', qrisStaticSubud: '' };
+      const res = await posApi.saveAdminSetting('features', next);
+      if (res?.value) setFeaturesDraft(res.value);
+      setQrisDraftBlokM('');
+      setQrisDraftSubud('');
+      await refreshCms();
+      showToast('QRIS dikembalikan ke mode simulasi.');
+      setQrisPanelOpen(false);
+    } catch (err) {
+      uiToast.error('Gagal mereset QRIS', err.message);
+    } finally {
+      setSavingQris(false);
     }
   };
 
@@ -1390,40 +1540,233 @@ export function AdminPage() {
                   )}
 
                   {isOwner && (
-                    <div className="sm-adm-feature-card">
-                      <div className="sm-adm-feature-card__info">
-                        <div className="sm-adm-feature-card__head">
-                          <span className="sm-adm-feature-card__eyebrow">Khusus Owner · Aplikasi Pelanggan</span>
-                          <span
-                            className={`sm-adm-feature-pill${
-                              featuresDraft.loyaltyPointsEnabled
-                                ? ' sm-adm-feature-pill--on'
-                                : ' sm-adm-feature-pill--off'
-                            }`}
-                          >
-                            {featuresDraft.loyaltyPointsEnabled ? 'Aktif' : 'Nonaktif'}
-                          </span>
+                    <div className="sm-adm-owner-controls">
+                      <div className="sm-adm-feature-card">
+                        <div className="sm-adm-feature-card__info">
+                          <div className="sm-adm-feature-card__head">
+                            <span className="sm-adm-feature-card__eyebrow">Khusus Owner · Aplikasi Pelanggan</span>
+                            <span
+                              className={`sm-adm-feature-pill${
+                                featuresDraft.loyaltyPointsEnabled
+                                  ? ' sm-adm-feature-pill--on'
+                                  : ' sm-adm-feature-pill--off'
+                              }`}
+                            >
+                              {featuresDraft.loyaltyPointsEnabled ? 'Aktif' : 'Nonaktif'}
+                            </span>
+                          </div>
+                          <h2>Program Poin Member (Semampire Club)</h2>
+                          <p>
+                            {featuresDraft.loyaltyPointsEnabled
+                              ? 'Pelanggan otomatis mendapat 1 poin tiap Rp 10.000 transaksi lunas dan saldo poin tampil di aplikasi /order.'
+                              : 'Fitur poin disembunyikan di aplikasi /order dan tidak menambah poin baru. Akun member, riwayat pesanan, & poin lama tetap aman tersimpan.'}
+                          </p>
                         </div>
-                        <h2>Program Poin Member (Semampire Club)</h2>
-                        <p>
-                          {featuresDraft.loyaltyPointsEnabled
-                            ? 'Pelanggan otomatis mendapat 1 poin tiap Rp 10.000 transaksi lunas dan saldo poin tampil di aplikasi /order.'
-                            : 'Fitur poin disembunyikan di aplikasi /order dan tidak menambah poin baru. Akun member, riwayat pesanan, & poin lama tetap aman tersimpan.'}
-                        </p>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={featuresDraft.loyaltyPointsEnabled}
+                          aria-label="Aktifkan atau nonaktifkan Program Poin Member"
+                          className={`sm-adm-switch${
+                            featuresDraft.loyaltyPointsEnabled ? ' sm-adm-switch--on' : ''
+                          }`}
+                          disabled={togglingLoyalty}
+                          onClick={handleToggleLoyaltyPoints}
+                        >
+                          <span className="sm-adm-switch__thumb" />
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={featuresDraft.loyaltyPointsEnabled}
-                        aria-label="Aktifkan atau nonaktifkan Program Poin Member"
-                        className={`sm-adm-switch${
-                          featuresDraft.loyaltyPointsEnabled ? ' sm-adm-switch--on' : ''
-                        }`}
-                        disabled={togglingLoyalty}
-                        onClick={handleToggleLoyaltyPoints}
-                      >
-                        <span className="sm-adm-switch__thumb" />
-                      </button>
+
+                      {/* QRIS BCA Static -> Dynamic Nominal Configuration */}
+                      <div className="sm-adm-qris-card">
+                        <div className="sm-adm-qris-card__top">
+                          <div className="sm-adm-feature-card__info">
+                            <div className="sm-adm-feature-card__head">
+                              <span className="sm-adm-feature-card__eyebrow">
+                                Khusus Owner · QRIS Merchant BCA (EMVCo Dinamis)
+                              </span>
+                              <span
+                                className={`sm-adm-feature-pill${
+                                  savedQrisInfo?.valid
+                                    ? ' sm-adm-feature-pill--on'
+                                    : ' sm-adm-feature-pill--off'
+                                }`}
+                              >
+                                {savedQrisInfo?.valid
+                                  ? `Terhubung · ${savedQrisInfo.acquirer}`
+                                  : 'Mode Simulasi'}
+                              </span>
+                            </div>
+                            <h2>
+                              {savedQrisInfo?.valid
+                                ? `QRIS Aktif: ${savedQrisInfo.merchantName}`
+                                : 'Hubungkan QRIS BCA Milik Cafe'}
+                            </h2>
+                            <p>
+                              {savedQrisInfo?.valid
+                                ? `Nominal tagihan otomatis terkunci di setiap transaksi Kasir & QR Meja (${savedQrisInfo.nmid ? `NMID ${savedQrisInfo.nmid}` : savedQrisInfo.merchantCity || 'EMVCo CRC-16 aktif'}). Uang langsung masuk ke rekening BCA Anda.`
+                                : 'Upload foto stiker QRIS BCA atau paste string EMVCo-nya. POS otomatis mengunci nominal tagihan tiap transaksi (bisa langsung jalan hari ini tanpa daftar API bank).'}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            className="sm-adm-btn-ghost"
+                            onClick={() => setQrisPanelOpen((v) => !v)}
+                          >
+                            <IconQrCode size={15} />
+                            <span>{qrisPanelOpen ? 'Tutup' : savedQrisInfo?.valid ? 'Ubah QRIS' : 'Atur QRIS BCA'}</span>
+                          </button>
+                        </div>
+
+                        {qrisPanelOpen && (
+                          <form className="sm-adm-qris-form" onSubmit={handleSaveQrisSettings}>
+                            <div className="sm-adm-qris-slot">
+                              <div className="sm-adm-qris-slot__head">
+                                <div>
+                                  <strong>QRIS Utama · Cabang Blok M</strong>
+                                  <small>Dipakai untuk Blok M (dan Wisma Subud jika QRIS Subud dikosongkan)</small>
+                                </div>
+                                <label className="sm-adm-upload-btn sm-adm-upload-btn--apple">
+                                  <IconUpload size={13} />
+                                  <span>
+                                    {decodingQrSlot === 'blok-m' ? 'Membaca QR...' : 'Scan Foto Stiker QRIS'}
+                                  </span>
+                                  <input
+                                    type="file"
+                                    accept="image/*"
+                                    hidden
+                                    onChange={(e) => {
+                                      const f = e.target.files?.[0];
+                                      e.target.value = '';
+                                      handleDecodeQrisPhoto(f, 'blok-m');
+                                    }}
+                                  />
+                                </label>
+                              </div>
+                              <textarea
+                                rows={3}
+                                className="sm-adm-qris-textarea"
+                                placeholder="Paste string QRIS BCA di sini (diawali 000201010211... dan diakhiri 6304XXXX) atau klik Scan Foto Stiker QRIS di atas"
+                                value={qrisDraftBlokM}
+                                onChange={(e) => setQrisDraftBlokM(e.target.value)}
+                              />
+                              {qrisBlokMParsed && (
+                                <div
+                                  className={`sm-adm-qris-valid${qrisBlokMParsed.valid ? ' is-ok' : ' is-err'}`}
+                                >
+                                  {qrisBlokMParsed.valid ? (
+                                    <>
+                                      <div className="sm-adm-qris-valid__meta">
+                                        <strong>
+                                          ✓ QRIS {qrisBlokMParsed.acquirer} Valid · {qrisBlokMParsed.merchantName}
+                                        </strong>
+                                        <span>
+                                          {[
+                                            qrisBlokMParsed.merchantCity,
+                                            qrisBlokMParsed.nmid ? `NMID ${qrisBlokMParsed.nmid}` : '',
+                                          ]
+                                            .filter(Boolean)
+                                            .join(' · ')}{' '}
+                                          · Siap kunci nominal otomatis
+                                        </span>
+                                      </div>
+                                      {qrisTestPreview && (
+                                        <div className="sm-adm-qris-preview">
+                                          <QrCodeSvg
+                                            value={qrisTestPreview.payload}
+                                            size={84}
+                                            darkColor="#111114"
+                                            label="Uji scan QRIS Rp 25.000"
+                                          />
+                                          <span>Test Scan Rp 25.000</span>
+                                        </div>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <span>⚠ {qrisBlokMParsed.error}</span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="sm-adm-qris-slot">
+                              <div className="sm-adm-qris-slot__head">
+                                <div>
+                                  <strong>QRIS Khusus Cabang Wisma Subud (Opsional)</strong>
+                                  <small>Kosongkan jika kedua cabang memakai 1 rekening QRIS BCA yang sama</small>
+                                </div>
+                                <label className="sm-adm-upload-btn sm-adm-upload-btn--apple">
+                                  <IconUpload size={13} />
+                                  <span>
+                                    {decodingQrSlot === 'subud' ? 'Membaca QR...' : 'Scan Foto QRIS Subud'}
+                                  </span>
+                                  <input
+                                    type="file"
+                                    accept="image/*"
+                                    hidden
+                                    onChange={(e) => {
+                                      const f = e.target.files?.[0];
+                                      e.target.value = '';
+                                      handleDecodeQrisPhoto(f, 'subud');
+                                    }}
+                                  />
+                                </label>
+                              </div>
+                              <textarea
+                                rows={2}
+                                className="sm-adm-qris-textarea"
+                                placeholder="Opsional — paste string QRIS BCA Wisma Subud jika berbeda rekening"
+                                value={qrisDraftSubud}
+                                onChange={(e) => setQrisDraftSubud(e.target.value)}
+                              />
+                              {qrisSubudParsed && (
+                                <div
+                                  className={`sm-adm-qris-valid${qrisSubudParsed.valid ? ' is-ok' : ' is-err'}`}
+                                >
+                                  {qrisSubudParsed.valid ? (
+                                    <div className="sm-adm-qris-valid__meta">
+                                      <strong>
+                                        ✓ QRIS {qrisSubudParsed.acquirer} Valid · {qrisSubudParsed.merchantName}
+                                      </strong>
+                                      <span>Khusus transaksi cabang Wisma Subud</span>
+                                    </div>
+                                  ) : (
+                                    <span>⚠ {qrisSubudParsed.error}</span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="sm-adm-qris-foot">
+                              {savedQrisInfo?.valid ? (
+                                <button
+                                  type="button"
+                                  className="sm-adm-btn-ghost"
+                                  disabled={savingQris}
+                                  onClick={handleResetQrisSettings}
+                                >
+                                  Reset ke Simulasi
+                                </button>
+                              ) : (
+                                <span className="sm-adm-qris-hint">
+                                  Tip: Coba scan QR <strong>Test Scan Rp 25.000</strong> di atas dengan BCA Mobile / GoPay untuk memastikan nominal otomatis terisi Rp 25.000.
+                                </span>
+                              )}
+                              <button
+                                type="submit"
+                                className="sm-adm-btn-primary"
+                                disabled={
+                                  savingQris ||
+                                  (Boolean(qrisDraftBlokM.trim()) && !qrisBlokMParsed?.valid) ||
+                                  (Boolean(qrisDraftSubud.trim()) && !qrisSubudParsed?.valid)
+                                }
+                              >
+                                <IconCheck size={15} /> {savingQris ? 'Menyimpan...' : 'Simpan QRIS BCA'}
+                              </button>
+                            </div>
+                          </form>
+                        )}
+                      </div>
                     </div>
                   )}
 

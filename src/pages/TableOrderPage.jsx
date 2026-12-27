@@ -24,7 +24,7 @@ import { products } from '../data/products';
 import { siteConfig } from '../data/site';
 import {
   appendOrder,
-  buildDemoQrisPayload,
+  buildQrisPayload,
   CATEGORY_LABELS,
   computeTotals,
   formatIDR,
@@ -34,6 +34,7 @@ import {
   loadPriceOverrides,
   loadTables,
   ORDER_STATUS_META,
+  resolveBranchQrisStatic,
   subscribePosSync,
 } from '../utils/pos';
 import { OUTLET_LABELS } from '../utils/modifiers';
@@ -301,6 +302,10 @@ export function TableOrderPage() {
     const cached = readCachedCatalog();
     return cached?.features?.loyaltyPointsEnabled !== false;
   });
+  const [siteFeatures, setSiteFeatures] = useState(() => {
+    const cached = readCachedCatalog();
+    return cached?.features && typeof cached.features === 'object' ? cached.features : {};
+  });
   const [priceOverrides, setPriceOverrides] = useState(() => loadPriceOverrides());
 
   const tableNumber = mejaParam;
@@ -370,6 +375,7 @@ export function TableOrderPage() {
       }
       if (res.features && typeof res.features === 'object') {
         setLoyaltyPointsEnabled(res.features.loyaltyPointsEnabled !== false);
+        setSiteFeatures(res.features);
       }
       if (Array.isArray(res.products) && Array.isArray(res.tables)) {
         writeCachedCatalog(res.products, res.tables, res.features);
@@ -789,10 +795,17 @@ export function TableOrderPage() {
   const totalItems = useMemo(() => liveCart.reduce((s, i) => s + i.qty, 0), [liveCart]);
   const totals = useMemo(() => computeTotals(liveCart, { taxEnabled: true }), [liveCart]);
 
-  const qrisPayload = useMemo(() => {
-    if (!pendingOrderNumber || totals.total <= 0) return '';
-    return buildDemoQrisPayload({ orderNumber: pendingOrderNumber, amount: totals.total });
-  }, [pendingOrderNumber, totals.total]);
+  const qrisInfo = useMemo(() => {
+    if (!pendingOrderNumber || totals.total <= 0) {
+      return { payload: '', isLive: false, merchantName: 'SEMAMPIRE COFFEE', acquirer: 'Simulasi' };
+    }
+    return buildQrisPayload({
+      staticQris: resolveBranchQrisStatic(siteFeatures, activeOutletSlug),
+      orderNumber: pendingOrderNumber,
+      amount: totals.total,
+    });
+  }, [siteFeatures, activeOutletSlug, pendingOrderNumber, totals.total]);
+  const qrisPayload = qrisInfo.payload;
 
   const addItem = (product) => {
     if (!product.isAvailable) return;
@@ -2093,7 +2106,7 @@ export function TableOrderPage() {
             <div className="cw-to-qris">
               <div className="cw-to-qris-card">
                 <p className="cw-to-qris__merchant">
-                  SEMAMPIRE COFFEE ·{' '}
+                  {qrisInfo.merchantName} ·{' '}
                   {isPickupMode
                     ? `AMBIL DI BAR (${(OUTLET_LABELS[activeOutletSlug] || 'Blok M').toUpperCase()})`
                     : `MEJA ${tableNumber}`}
@@ -2105,12 +2118,14 @@ export function TableOrderPage() {
                     value={qrisPayload}
                     size={210}
                     darkColor="#09090b"
-                    label={`QRIS Dinamis sebesar ${formatIDR(totals.total)}`}
+                    label={`QRIS ${qrisInfo.acquirer} sebesar ${formatIDR(totals.total)}`}
                   />
                 </div>
 
                 <p className="cw-to-qris__timer" role="status" aria-live="polite">
-                  Berlaku {formatCountdown(qrisCountdown)} · Nominal otomatis terkunci
+                  {qrisInfo.isLive
+                    ? `QRIS ${qrisInfo.acquirer} · Nominal otomatis terkunci · Berlaku ${formatCountdown(qrisCountdown)}`
+                    : `Berlaku ${formatCountdown(qrisCountdown)} · Nominal otomatis terkunci`}
                 </p>
               </div>
 
@@ -2121,7 +2136,13 @@ export function TableOrderPage() {
                 onClick={handleSimulateQrisPaid}
               >
                 <IconCheck size={17} />
-                <span>{submitting ? 'Memproses...' : 'Simulasi Bayar QRIS Berhasil'}</span>
+                <span>
+                  {submitting
+                    ? 'Memproses...'
+                    : qrisInfo.isLive
+                      ? 'Saya Sudah Bayar QRIS'
+                      : 'Simulasi Bayar QRIS Berhasil'}
+                </span>
               </button>
 
               <button

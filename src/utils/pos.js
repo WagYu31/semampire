@@ -242,7 +242,7 @@ export function getQuickCashOptions(total) {
 }
 
 // CRC-16/CCITT-FALSE per EMVCo QRIS specification
-function crc16Ccitt(str) {
+export function crc16Ccitt(str) {
   let crc = 0xffff;
   for (let i = 0; i < str.length; i += 1) {
     crc ^= str.charCodeAt(i) << 8;
@@ -258,9 +258,134 @@ function tlv(tag, value) {
   return `${tag}${String(str.length).padStart(2, '0')}${str}`;
 }
 
+function parseTlvPairs(raw) {
+  const pairs = [];
+  let i = 0;
+  while (i < raw.length) {
+    if (i + 4 > raw.length) return null;
+    const tag = raw.slice(i, i + 2);
+    const lenStr = raw.slice(i + 2, i + 4);
+    if (!/^\d{2}$/.test(tag) || !/^\d{2}$/.test(lenStr)) return null;
+    const len = Number(lenStr);
+    const end = i + 4 + len;
+    if (end > raw.length) return null;
+    pairs.push({ tag, value: raw.slice(i + 4, end) });
+    i = end;
+  }
+  return pairs;
+}
+
+function detectQrisAcquirer(tags) {
+  const merchantTags = tags.filter((t) => {
+    const n = Number(t.tag);
+    return (n >= 26 && n <= 45) || n === 51;
+  });
+  let acquirer = 'QRIS';
+  let nmid = '';
+  for (const mt of merchantTags) {
+    const sub = parseTlvPairs(mt.value) || [];
+    const guid = (sub.find((s) => s.tag === '00')?.value || '').toUpperCase();
+    const id02 = sub.find((s) => s.tag === '02')?.value || '';
+    if (id02 && (!nmid || mt.tag === '51')) nmid = id02;
+    if (guid.includes('BCA')) acquirer = 'BCA';
+    else if (guid.includes('BRI')) acquirer = 'BRI';
+    else if (guid.includes('MANDIRI')) acquirer = 'Mandiri';
+    else if (guid.includes('BNI')) acquirer = 'BNI';
+    else if (guid.includes('GO-JEK') || guid.includes('GOPAY')) acquirer = 'GoPay';
+    else if (guid.includes('DANA')) acquirer = 'DANA';
+    else if (guid.includes('OVO')) acquirer = 'OVO';
+    else if (guid.includes('SHOPEE') || guid.includes('AIRPAY')) acquirer = 'ShopeePay';
+  }
+  return { acquirer, nmid };
+}
+
+/**
+ * Validates and extracts metadata from a real Indonesian EMVCo QRIS string (e.g. Merchant BCA).
+ */
+export function parseQrisPayload(rawInput) {
+  const raw = String(rawInput || '').replace(/[\r\n\t]+/g, '').trim();
+  if (!raw) return { valid: false, error: 'String QRIS kosong.' };
+  if (!raw.startsWith('000201')) {
+    return { valid: false, error: 'Bukan format EMVCo QRIS (harus diawali 000201).' };
+  }
+  const tags = parseTlvPairs(raw);
+  if (!tags || tags.length < 5) {
+    return { valid: false, error: 'Struktur TLV QRIS tidak valid atau terpotong.' };
+  }
+  const last = tags[tags.length - 1];
+  if (last.tag !== '63' || last.value.length !== 4) {
+    return { valid: false, error: 'Checksum CRC-16 (Tag 63) tidak ditemukan di akhir string.' };
+  }
+  const expectedCrc = crc16Ccitt(raw.slice(0, -4));
+  if (last.value.toUpperCase() !== expectedCrc) {
+    return {
+      valid: false,
+      error: `Checksum CRC-16 tidak cocok (${last.value} ≠ ${expectedCrc}). Pastikan string QRIS tersalin utuh.`,
+    };
+  }
+  const byTag = new Map(tags.map((t) => [t.tag, t.value]));
+  if (byTag.get('58') !== 'ID') {
+    return { valid: false, error: 'Kode negara QRIS bukan Indonesia (Tag 58 = ID).' };
+  }
+  const merchantName = byTag.get('59') || 'MERCHANT QRIS';
+  const merchantCity = byTag.get('60') || '';
+  const { acquirer, nmid } = detectQrisAcquirer(tags);
+  return {
+    valid: true,
+    error: '',
+    raw,
+    tags,
+    merchantName,
+    merchantCity,
+    acquirer,
+    nmid,
+    isStatic: byTag.get('01') !== '12',
+  };
+}
+
+/**
+ * Injects locked nominal (Tag 54) into a real static Merchant QRIS string (Tag 01 -> 12 + fresh CRC-16).
+ * Preserves all merchant & acquirer tags verbatim for universal Indonesian e-wallet & mobile banking compatibility.
+ */
+export function convertStaticQrisToDynamic(staticQris, amount) {
+  const parsed = parseQrisPayload(staticQris);
+  if (!parsed.valid) return null;
+  const cleanAmt = Math.max(0, Math.round(Number(amount) || 0));
+  const out = [];
+  let insertedAmt = false;
+  for (const item of parsed.tags) {
+    if (item.tag === '54' || item.tag === '63') continue;
+    if (item.tag === '01') {
+      out.push(tlv('01', cleanAmt > 0 ? '12' : '11'));
+      continue;
+    }
+    if (!insertedAmt && cleanAmt > 0 && Number(item.tag) > 54) {
+      out.push(tlv('54', String(cleanAmt)));
+      insertedAmt = true;
+    }
+    out.push(tlv(item.tag, item.value));
+    if (!insertedAmt && cleanAmt > 0 && item.tag === '53') {
+      out.push(tlv('54', String(cleanAmt)));
+      insertedAmt = true;
+    }
+  }
+  if (!insertedAmt && cleanAmt > 0) {
+    out.push(tlv('54', String(cleanAmt)));
+  }
+  const body = `${out.join('')}6304`;
+  return body + crc16Ccitt(body);
+}
+
+export function resolveBranchQrisStatic(features, outletSlug = 'blok-m') {
+  if (!features || typeof features !== 'object') return '';
+  const blokM = String(features.qrisStaticBlokM || '').trim();
+  const subud = String(features.qrisStaticSubud || '').trim();
+  if (outletSlug === 'subud') return subud || blokM;
+  return blokM || subud;
+}
+
 /**
  * Builds an EMVCo-formatted dynamic QRIS demo payload with locked nominal.
- * shortcut: demo payload only — replace with live QR string returned by BCA SNAP / Midtrans / Xendit backend when going live.
  */
 export function buildDemoQrisPayload({ orderNumber, amount, merchantName = 'SEMAMPIRE COFFEE' }) {
   const merchantAccount =
@@ -268,7 +393,7 @@ export function buildDemoQrisPayload({ orderNumber, amount, merchantName = 'SEMA
     tlv('01', '936000140000000001') +
     tlv('02', 'ID1020000000001') +
     tlv('03', 'UME');
-  const additionalData = tlv('05', orderNumber.slice(-12));
+  const additionalData = tlv('05', String(orderNumber || 'SM0001').slice(-12));
   const body =
     tlv('00', '01') +
     tlv('01', '12') + // 12 = Dynamic QRIS
@@ -282,6 +407,37 @@ export function buildDemoQrisPayload({ orderNumber, amount, merchantName = 'SEMA
     tlv('62', additionalData) +
     '6304';
   return body + crc16Ccitt(body);
+}
+
+/**
+ * Returns live converted QRIS BCA payload when Owner configured a static QRIS string,
+ * falling back cleanly to demo QRIS payload otherwise. Works 100% offline.
+ */
+export function buildQrisPayload({ staticQris = '', orderNumber, amount, merchantName = 'SEMAMPIRE COFFEE' }) {
+  if (staticQris) {
+    const parsed = parseQrisPayload(staticQris);
+    if (parsed.valid) {
+      const dynamic = convertStaticQrisToDynamic(parsed.raw, amount);
+      if (dynamic) {
+        return {
+          payload: dynamic,
+          isLive: true,
+          merchantName: parsed.merchantName || merchantName,
+          merchantCity: parsed.merchantCity || '',
+          acquirer: parsed.acquirer || 'QRIS',
+          nmid: parsed.nmid || '',
+        };
+      }
+    }
+  }
+  return {
+    payload: buildDemoQrisPayload({ orderNumber, amount, merchantName }),
+    isLive: false,
+    merchantName,
+    merchantCity: 'JAKARTA SELATAN',
+    acquirer: 'Simulasi',
+    nmid: '',
+  };
 }
 
 /**

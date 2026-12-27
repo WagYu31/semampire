@@ -4,6 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveModifiers } from '../src/utils/modifiers.js';
+import { parseQrisPayload } from '../src/utils/pos.js';
 import {
   ensureSchemaAndSeed,
   ensureSchemaReady,
@@ -178,6 +179,8 @@ async function getFeatureFlags(clientOrPool = pool) {
   return {
     loyaltyPointsEnabled: raw.loyaltyPointsEnabled !== false,
     pointsPerAmount: Math.max(1000, Math.round(Number(raw.pointsPerAmount) || 10000)),
+    qrisStaticBlokM: String(raw.qrisStaticBlokM || '').trim().slice(0, 600),
+    qrisStaticSubud: String(raw.qrisStaticSubud || '').trim().slice(0, 600),
   };
 }
 
@@ -547,6 +550,8 @@ async function createOrderTx(
     customerName,
     customerId = null,
     idempotencyKey = '',
+    clientCreatedAt = null,
+    offlineOrderNumber = '',
     items,
     discountInput,
     taxEnabled,
@@ -628,6 +633,8 @@ async function createOrderTx(
   const ingredientTotalsById = new Map();
   const ingredientTotalsBySku = new Map();
 
+  const isOfflineSync = source === 'kasir' && Boolean(String(offlineOrderNumber || '').trim());
+
   for (const raw of items) {
     const pid = Number(raw.id);
     const qty = Math.floor(Number(raw.qty));
@@ -638,10 +645,11 @@ async function createOrderTx(
     if (!prod) {
       throw Object.assign(new Error(`Produk ID ${pid} tidak ditemukan.`), { status: 400 });
     }
-    if (!prod.is_available) {
+    // Never reject already-paid offline cashier sales on later stock toggles so closing revenue is never lost
+    if (!isOfflineSync && !prod.is_available) {
       throw Object.assign(new Error(`Menu "${prod.name}" sedang habis.`), { status: 409 });
     }
-    if (prod.stock_qty !== null && prod.stock_qty < qty) {
+    if (!isOfflineSync && prod.stock_qty !== null && prod.stock_qty < qty) {
       throw Object.assign(new Error(`Stok "${prod.name}" tersisa ${prod.stock_qty} porsi.`), { status: 409 });
     }
 
@@ -692,10 +700,30 @@ async function createOrderTx(
     ? { payMethod: 'cash', payPaid: false, payMeta: {}, payLabel: 'Open Bill' }
     : validateAndFormatPayment(payment, total, source);
 
-  // Generate sequential daily order number safely inside transaction
-  const now = new Date();
-  const datePart = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
-  const prefix = `SM-${datePart}-`;
+  // Preserve original transaction time for offline-synced orders (bounded safely to <= 7 days past)
+  let effectiveNow = new Date();
+  if (isOfflineSync && clientCreatedAt) {
+    const parsedTs = new Date(clientCreatedAt);
+    const diffMs = Date.now() - parsedTs.getTime();
+    if (Number.isFinite(parsedTs.getTime()) && diffMs >= -300000 && diffMs <= 7 * 86400000) {
+      effectiveNow = parsedTs;
+    }
+  }
+  const finalPayMeta = isOfflineSync
+    ? { ...payMeta, offlineSynced: true, offlineOrderNumber: String(offlineOrderNumber).slice(0, 32) }
+    : payMeta;
+
+  // Generate sequential daily order number safely inside transaction (WIB calendar date)
+  const wibParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jakarta',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(effectiveNow);
+  const yPart = wibParts.find((p) => p.type === 'year')?.value || String(effectiveNow.getFullYear());
+  const mPart = wibParts.find((p) => p.type === 'month')?.value || String(effectiveNow.getMonth() + 1).padStart(2, '0');
+  const dPart = wibParts.find((p) => p.type === 'day')?.value || String(effectiveNow.getDate()).padStart(2, '0');
+  const prefix = `SM-${yPart}${mPart}${dPart}-`;
   const { rows: seqRows } = await client.query(
     'SELECT COUNT(*)::int AS cnt FROM orders WHERE order_number LIKE $1',
     [`${prefix}%`]
@@ -719,9 +747,9 @@ async function createOrderTx(
     `INSERT INTO orders (
        id, order_number, outlet_slug, shift_id, source, table_number, order_type, customer_name, customer_id, idempotency_key, status,
        subtotal, discount, tax, total, total_hpp,
-       payment_method, payment_label, payment_paid, payment_meta, cashier_user_id
+       payment_method, payment_label, payment_paid, payment_meta, cashier_user_id, created_at, updated_at
      )
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$22)
      RETURNING *`,
     [
       orderId,
@@ -743,8 +771,9 @@ async function createOrderTx(
       payMethod,
       payLabel,
       payPaid,
-      JSON.stringify(payMeta),
+      JSON.stringify(finalPayMeta),
       cashierUserId || null,
+      effectiveNow.toISOString(),
     ]
   );
 
@@ -1526,13 +1555,42 @@ export async function handleRequest(req, res) {
     if ((key === 'outlets' || key === 'journal') && !Array.isArray(body.value)) {
       return sendJson(req, res, 400, { error: `Data ${key} harus berupa daftar.` });
     }
-    const valueToSave =
-      key === 'features'
-        ? {
-            loyaltyPointsEnabled: body.value.loyaltyPointsEnabled !== false,
-            pointsPerAmount: Math.max(1000, Math.round(Number(body.value.pointsPerAmount) || 10000)),
-          }
-        : body.value;
+    let valueToSave = body.value;
+    if (key === 'features') {
+      const prevFeatures = await getFeatureFlags(pool);
+      const qrisBlokM =
+        body.value.qrisStaticBlokM !== undefined
+          ? String(body.value.qrisStaticBlokM || '').replace(/[\r\n\t]+/g, '').trim().slice(0, 600)
+          : prevFeatures.qrisStaticBlokM;
+      const qrisSubud =
+        body.value.qrisStaticSubud !== undefined
+          ? String(body.value.qrisStaticSubud || '').replace(/[\r\n\t]+/g, '').trim().slice(0, 600)
+          : prevFeatures.qrisStaticSubud;
+      if (qrisBlokM) {
+        const chk = parseQrisPayload(qrisBlokM);
+        if (!chk.valid) {
+          return sendJson(req, res, 400, { error: `QRIS Utama / Blok M tidak valid: ${chk.error}` });
+        }
+      }
+      if (qrisSubud) {
+        const chk = parseQrisPayload(qrisSubud);
+        if (!chk.valid) {
+          return sendJson(req, res, 400, { error: `QRIS Wisma Subud tidak valid: ${chk.error}` });
+        }
+      }
+      valueToSave = {
+        loyaltyPointsEnabled:
+          body.value.loyaltyPointsEnabled !== undefined
+            ? body.value.loyaltyPointsEnabled !== false
+            : prevFeatures.loyaltyPointsEnabled,
+        pointsPerAmount:
+          body.value.pointsPerAmount !== undefined
+            ? Math.max(1000, Math.round(Number(body.value.pointsPerAmount) || 10000))
+            : prevFeatures.pointsPerAmount,
+        qrisStaticBlokM: qrisBlokM,
+        qrisStaticSubud: qrisSubud,
+      };
+    }
     await pool.query(
       `INSERT INTO site_settings (key, value, updated_by, updated_at)
        VALUES ($1, $2::jsonb, $3, NOW())
@@ -1952,13 +2010,16 @@ export async function handleRequest(req, res) {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const { orderRow, itemRows } = await createOrderTx(client, {
+      const { orderRow, itemRows, deduplicated } = await createOrderTx(client, {
         source: 'kasir',
         outletSlug: enforcedOutlet,
         openBill: Boolean(body.openBill),
         tableNumber: cleanTable,
         orderType: body.orderType,
         customerName: cleanCust,
+        idempotencyKey: body.idempotencyKey,
+        clientCreatedAt: body.clientCreatedAt,
+        offlineOrderNumber: body.offlineOrderNumber,
         items: body.items,
         discountInput: body.discount,
         taxEnabled: body.taxEnabled,
@@ -1967,8 +2028,8 @@ export async function handleRequest(req, res) {
       });
       await client.query('COMMIT');
       const formatted = formatOrderRow(orderRow, itemRows, user.role === 'owner');
-      broadcastSse('orders-updated', { orderId: formatted.id });
-      return sendJson(req, res, 201, { order: formatted });
+      if (!deduplicated) broadcastSse('orders-updated', { orderId: formatted.id });
+      return sendJson(req, res, deduplicated ? 200 : 201, { order: formatted, deduplicated: Boolean(deduplicated) });
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;

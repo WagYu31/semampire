@@ -1,5 +1,6 @@
-const CACHE_NAME = 'semampire-pos-v37';
+const CACHE_NAME = 'semampire-pos-v38';
 const APP_SHELL = [
+  '/kasir',
   '/manifest.webmanifest',
   '/manifest-customer.webmanifest',
   '/icons/icon-192.png',
@@ -57,7 +58,11 @@ self.addEventListener('fetch', (event) => {
           return response;
         })
         .catch(async () => {
-          const cached = (await caches.match(request)) || (await caches.match('/'));
+          const cached =
+            (await caches.match(request)) ||
+            (await caches.match(request, { ignoreSearch: true })) ||
+            (url.pathname.startsWith('/kasir') && (await caches.match('/kasir', { ignoreSearch: true }))) ||
+            (await caches.match('/'));
           return cached || new Response('Offline — buka kembali saat terhubung.', { status: 503 });
         })
     );

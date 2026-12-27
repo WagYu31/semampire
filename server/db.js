@@ -214,6 +214,8 @@ export function getDefaultCmsSettings() {
     features: {
       loyaltyPointsEnabled: true,
       pointsPerAmount: 10000,
+      qrisStaticBlokM: '',
+      qrisStaticSubud: '',
     },
   };
 }

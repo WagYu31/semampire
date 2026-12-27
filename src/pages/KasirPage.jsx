@@ -43,7 +43,7 @@ import {
 } from '../utils/modifiers';
 import { usePwaInstall } from '../utils/pwa';
 import {
-  buildDemoQrisPayload,
+  buildQrisPayload,
   buildTableOrderUrl,
   CATEGORY_LABELS,
   computeTotals,
@@ -55,7 +55,20 @@ import {
   getQuickCashOptions,
   ORDER_STATUS_META,
   playOrderChime,
+  resolveBranchQrisStatic,
 } from '../utils/pos';
+import {
+  clearOfflineUserSnapshot,
+  createOfflineQueueEntry,
+  enqueueOfflineOrder,
+  isNetworkError,
+  loadOfflineQueue,
+  loadOfflineSnapshot,
+  makeIdempotencyKey,
+  removeOfflineOrder,
+  saveOfflineSnapshot,
+  updateOfflineOrderError,
+} from '../utils/offlinePos';
 import { posApi } from '../utils/posApi';
 import { buildQrSvgString } from '../utils/qr';
 
@@ -341,6 +354,15 @@ export function KasirPage() {
   const [catalogById, setCatalogById] = useState({});
   const [orders, setOrders] = useState([]);
   const [tables, setTables] = useState(DEFAULT_TABLES);
+  const [siteFeatures, setSiteFeatures] = useState(() => loadOfflineSnapshot()?.features || {});
+
+  // Offline-First Ring 1 Resilience & Closing Sync Queue state
+  const [offlineMode, setOfflineMode] = useState(false);
+  const [offlineQueue, setOfflineQueue] = useState(() => loadOfflineQueue());
+  const [syncingQueue, setSyncingQueue] = useState(false);
+  const [offlineDrawerOpen, setOfflineDrawerOpen] = useState(false);
+  const offlineDialogRef = useRef(null);
+  const syncingRef = useRef(false);
 
   // Modifier modal, Open Bill settlement, Split Bill & Void modal state
   const modifierDialogRef = useRef(null);
@@ -435,8 +457,22 @@ export function KasirPage() {
       await posApi.health();
       const { user } = await posApi.me();
       setCurrentUser(user || null);
+      setOfflineMode(false);
+      if (user) saveOfflineSnapshot({ user });
     } catch (err) {
-      setDbError(err.message || 'Server API / PostgreSQL tidak dapat dihubungi.');
+      // Ring 1 Offline Fallback: automatically hydrate last logged-in cashier & catalog when signal is down
+      const snap = loadOfflineSnapshot();
+      if (isNetworkError(err) && snap?.user) {
+        setCurrentUser(snap.user);
+        if (snap.catalogById) setCatalogById(snap.catalogById);
+        if (Array.isArray(snap.tables) && snap.tables.length > 0) setTables(snap.tables);
+        if (snap.shift) setCurrentShift(snap.shift);
+        if (snap.features) setSiteFeatures(snap.features);
+        setOfflineMode(true);
+        setDbError('');
+      } else {
+        setDbError(err.message || 'Server API / PostgreSQL tidak dapat dihubungi.');
+      }
     } finally {
       setAuthChecked(true);
     }
@@ -457,22 +493,136 @@ export function KasirPage() {
   const loadWorkspaceData = useCallback(async () => {
     if (!currentUser) return;
     try {
-      const [prodRes, ordersRes, tablesRes, shiftRes] = await Promise.all([
+      const [prodRes, ordersRes, tablesRes, shiftRes, publicCatRes] = await Promise.all([
         posApi.getProducts(),
         posApi.getOrders(effectiveOutlet),
         posApi.publicTables(),
         posApi.getCurrentShift(effectiveOutlet),
+        posApi.publicOrderCatalog().catch(() => null),
       ]);
-      setCatalogById(Object.fromEntries(prodRes.products.map((p) => [p.product_id, p])));
+      const nextCatalog = Object.fromEntries(prodRes.products.map((p) => [p.product_id, p]));
+      const nextTables = Array.isArray(tablesRes.tables) ? tablesRes.tables : tables;
+      const nextFeatures =
+        publicCatRes?.features && typeof publicCatRes.features === 'object'
+          ? publicCatRes.features
+          : siteFeatures;
+      setCatalogById(nextCatalog);
       setOrders(ordersRes.orders || []);
       setCurrentShift(shiftRes.shift || null);
       if (Array.isArray(tablesRes.tables)) {
         setTables(tablesRes.tables);
       }
+      if (publicCatRes?.features) {
+        setSiteFeatures(publicCatRes.features);
+      }
+      setOfflineMode(false);
+      saveOfflineSnapshot({
+        user: currentUser,
+        outletSlug: effectiveOutlet,
+        catalogById: nextCatalog,
+        tables: nextTables,
+        shift: shiftRes.shift || null,
+        features: nextFeatures,
+      });
     } catch (err) {
-      if (err.status === 401) setCurrentUser(null);
+      if (err.status === 401) {
+        setCurrentUser(null);
+      } else if (isNetworkError(err)) {
+        setOfflineMode(true);
+      }
     }
   }, [currentUser, effectiveOutlet]);
+
+  const syncOfflineQueue = useCallback(
+    async ({ silent = false } = {}) => {
+      if (syncingRef.current) return;
+      const pending = loadOfflineQueue();
+      if (pending.length === 0) {
+        if (!silent) toast.info('Semua transaksi sudah tersinkron.');
+        return;
+      }
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        if (!silent) {
+          toast.error('Masih Offline', 'Nyalakan internet / hotspot terlebih dahulu untuk menyinkronkan antrean.');
+        }
+        return;
+      }
+      syncingRef.current = true;
+      setSyncingQueue(true);
+      let syncedCount = 0;
+      let failedCount = 0;
+      let authExpired = false;
+      let networkDropped = false;
+
+      try {
+        // Sync oldest transactions first to preserve chronological sequence & shift accounting
+        const chronological = [...pending].reverse();
+        for (const entry of chronological) {
+          try {
+            await posApi.createOrder(entry.payload);
+            const next = removeOfflineOrder(entry.idempotencyKey);
+            setOfflineQueue(next);
+            syncedCount += 1;
+          } catch (err) {
+            if (err.status === 401) {
+              authExpired = true;
+              break;
+            }
+            if (isNetworkError(err)) {
+              networkDropped = true;
+              setOfflineMode(true);
+              break;
+            }
+            failedCount += 1;
+            const next = updateOfflineOrderError(entry.idempotencyKey, err.message || 'Gagal sinkron');
+            setOfflineQueue(next);
+          }
+        }
+
+        if (syncedCount > 0) {
+          setOfflineMode(false);
+          await loadWorkspaceData();
+          toast.success(
+            `${syncedCount} transaksi offline tersinkron ke web!`,
+            failedCount > 0
+              ? `${failedCount} transaksi perlu dicek di Antrean Offline.`
+              : 'Stok bahan baku & kas laci shift otomatis terupdate.'
+          );
+        } else if (authExpired) {
+          toast.error(
+            'Sesi kasir habis — login ulang untuk sinkron',
+            `${loadOfflineQueue().length} transaksi offline tetap tersimpan aman di perangkat.`
+          );
+          setCurrentUser(null);
+        } else if (networkDropped && !silent) {
+          toast.error('Koneksi terputus saat sinkronisasi', 'Transaksi aman di antrean, coba lagi saat sinyal stabil.');
+        } else if (failedCount > 0 && !silent) {
+          toast.error(`${failedCount} transaksi gagal sinkron`, 'Buka Antrean Offline untuk melihat detailnya.');
+        }
+      } finally {
+        syncingRef.current = false;
+        setSyncingQueue(false);
+      }
+    },
+    [loadWorkspaceData, toast]
+  );
+
+  // Auto-sync offline queue the moment internet reconnects
+  useEffect(() => {
+    if (!currentUser || !isOnline) return;
+    if (loadOfflineQueue().length > 0) {
+      syncOfflineQueue({ silent: true });
+    } else if (offlineMode) {
+      loadWorkspaceData();
+    }
+  }, [isOnline, currentUser, offlineMode, syncOfflineQueue, loadWorkspaceData]);
+
+  useEffect(() => {
+    const dlg = offlineDialogRef.current;
+    if (!dlg) return;
+    if (offlineDrawerOpen && !dlg.open) dlg.showModal();
+    else if (!offlineDrawerOpen && dlg.open) dlg.close();
+  }, [offlineDrawerOpen]);
 
   const handleChangeOutlet = (slug) => {
     if (lockedOutlet) return;
@@ -695,10 +845,17 @@ export function KasirPage() {
     return () => clearInterval(id);
   }, [checkoutOpen, payTab]);
 
-  const qrisPayload = useMemo(() => {
-    if (!pendingOrderNumber || checkoutTotal <= 0) return '';
-    return buildDemoQrisPayload({ orderNumber: pendingOrderNumber, amount: checkoutTotal });
-  }, [pendingOrderNumber, checkoutTotal]);
+  const qrisInfo = useMemo(() => {
+    if (!pendingOrderNumber || checkoutTotal <= 0) {
+      return { payload: '', isLive: false, merchantName: 'SEMAMPIRE COFFEE', acquirer: 'Simulasi' };
+    }
+    return buildQrisPayload({
+      staticQris: resolveBranchQrisStatic(siteFeatures, effectiveOutlet),
+      orderNumber: pendingOrderNumber,
+      amount: checkoutTotal,
+    });
+  }, [siteFeatures, effectiveOutlet, pendingOrderNumber, checkoutTotal]);
+  const qrisPayload = qrisInfo.payload;
 
   const addToCart = (product, modifierIds = [], customNote = '') => {
     if (!product.isAvailable) return;
@@ -864,10 +1021,42 @@ export function KasirPage() {
     async (paymentInfo) => {
       setSubmittingOrder(true);
       setCheckoutError('');
+      const idempotencyKey = makeIdempotencyKey('pos');
+
+      const saveOfflineFallback = () => {
+        const entry = createOfflineQueueEntry({
+          idempotencyKey,
+          outletSlug: effectiveOutlet,
+          orderType,
+          tableNumber: resolvedTableNumber,
+          customerName: resolvedCustomerName,
+          liveCart,
+          totals,
+          taxEnabled,
+          paymentInfo,
+        });
+        const nextQueue = enqueueOfflineOrder(entry);
+        setOfflineQueue(nextQueue);
+        setOfflineMode(true);
+        clearEdcTimers();
+        setCheckoutOpen(false);
+        resetCart();
+        setReceiptOrder(entry.localOrder);
+        toast.info(
+          `Disimpan Offline (${entry.offlineOrderNumber})`,
+          'Struk siap dicetak. Transaksi akan tersinkron otomatis saat internet menyala / closing.'
+        );
+      };
+
       try {
+        if (!settlingOrder && typeof navigator !== 'undefined' && !navigator.onLine) {
+          saveOfflineFallback();
+          return;
+        }
         const res = settlingOrder
           ? await posApi.settleOrder(settlingOrder.id, { ...paymentInfo, paid: true })
           : await posApi.createOrder({
+              idempotencyKey,
               outletSlug: effectiveOutlet,
               orderType,
               tableNumber: resolvedTableNumber,
@@ -887,9 +1076,18 @@ export function KasirPage() {
         setSettlingOrder(null);
         if (!settlingOrder) resetCart();
         setReceiptOrder(res.order);
+        setOfflineMode(false);
         loadWorkspaceData();
       } catch (err) {
-        setCheckoutError(err.message || 'Gagal menyimpan transaksi.');
+        if (!settlingOrder && isNetworkError(err)) {
+          saveOfflineFallback();
+          return;
+        }
+        setCheckoutError(
+          settlingOrder && isNetworkError(err)
+            ? 'Pelunasan Open Bill server memerlukan koneksi internet.'
+            : err.message || 'Gagal menyimpan transaksi.'
+        );
         setEdcStep('idle');
       } finally {
         setSubmittingOrder(false);
@@ -902,19 +1100,20 @@ export function KasirPage() {
       resolvedTableNumber,
       resolvedCustomerName,
       liveCart,
-      totals.discount,
+      totals,
       taxEnabled,
       clearEdcTimers,
       loadWorkspaceData,
+      toast,
     ]
   );
 
   const handleSimulateQrisPaid = () => {
     finalizeOrder({
       method: 'qris',
-      label: 'QRIS Dinamis',
+      label: qrisInfo.isLive ? `QRIS ${qrisInfo.acquirer}` : 'QRIS Dinamis',
       refId: `QR${Date.now().toString().slice(-8)}`,
-      simulated: true,
+      simulated: !qrisInfo.isLive,
     });
   };
 
@@ -1009,14 +1208,27 @@ export function KasirPage() {
     }
   };
 
-  // Shift KPI stats (paid, non-voided orders only; accurately breaks down split payments)
+  const branchOfflineOrders = useMemo(
+    () =>
+      offlineQueue
+        .filter((q) => q.outletSlug === effectiveOutlet)
+        .map((q) => q.localOrder),
+    [offlineQueue, effectiveOutlet]
+  );
+
+  const mergedOrders = useMemo(
+    () => [...branchOfflineOrders, ...orders],
+    [branchOfflineOrders, orders]
+  );
+
+  // Shift KPI stats (paid, non-voided orders including offline pending so closing cash stays accurate!)
   const shiftStats = useMemo(() => {
     let revenue = 0;
     let paidCount = 0;
     let qrisTotal = 0;
     let edcTotal = 0;
     let cashTotal = 0;
-    for (const o of orders) {
+    for (const o of mergedOrders) {
       if (o.payment?.paid === false || ['voided', 'refunded', 'open_bill'].includes(o.status)) {
         continue;
       }
@@ -1036,15 +1248,15 @@ export function KasirPage() {
       else cashTotal += o.total;
     }
     return { revenue, count: paidCount, qrisTotal, edcTotal, cashTotal };
-  }, [orders]);
+  }, [mergedOrders]);
 
   const filteredOrders = useMemo(() => {
-    if (historyFilter === 'all') return orders;
+    if (historyFilter === 'all') return mergedOrders;
     if (historyFilter === 'voided') {
-      return orders.filter((o) => o.status === 'voided' || o.status === 'refunded');
+      return mergedOrders.filter((o) => o.status === 'voided' || o.status === 'refunded');
     }
-    return orders.filter((o) => o.payment?.method === historyFilter);
-  }, [orders, historyFilter]);
+    return mergedOrders.filter((o) => o.payment?.method === historyFilter);
+  }, [mergedOrders, historyFilter]);
 
   const filteredPrices = useMemo(() => {
     const q = priceQuery.trim().toLowerCase();
@@ -1187,8 +1399,19 @@ export function KasirPage() {
   };
 
   const handleLogout = async () => {
+    if (offlineQueue.length > 0) {
+      const ok = await confirm({
+        title: `Masih ada ${offlineQueue.length} order belum tersinkron!`,
+        message: 'Antrean offline tetap tersimpan di perangkat ini, namun sebaiknya sinkronkan dulu saat internet menyala sebelum keluar.',
+        confirmLabel: 'Tetap Keluar',
+        tone: 'warning',
+      });
+      if (!ok) return;
+    }
     await posApi.logout().catch(() => {});
+    clearOfflineUserSnapshot();
     setCurrentUser(null);
+    setOfflineMode(false);
     setCart([]);
     setActiveView('pos');
   };
@@ -1382,9 +1605,46 @@ export function KasirPage() {
         </div>
       </header>
 
-      {!isOnline && (
-        <div className="cw-pos-offline-bar" role="status" aria-live="polite">
-          Mode Offline — Koneksi internet/jaringan lokal terputus. Transaksi database akan aktif kembali begitu koneksi tersambung.
+      {(!isOnline || offlineMode || offlineQueue.length > 0) && (
+        <div
+          className={`sm-pos-sync-bar${!isOnline || offlineMode ? ' sm-pos-sync-bar--offline' : ' sm-pos-sync-bar--ready'}`}
+          role="status"
+          aria-live="polite"
+        >
+          <div className="sm-pos-sync-bar__copy">
+            <span className="sm-pos-sync-dot" aria-hidden="true" />
+            {!isOnline || offlineMode ? (
+              <span>
+                <strong>Mode Kasir Offline (Ring 1 Ready)</strong> · Transaksi Tunai, EDC &amp; QRIS BCA tetap berjalan dan disimpan aman di perangkat
+                {offlineQueue.length > 0 ? ` (${offlineQueue.length} order menunggu sinkron saat closing)` : ''}.
+              </span>
+            ) : (
+              <span>
+                <strong>Internet Tersambung · {offlineQueue.length} transaksi offline siap disimpan ke server</strong>
+              </span>
+            )}
+          </div>
+          <div className="sm-pos-sync-bar__actions">
+            {offlineQueue.length > 0 && (
+              <button
+                type="button"
+                className="sm-pos-sync-btn sm-pos-sync-btn--ghost"
+                onClick={() => setOfflineDrawerOpen(true)}
+              >
+                Antrean ({offlineQueue.length})
+              </button>
+            )}
+            {offlineQueue.length > 0 && isOnline && (
+              <button
+                type="button"
+                className="sm-pos-sync-btn sm-pos-sync-btn--primary"
+                disabled={syncingQueue}
+                onClick={() => syncOfflineQueue({ silent: false })}
+              >
+                {syncingQueue ? 'Menyinkronkan...' : `Sinkronkan Sekarang (${offlineQueue.length})`}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -2479,6 +2739,11 @@ export function KasirPage() {
                         <tr key={order.id} className={isVoided ? 'cw-pos-row-void' : undefined}>
                           <td>
                             <strong>{order.orderNumber}</strong>
+                            {order.offlinePending && (
+                              <div>
+                                <span className="sm-pos-offline-badge">Belum Sinkron</span>
+                              </div>
+                            )}
                             {order.tableNumber && (
                               <div className="cw-pos-muted">Meja {order.tableNumber}</div>
                             )}
@@ -2516,7 +2781,7 @@ export function KasirPage() {
                                 <IconPrinter size={15} />
                                 <span>Struk</span>
                               </button>
-                              {!isVoided && (
+                              {!isVoided && !order.offlinePending && (
                                 <button
                                   type="button"
                                   className="cw-pos-table-btn cw-pos-table-btn--danger"
@@ -2629,10 +2894,16 @@ export function KasirPage() {
               <div className="cw-pos-qris-card">
                 <div className="cw-pos-qris-card__top">
                   <span className="cw-pos-qris-logo">QRIS</span>
-                  <span className="cw-pos-qris-sim-tag">Simulasi · Siap BCA SNAP / Midtrans</span>
+                  <span
+                    className={`cw-pos-qris-sim-tag${qrisInfo.isLive ? ' cw-pos-qris-sim-tag--live' : ''}`}
+                  >
+                    {qrisInfo.isLive
+                      ? `QRIS ${qrisInfo.acquirer} · Nominal Terkunci`
+                      : 'Simulasi · Atur QRIS BCA di Admin Studio'}
+                  </span>
                 </div>
 
-                <p className="cw-pos-qris-merchant">SEMAMPIRE COFFEE</p>
+                <p className="cw-pos-qris-merchant">{qrisInfo.merchantName}</p>
                 <p className="cw-pos-qris-amount">{formatIDR(checkoutTotal)}</p>
 
                 <div className="cw-pos-qris-matrix">
@@ -2640,12 +2911,14 @@ export function KasirPage() {
                     value={qrisPayload}
                     size={196}
                     darkColor="#09090b"
-                    label={`Kode QRIS dinamis sebesar ${formatIDR(checkoutTotal)}`}
+                    label={`Kode QRIS ${qrisInfo.acquirer} sebesar ${formatIDR(checkoutTotal)}`}
                   />
                 </div>
 
                 <p className="cw-pos-qris-status" role="status" aria-live="polite">
-                  Menunggu pembayaran pelanggan · Berlaku {formatCountdown(qrisCountdown)}
+                  {qrisInfo.isLive
+                    ? `Scan dengan mobile banking / e-wallet · Cek notif Merchant ${qrisInfo.acquirer} · ${formatCountdown(qrisCountdown)}`
+                    : `Menunggu pembayaran pelanggan · Berlaku ${formatCountdown(qrisCountdown)}`}
                 </p>
 
                 <details className="cw-pos-qris-payload">
@@ -2662,7 +2935,13 @@ export function KasirPage() {
                   onClick={handleSimulateQrisPaid}
                 >
                   <IconCheck size={17} />
-                  <span>{submittingOrder ? 'Menyimpan...' : 'Simulasi Webhook LUNAS'}</span>
+                  <span>
+                    {submittingOrder
+                      ? 'Menyimpan...'
+                      : qrisInfo.isLive
+                        ? `Konfirmasi Lunas (${qrisInfo.acquirer})`
+                        : 'Simulasi Webhook LUNAS'}
+                  </span>
                 </button>
               </div>
             </div>
@@ -3082,6 +3361,123 @@ export function KasirPage() {
         onClose={() => setVoidTargetOrder(null)}
         onSuccess={() => loadWorkspaceData()}
       />
+
+      {/* NATIVE <dialog>: ANTREAN OFFLINE & SYNC SAAT CLOSING */}
+      <dialog
+        ref={offlineDialogRef}
+        className="sm-inv-sheet sm-pos-offline-sheet"
+        aria-labelledby="pos-offline-title"
+        {...{ closedby: 'any' }}
+        onClose={() => setOfflineDrawerOpen(false)}
+      >
+        <div className="sm-inv-sheet__box">
+          <div className="sm-inv-sheet__head">
+            <div>
+              <h2 id="pos-offline-title">Antrean Transaksi Offline ({offlineQueue.length})</h2>
+              <p>
+                Tersimpan aman di perangkat ini. Nyalakan internet saat closing untuk mengirim semua order ke database web.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="sm-inv-sheet__close"
+              aria-label="Tutup antrean offline"
+              onClick={() => setOfflineDrawerOpen(false)}
+            >
+              <IconClose size={15} />
+            </button>
+          </div>
+
+          <div className="sm-inv-sheet__body">
+            {offlineQueue.length === 0 ? (
+              <p className="cw-pos-muted" style={{ textAlign: 'center', padding: '20px 0' }}>
+                Semua transaksi offline sudah tersinkron ke server.
+              </p>
+            ) : (
+              <>
+                <div className="sm-pos-offline-summary cw-pos-tabular">
+                  <span>Total Nilai Belum Sinkron</span>
+                  <strong>
+                    {formatIDR(offlineQueue.reduce((s, q) => s + (q.localOrder?.total || 0), 0))}
+                  </strong>
+                </div>
+                <ul className="sm-pos-offline-list" role="list">
+                  {offlineQueue.map((entry) => (
+                    <li key={entry.idempotencyKey} className="sm-pos-offline-item">
+                      <div className="sm-pos-offline-item__main">
+                        <div className="sm-pos-offline-item__top">
+                          <strong>{entry.offlineOrderNumber}</strong>
+                          <span className="sm-pos-offline-badge">
+                            {OUTLET_LABELS[entry.outletSlug] || entry.outletSlug}
+                          </span>
+                          <span className="cw-pos-muted">{formatDateTime(entry.createdAt)}</span>
+                        </div>
+                        <div className="sm-pos-offline-item__sub">
+                          <span>
+                            {entry.localOrder.customerName ||
+                              (entry.localOrder.tableNumber ? `Meja ${entry.localOrder.tableNumber}` : 'Walk-in')}{' '}
+                            · {entry.localOrder.payment?.label || 'Tunai'} ·{' '}
+                            {entry.localOrder.items.reduce((s, i) => s + i.qty, 0)} item
+                          </span>
+                          <strong className="cw-pos-tabular">{formatIDR(entry.localOrder.total)}</strong>
+                        </div>
+                        {entry.lastError && (
+                          <div className="cw-pos-diff-neg">Gagal terakhir: {entry.lastError}</div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="sm-inv-icon-btn is-danger"
+                        title="Hapus dari antrean offline"
+                        aria-label={`Hapus antrean ${entry.offlineOrderNumber}`}
+                        onClick={async () => {
+                          const ok = await confirm({
+                            title: `Hapus ${entry.offlineOrderNumber} dari antrean?`,
+                            message: 'Transaksi ini belum masuk ke server. Hanya hapus jika ini transaksi uji coba atau duplikat.',
+                            detail: `${formatIDR(entry.localOrder.total)} · ${entry.localOrder.payment?.label || 'Tunai'}`,
+                            confirmLabel: 'Hapus Antrean',
+                            tone: 'danger',
+                          });
+                          if (!ok) return;
+                          setOfflineQueue(removeOfflineOrder(entry.idempotencyKey));
+                          toast.info(`Antrean ${entry.offlineOrderNumber} dihapus.`);
+                        }}
+                      >
+                        <IconTrash size={14} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </div>
+
+          <div className="sm-inv-sheet__foot">
+            <button
+              type="button"
+              className="sm-inv-ghost-btn"
+              onClick={() => setOfflineDrawerOpen(false)}
+            >
+              Tutup
+            </button>
+            {offlineQueue.length > 0 && (
+              <button
+                type="button"
+                className="sm-inv-primary-btn"
+                disabled={syncingQueue || !isOnline}
+                onClick={() => syncOfflineQueue({ silent: false })}
+              >
+                <IconCheck size={14} />
+                {syncingQueue
+                  ? 'Menyinkronkan...'
+                  : isOnline
+                    ? `Sinkronkan Semua (${offlineQueue.length})`
+                    : 'Menunggu Internet...'}
+              </button>
+            )}
+          </div>
+        </div>
+      </dialog>
 
       {/* NATIVE <dialog>: THERMAL RECEIPT */}
       <dialog
