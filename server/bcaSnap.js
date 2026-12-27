@@ -33,12 +33,16 @@ export function getBcaSnapConfig() {
   const clientId = String(process.env.BCA_SNAP_CLIENT_ID || '').trim();
   const clientSecret = String(process.env.BCA_SNAP_CLIENT_SECRET || '').trim();
   const privateKey = normalizePem(process.env.BCA_SNAP_PRIVATE_KEY || '', 'PRIVATE KEY');
-  const partnerId = String(process.env.BCA_SNAP_PARTNER_ID || clientId).trim();
-  const channelId = String(process.env.BCA_SNAP_CHANNEL_ID || '95221').trim();
-  const merchantId = String(process.env.BCA_SNAP_MERCHANT_ID || '').trim();
-  const terminalId = String(process.env.BCA_SNAP_TERMINAL_ID || 'A01').trim();
-  const webhookPublicKey = normalizePem(process.env.BCA_SNAP_WEBHOOK_PUBLIC_KEY || '', 'PUBLIC KEY');
   const isProduction = /api\.klikbca\.com/i.test(baseUrl) && !/devapi|sandbox/i.test(baseUrl);
+  const rawChannelId = String(process.env.BCA_SNAP_CHANNEL_ID || '95251').trim();
+  const channelId = !isProduction && rawChannelId === '95221' ? '95251' : rawChannelId;
+  const rawMerchantId = String(process.env.BCA_SNAP_MERCHANT_ID || '').trim();
+  const merchantId = !isProduction && rawMerchantId === '00007100010926' ? '123456789' : rawMerchantId;
+  const rawTerminalId = String(process.env.BCA_SNAP_TERMINAL_ID || 'A1234567').trim();
+  const terminalId = !isProduction && rawTerminalId === 'A01' ? 'A1234567' : rawTerminalId;
+  // BCA QRIS MPM Merchant Reguler requires X-PARTNER-ID === merchantId (error 4044718 if mismatched)
+  const partnerId = String(process.env.BCA_SNAP_PARTNER_ID || merchantId || clientId).trim();
+  const webhookPublicKey = normalizePem(process.env.BCA_SNAP_WEBHOOK_PUBLIC_KEY || '', 'PUBLIC KEY');
 
   const missing = [];
   if (!clientId) missing.push('BCA_SNAP_CLIENT_ID');
@@ -207,11 +211,10 @@ export async function generateBcaDynamicQris({
   partnerReferenceNo,
   amount,
   validityMinutes = 10,
-  outletSlug = 'blok-m',
 }) {
   const cfg = getBcaSnapConfig();
   const cleanAmount = Math.max(1, Math.round(Number(amount) || 0));
-  const validUntilDate = new Date(Date.now() + validityMinutes * 60000);
+  const validUntilDate = new Date(Date.now() + Math.min(120, Math.max(5, validityMinutes)) * 60000);
   const payload = {
     partnerReferenceNo,
     amount: {
@@ -219,10 +222,14 @@ export async function generateBcaDynamicQris({
       currency: 'IDR',
     },
     merchantId: cfg.merchantId,
+    subMerchantId: '',
     terminalId: cfg.terminalId,
     validityPeriod: formatSnapTimestamp(validUntilDate),
     additionalInfo: {
-      outlet: outletSlug,
+      convenienceFee: '0.00',
+      partnerMerchantType: '',
+      terminalLocationName: '',
+      qrOption: 'C',
     },
   };
 
@@ -244,6 +251,8 @@ export async function generateBcaDynamicQris({
     partnerReferenceNo: data.partnerReferenceNo || partnerReferenceNo,
     referenceNo: data.referenceNo || '',
     qrContent: data.qrContent,
+    merchantName: data.merchantName || '',
+    terminalId: data.terminalId || cfg.terminalId,
     validUntil: validUntilDate.toISOString(),
     mode: cfg.mode,
     raw: data,
@@ -261,7 +270,11 @@ export async function queryBcaQrisStatus({ originalPartnerReferenceNo, originalR
     ...(originalReferenceNo ? { originalReferenceNo } : {}),
     serviceCode: '47',
     merchantId: cfg.merchantId,
-    additionalInfo: {},
+    subMerchantId: '',
+    additionalInfo: {
+      terminalId: cfg.terminalId,
+      partnerMerchantType: '',
+    },
   };
   const { ok, status, data } = await callBcaSnapApi('/openapi/v1.0/qr/qr-mpm-query', payload, cfg);
   const txStatus = String(data.latestTransactionStatus || '');
