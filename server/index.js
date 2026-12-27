@@ -1184,12 +1184,30 @@ export async function handleRequest(req, res) {
       return sendJson(req, res, 400, { error: 'Nominal QRIS tidak valid.' });
     }
     const partnerRef = `SM${Date.now()}${crypto.randomInt(1000, 9999)}`;
-    const qr = await generateBcaDynamicQris({
-      partnerReferenceNo: partnerRef,
-      amount,
-      validityMinutes: 10,
-      outletSlug,
-    });
+    let qr;
+    try {
+      qr = await generateBcaDynamicQris({
+        partnerReferenceNo: partnerRef,
+        amount,
+        validityMinutes: 10,
+        outletSlug,
+      });
+    } catch (err) {
+      return sendJson(
+        req,
+        res,
+        err?.status || 502,
+        {
+          error: err?.bcaMessage || err?.message || 'Gagal menghubungi BCA SNAP BI.',
+          code: 'BCA_SNAP_UPSTREAM_ERROR',
+          stage: err?.stage || 'unknown',
+          bcaHttpStatus: err?.bcaHttpStatus || null,
+          bcaCode: err?.bcaCode || '',
+          bcaMessage: err?.bcaMessage || '',
+        },
+        { 'Cache-Control': 'no-store' }
+      );
+    }
     await pool.query(
       `INSERT INTO qris_payments (partner_ref, bca_ref, outlet_slug, amount, qr_content, provider, status, meta)
        VALUES ($1, $2, $3, $4, $5, 'bca_snap', 'pending', $6::jsonb)`,

@@ -147,7 +147,14 @@ export async function getBcaB2bToken(cfg = getBcaSnapConfig()) {
   if (!res.ok || !data.accessToken) {
     throw Object.assign(
       new Error(data.responseMessage || `Gagal mengambil token BCA SNAP (${res.status}).`),
-      { status: 502, bcaResponse: data }
+      {
+        status: 502,
+        stage: 'token',
+        bcaHttpStatus: res.status,
+        bcaCode: data.responseCode || '',
+        bcaMessage: data.responseMessage || '',
+        bcaResponse: data,
+      }
     );
   }
   const ttlSec = Math.max(60, Number(data.expiresIn) || 900);
@@ -221,7 +228,14 @@ export async function generateBcaDynamicQris({
   if (!ok || !data.qrContent) {
     throw Object.assign(
       new Error(data.responseMessage || `BCA Generate QR gagal (${status}).`),
-      { status: 502, bcaResponse: data }
+      {
+        status: 502,
+        stage: 'generate',
+        bcaHttpStatus: status,
+        bcaCode: data.responseCode || '',
+        bcaMessage: data.responseMessage || '',
+        bcaResponse: data,
+      }
     );
   }
   return {
