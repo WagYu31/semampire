@@ -1183,7 +1183,8 @@ export async function handleRequest(req, res) {
     if (!Number.isFinite(amount) || amount < 100 || amount > 50000000) {
       return sendJson(req, res, 400, { error: 'Nominal QRIS tidak valid.' });
     }
-    const partnerRef = `SM${Date.now()}${crypto.randomInt(1000, 9999)}`;
+    // BCA SNAP BI QRIS MPM requires pure numeric partnerReferenceNo (12 digits, ISO-8583 RRN compatible)
+    const partnerRef = `${Date.now().toString().slice(-8)}${crypto.randomInt(1000, 9999)}`;
     let qr;
     try {
       qr = await generateBcaDynamicQris({
