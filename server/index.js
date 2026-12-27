@@ -2301,7 +2301,16 @@ export async function handleRequest(req, res) {
   if (method === 'GET' && pathname === '/api/ingredients') {
     if (!requireRole(user, ['manager', 'owner'], req, res)) return;
     const isOwner = user.role === 'owner';
-    const { rows: ingredients } = await pool.query('SELECT * FROM ingredients ORDER BY category ASC, name ASC');
+    const { rows: ingredients } = await pool.query(
+      `SELECT i.*, COALESCE(r.usage_count, 0)::int AS recipe_usage_count
+       FROM ingredients i
+       LEFT JOIN (
+         SELECT ingredient_id, COUNT(*)::int AS usage_count
+         FROM product_recipes
+         GROUP BY ingredient_id
+       ) r ON r.ingredient_id = i.id
+       ORDER BY i.category ASC, i.name ASC`
+    );
     const { rows: movements } = await pool.query(
       `SELECT m.id, m.type, m.qty_delta, m.note, m.created_at, i.name AS ingredient_name, i.unit, u.display_name AS actor_name
        FROM stock_movements m
@@ -2382,6 +2391,62 @@ export async function handleRequest(req, res) {
       return sendJson(req, res, 200, {
         ingredient: sanitizeIngredientRow(rows[0], isOwner),
         updatedProductsCount,
+      });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  if (method === 'DELETE' && ingUpdateMatch) {
+    if (!requireRole(user, ['manager', 'owner'], req, res)) return;
+    const id = Number(ingUpdateMatch[1]);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: found } = await client.query('SELECT id, name FROM ingredients WHERE id = $1 FOR UPDATE', [id]);
+      if (!found[0]) {
+        await client.query('ROLLBACK');
+        return sendJson(req, res, 404, { error: 'Bahan baku tidak ditemukan.' });
+      }
+      const { rows: linked } = await client.query(
+        'SELECT product_id FROM product_recipes WHERE ingredient_id = $1',
+        [id]
+      );
+      const affectedProductIds = linked.map((r) => r.product_id);
+
+      await client.query('DELETE FROM ingredients WHERE id = $1', [id]);
+
+      // Recalculate Auto-HPP for affected recipe products; if no ingredients remain, preserve HPP & switch to manual
+      if (affectedProductIds.length > 0) {
+        await client.query(
+          `UPDATE product_catalog p
+           SET hpp = COALESCE(sub.calc_hpp, p.hpp),
+               hpp_mode = CASE WHEN sub.cnt IS NULL OR sub.cnt = 0 THEN 'manual' ELSE p.hpp_mode END,
+               updated_at = NOW()
+           FROM (
+             SELECT pid,
+                    COUNT(r.id)::int AS cnt,
+                    CASE WHEN COUNT(r.id) > 0 THEN ROUND(SUM(r.qty * i.unit_cost))::int ELSE NULL END AS calc_hpp
+             FROM unnest($1::int[]) AS pid
+             LEFT JOIN product_recipes r ON r.product_id = pid
+             LEFT JOIN ingredients i ON i.id = r.ingredient_id
+             GROUP BY pid
+           ) sub
+           WHERE p.product_id = sub.pid AND p.hpp_mode = 'recipe'`,
+          [affectedProductIds]
+        );
+      }
+
+      await client.query('COMMIT');
+      broadcastSse('stock-updated');
+      if (affectedProductIds.length > 0) broadcastSse('catalog-updated');
+      return sendJson(req, res, 200, {
+        ok: true,
+        name: found[0].name,
+        affectedRecipesCount: affectedProductIds.length,
       });
     } catch (err) {
       await client.query('ROLLBACK');

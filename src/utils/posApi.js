@@ -168,6 +168,7 @@ export const posApi = {
   createIngredient: (payload) => request('/api/ingredients', { method: 'POST', body: payload }),
   updateIngredient: (id, payload) =>
     request(`/api/ingredients/${id}`, { method: 'PATCH', body: payload }),
+  deleteIngredient: (id) => request(`/api/ingredients/${id}`, { method: 'DELETE' }),
   adjustIngredient: (id, payload) =>
     request(`/api/ingredients/${id}/adjust`, { method: 'POST', body: payload }),
 

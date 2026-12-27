@@ -1,5 +1,6 @@
 import { lazy, Suspense } from 'react';
 import { BrowserRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { UiFeedbackProvider } from './components/UiFeedback';
 
 // Route-level code splitting: /order loads ONLY the lightweight customer ordering app
 // (zero Three.js, zero Framer Motion, zero Admin Studio, zero Kasir Power BI charts)
@@ -96,7 +97,9 @@ function RootRouter() {
 export default function App() {
   return (
     <BrowserRouter>
-      <RootRouter />
+      <UiFeedbackProvider>
+        <RootRouter />
+      </UiFeedbackProvider>
     </BrowserRouter>
   );
 }

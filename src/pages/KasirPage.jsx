@@ -31,6 +31,7 @@ import {
 import { QrCodeSvg } from '../components/QrCodeSvg';
 import { ProductThumb } from '../components/ProductThumb';
 import { PwaInstallButton } from '../components/PwaInstallButton';
+import { useUiFeedback } from '../components/UiFeedback';
 import { products } from '../data/products';
 import { siteConfig } from '../data/site';
 import {
@@ -321,6 +322,7 @@ function ReceiptView({ order, cashierName = '' }) {
 export function KasirPage() {
   usePageTitle('Mesin Kasir POS');
   const { isOnline } = usePwaInstall();
+  const { confirm, toast } = useUiFeedback();
 
   // Auth & PostgreSQL backend session state
   const [authChecked, setAuthChecked] = useState(false);
@@ -995,8 +997,16 @@ export function KasirPage() {
   const handleUpdatePricing = async (prod, nextPrice, nextHpp) => {
     if (!Number.isFinite(nextPrice) || !Number.isFinite(nextHpp)) return;
     if (nextPrice === prod.price && nextHpp === prod.hpp) return;
-    await posApi.updateProductPricing(prod.id, { price: nextPrice, hpp: nextHpp });
-    loadWorkspaceData();
+    try {
+      await posApi.updateProductPricing(prod.id, { price: nextPrice, hpp: nextHpp });
+      toast.success(
+        `Harga "${prod.name}" diperbarui`,
+        `Jual ${formatIDR(nextPrice)} · HPP ${formatIDR(nextHpp)}`
+      );
+      loadWorkspaceData();
+    } catch (err) {
+      toast.error('Gagal memperbarui harga', err.message);
+    }
   };
 
   // Shift KPI stats (paid, non-voided orders only; accurately breaks down split payments)
@@ -1103,13 +1113,23 @@ export function KasirPage() {
   }, [tableOrders, tableQueueFilter]);
 
   const handleAdvanceTableOrder = async (orderId, nextStatus) => {
-    await posApi.updateOrderStatus(orderId, nextStatus);
-    loadWorkspaceData();
+    try {
+      await posApi.updateOrderStatus(orderId, nextStatus);
+      toast.success(`Status pesanan diperbarui`, ORDER_STATUS_META[nextStatus]?.label || nextStatus);
+      loadWorkspaceData();
+    } catch (err) {
+      toast.error('Gagal memperbarui status', err.message);
+    }
   };
 
   const handleMarkTableOrderPaid = async (orderId) => {
-    await posApi.markOrderPaid(orderId);
-    loadWorkspaceData();
+    try {
+      await posApi.markOrderPaid(orderId);
+      toast.success('Pembayaran ditandai LUNAS', 'Kas laci shift otomatis terupdate.');
+      loadWorkspaceData();
+    } catch (err) {
+      toast.error('Gagal menandai lunas', err.message);
+    }
   };
 
   const handleAddTable = async (e) => {
@@ -1119,14 +1139,32 @@ export function KasirPage() {
       0
     );
     const num = newTableNo.trim() || String(maxNo + 1).padStart(2, '0');
-    await posApi.addTable({ number: num, area: newTableArea });
-    setNewTableNo('');
-    loadWorkspaceData();
+    try {
+      await posApi.addTable({ number: num, area: newTableArea });
+      setNewTableNo('');
+      toast.success(`Meja ${num} ditambahkan`, newTableArea);
+      loadWorkspaceData();
+    } catch (err) {
+      toast.error('Gagal menambahkan meja', err.message);
+    }
   };
 
   const handleRemoveTable = async (num) => {
-    await posApi.deleteTable(num);
-    loadWorkspaceData();
+    const ok = await confirm({
+      title: `Hapus Meja ${num}?`,
+      message: 'QR pemesanan meja ini akan dihapus dari daftar aktif cabang.',
+      detail: `Meja ${num}`,
+      confirmLabel: 'Hapus Meja',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await posApi.deleteTable(num);
+      toast.success(`Meja ${num} dihapus`, 'Daftar meja diperbarui.');
+      loadWorkspaceData();
+    } catch (err) {
+      toast.error('Gagal menghapus meja', err.message);
+    }
   };
 
   const handleDownloadTableQr = (tableNumber) => {

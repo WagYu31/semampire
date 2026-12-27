@@ -41,6 +41,7 @@ import {
 } from '../components/PosBackoffice';
 import { ProductThumb } from '../components/ProductThumb';
 import { QrCodeSvg } from '../components/QrCodeSvg';
+import { useUiFeedback } from '../components/UiFeedback';
 import { useCms } from '../context/CmsContext';
 import { siteConfig } from '../data/site';
 import { downloadCsv, OUTLET_LABELS, OUTLETS } from '../utils/modifiers';
@@ -213,6 +214,7 @@ export function AdminPage() {
   const navigate = useNavigate();
   const prefersReduced = useReducedMotion();
   const { refreshCms } = useCms();
+  const { confirm, toast: uiToast } = useUiFeedback();
 
   const [authChecked, setAuthChecked] = useState(false);
   const [currentUser, setCurrentUser] = useState(null);
@@ -271,11 +273,13 @@ export function AdminPage() {
   });
   const replyDialogRef = useRef(null);
 
-  const showToast = useCallback((msg) => {
-    setErrorMsg('');
-    setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? '' : cur)), 3200);
-  }, []);
+  const showToast = useCallback(
+    (msg, detail = '') => {
+      setErrorMsg('');
+      uiToast.success(msg, detail);
+    },
+    [uiToast]
+  );
 
   const checkHealthAndSession = useCallback(async () => {
     try {
@@ -639,14 +643,22 @@ export function AdminPage() {
   };
 
   const handleDeleteProduct = async (p) => {
-    if (!window.confirm(`Hapus menu "${p.name}" dari katalog website & kasir?`)) return;
+    const ok = await confirm({
+      title: `Hapus "${p.name}"?`,
+      message: 'Menu ini akan dihapus permanen dari katalog website, QR Meja, dan mesin kasir.',
+      detail: `${CATEGORY_LABELS[p.category_slug] || p.category_slug} · ${formatIDR(p.price)}`,
+      confirmLabel: 'Hapus Menu',
+      tone: 'danger',
+    });
+    if (!ok) return;
     setErrorMsg('');
     try {
       await posApi.deleteAdminProduct(p.product_id);
       await Promise.all([loadAdminData(), refreshCms()]);
-      showToast(`Menu "${p.name}" dihapus.`);
+      showToast(`Menu "${p.name}" dihapus.`, 'Katalog website & kasir telah diperbarui.');
     } catch (err) {
       setErrorMsg(err.message || 'Gagal menghapus menu.');
+      uiToast.error('Gagal menghapus menu', err.message);
     }
   };
 
@@ -766,13 +778,21 @@ export function AdminPage() {
   };
 
   const handleDeleteInquiry = async (inq) => {
-    if (!window.confirm(`Hapus pesan dari ${inq.name}?`)) return;
+    const ok = await confirm({
+      title: `Hapus pesan dari ${inq.name}?`,
+      message: 'Pesan dan catatan follow-up akan dihapus permanen dari Inbox CRM.',
+      detail: `${inq.topic_label || 'Pertanyaan'} · ${inq.contact}`,
+      confirmLabel: 'Hapus Pesan',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await posApi.deleteInquiry(inq.id);
       setInquiries((prev) => prev.filter((x) => x.id !== inq.id));
-      showToast('Pesan dihapus.');
+      showToast('Pesan dihapus.', `Dari ${inq.name}`);
     } catch (err) {
       setErrorMsg(err.message || 'Gagal menghapus pesan.');
+      uiToast.error('Gagal menghapus pesan', err.message);
     }
   };
 
@@ -927,13 +947,21 @@ export function AdminPage() {
   };
 
   const handleRemoveTable = async (num) => {
-    if (!window.confirm(`Hapus Meja ${num}?`)) return;
+    const ok = await confirm({
+      title: `Hapus Meja ${num}?`,
+      message: 'QR pemesanan untuk meja ini akan dinonaktifkan dari daftar kasir & QR Meja.',
+      detail: `Meja ${num}`,
+      confirmLabel: 'Hapus Meja',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await posApi.deleteTable(num);
-      showToast(`Meja ${num} dihapus.`);
+      showToast(`Meja ${num} dihapus.`, 'Stok QR meja diperbarui.');
       loadAdminData();
     } catch (err) {
       setErrorMsg(err.message || 'Gagal menghapus meja.');
+      uiToast.error('Gagal menghapus meja', err.message);
     }
   };
 
@@ -2432,7 +2460,17 @@ export function AdminPage() {
                             type="button"
                             className="sm-adm-icon-del"
                             aria-label={`Hapus lokasi ${outlet.name || idx + 1}`}
-                            onClick={() => setOutletsDraft((prev) => prev.filter((_, i) => i !== idx))}
+                            onClick={async () => {
+                              const ok = await confirm({
+                                title: `Hapus lokasi "${outlet.name || `Outlet ${idx + 1}`}"?`,
+                                message: 'Lokasi akan dihapus dari daftar draft. Klik Simpan Lokasi untuk mempublikasikan.',
+                                confirmLabel: 'Hapus Lokasi',
+                                tone: 'danger',
+                              });
+                              if (!ok) return;
+                              setOutletsDraft((prev) => prev.filter((_, i) => i !== idx));
+                              showToast('Lokasi dihapus dari draft.', 'Klik "Simpan Lokasi" untuk menerapkan.');
+                            }}
                           >
                             <IconTrash size={15} />
                           </button>
@@ -2634,7 +2672,17 @@ export function AdminPage() {
                           type="button"
                           className="sm-adm-icon-del"
                           aria-label={`Hapus cerita ${art.title || idx + 1}`}
-                          onClick={() => setJournalDraft((prev) => prev.filter((_, i) => i !== idx))}
+                          onClick={async () => {
+                            const ok = await confirm({
+                              title: `Hapus cerita "${art.title || 'Tanpa Judul'}"?`,
+                              message: 'Artikel akan dihapus dari daftar draft. Klik Simpan Journal untuk mempublikasikan.',
+                              confirmLabel: 'Hapus Cerita',
+                              tone: 'danger',
+                            });
+                            if (!ok) return;
+                            setJournalDraft((prev) => prev.filter((_, i) => i !== idx));
+                            showToast('Cerita dihapus dari draft.', 'Klik "Simpan Journal" untuk menerapkan.');
+                          }}
                         >
                           <IconTrash size={15} />
                         </button>

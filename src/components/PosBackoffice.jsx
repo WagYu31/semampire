@@ -7,6 +7,7 @@ import {
   IconClock,
   IconClose,
   IconDownload,
+  IconEdit,
   IconPlus,
   IconReceipt,
   IconSearch,
@@ -14,6 +15,7 @@ import {
 } from './Icons';
 import { PwaInstallButton } from './PwaInstallButton';
 import { buildDemoBiReport, PowerBiDashboardSection } from './PosAnalyticsCharts';
+import { useUiFeedback } from './UiFeedback';
 import { siteConfig } from '../data/site';
 import { downloadCsv, OUTLET_LABELS, OUTLETS } from '../utils/modifiers';
 import { CATEGORY_LABELS, formatIDR } from '../utils/pos';
@@ -178,32 +180,62 @@ export function PosLoginGate({ dbError, onRetryHealth, onLoginSuccess, mode = 'p
   );
 }
 
+const INGREDIENT_CATEGORIES = [
+  'Kopi',
+  'Dairy',
+  'Pemanis',
+  'Powder',
+  'Sirup',
+  'Topping',
+  'Kemasan',
+  'Bahan Baku',
+  'Makanan',
+];
+
+const EMPTY_ING_FORM = {
+  id: null,
+  name: '',
+  category: 'Bahan Baku',
+  unit: 'gram',
+  stockQty: '',
+  minStock: '',
+  unitCost: '',
+};
+
+function getQuickStockPresets(unit) {
+  const u = String(unit || '').toLowerCase();
+  if (u === 'pcs' || u === 'buah' || u === 'pack') return [10, 50, 100, 200];
+  if (u === 'ml') return [500, 1000, 2000, 5000];
+  return [250, 500, 1000, 2000];
+}
+
 export function PosInventoryView({ products, onCatalogUpdated, canDeleteExpense, embedded = false }) {
+  const { confirm, toast } = useUiFeedback();
+  const isOwner = Boolean(canDeleteExpense);
+
   const [tab, setTab] = useState('ingredients'); // 'ingredients' | 'menu-stock' | 'expenses'
   const [ingredients, setIngredients] = useState([]);
   const [movements, setMovements] = useState([]);
   const [expenses, setExpenses] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [feedback, setFeedback] = useState('');
+  const [busy, setBusy] = useState(false);
 
-  // Ingredient adjustment form state
-  const [adjustId, setAdjustId] = useState(null);
+  // Filters
+  const [ingQuery, setIngQuery] = useState('');
+  const [ingCat, setIngCat] = useState('all');
+  const [menuQuery, setMenuQuery] = useState('');
+
+  // Apple Sheet 1: Add / Edit Ingredient modal
+  const [ingModalOpen, setIngModalOpen] = useState(false);
+  const [ingForm, setIngForm] = useState(EMPTY_ING_FORM);
+  const ingDialogRef = useRef(null);
+
+  // Apple Sheet 2: Adjust Stock (+/- / Waste) modal
+  const [adjustTarget, setAdjustTarget] = useState(null);
   const [adjustType, setAdjustType] = useState('in');
   const [adjustQty, setAdjustQty] = useState('');
   const [adjustNote, setAdjustNote] = useState('');
-
-  // New ingredient form
-  const [newIng, setNewIng] = useState({
-    name: '',
-    category: 'Bahan Baku',
-    unit: 'gram',
-    stockQty: '',
-    minStock: '',
-    unitCost: '',
-  });
-
-  // Menu stock filter
-  const [menuQuery, setMenuQuery] = useState('');
+  const adjustDialogRef = useRef(null);
 
   // Operational expense quick form (accessible to Kepala Cafe / PIC)
   const [expForm, setExpForm] = useState({
@@ -221,20 +253,86 @@ export function PosInventoryView({ products, onCatalogUpdated, canDeleteExpense,
       setMovements(ingRes.movements || []);
       setExpenses(expRes.expenses || []);
     } catch (err) {
-      setFeedback(err.message);
+      toast.error('Gagal memuat stok', err.message);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [toast]);
 
   useEffect(() => {
     loadAll();
   }, [loadAll]);
 
+  useEffect(() => {
+    const dlg = ingDialogRef.current;
+    if (!dlg) return;
+    if (ingModalOpen && !dlg.open) dlg.showModal();
+    else if (!ingModalOpen && dlg.open) dlg.close();
+  }, [ingModalOpen]);
+
+  useEffect(() => {
+    const dlg = adjustDialogRef.current;
+    if (!dlg) return;
+    if (adjustTarget && !dlg.open) dlg.showModal();
+    else if (!adjustTarget && dlg.open) dlg.close();
+  }, [adjustTarget]);
+
+  // Light-dismiss backdrop fallback for Safari
+  useEffect(() => {
+    if ('closedBy' in HTMLDialogElement.prototype) return undefined;
+    const dialogs = [ingDialogRef.current, adjustDialogRef.current].filter(Boolean);
+    const cleanups = dialogs.map((dlg) => {
+      let downOutside = false;
+      const isOutside = (e) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      const onDown = (e) => { downOutside = isOutside(e); };
+      const onUp = (e) => { if (downOutside && isOutside(e)) dlg.close(); };
+      dlg.addEventListener('pointerdown', onDown);
+      dlg.addEventListener('pointerup', onUp);
+      return () => {
+        dlg.removeEventListener('pointerdown', onDown);
+        dlg.removeEventListener('pointerup', onUp);
+      };
+    });
+    return () => cleanups.forEach((fn) => fn());
+  }, []);
+
   const lowStockList = useMemo(
     () => ingredients.filter((i) => Number(i.stock_qty) <= Number(i.min_stock)),
     [ingredients]
   );
+
+  const inventoryValue = useMemo(() => {
+    if (!isOwner) return 0;
+    return Math.round(
+      ingredients.reduce((acc, i) => acc + Number(i.stock_qty || 0) * Number(i.unit_cost || 0), 0)
+    );
+  }, [ingredients, isOwner]);
+
+  const availableMenuCount = useMemo(
+    () => products.filter((p) => p.isAvailable).length,
+    [products]
+  );
+
+  const availableCategories = useMemo(() => {
+    const set = new Set(ingredients.map((i) => i.category).filter(Boolean));
+    return ['all', ...Array.from(set).sort()];
+  }, [ingredients]);
+
+  const filteredIngredients = useMemo(() => {
+    const q = ingQuery.trim().toLowerCase();
+    return ingredients.filter((i) => {
+      if (ingCat !== 'all' && i.category !== ingCat) return false;
+      if (!q) return true;
+      return (
+        String(i.name || '').toLowerCase().includes(q) ||
+        String(i.sku || '').toLowerCase().includes(q) ||
+        String(i.category || '').toLowerCase().includes(q)
+      );
+    });
+  }, [ingredients, ingQuery, ingCat]);
 
   const filteredMenu = useMemo(() => {
     const q = menuQuery.trim().toLowerCase();
@@ -244,57 +342,142 @@ export function PosInventoryView({ products, onCatalogUpdated, canDeleteExpense,
     );
   }, [products, menuQuery]);
 
-  const handleAdjustSubmit = async (e) => {
+  const openCreateIngredient = () => {
+    setIngForm(EMPTY_ING_FORM);
+    setIngModalOpen(true);
+  };
+
+  const openEditIngredient = (ing) => {
+    setIngForm({
+      id: ing.id,
+      name: ing.name || '',
+      category: ing.category || 'Bahan Baku',
+      unit: ing.unit || 'gram',
+      stockQty: String(ing.stock_qty ?? 0),
+      minStock: String(ing.min_stock ?? 0),
+      unitCost: String(ing.unit_cost ?? 0),
+    });
+    setIngModalOpen(true);
+  };
+
+  const openAdjustModal = (ing) => {
+    setAdjustTarget(ing);
+    setAdjustType('in');
+    setAdjustQty('');
+    setAdjustNote('');
+  };
+
+  const handleSaveIngredient = async (e) => {
     e.preventDefault();
-    if (!adjustId) return;
+    if (busy) return;
+    setBusy(true);
     try {
-      await posApi.adjustIngredient(adjustId, {
-        type: adjustType,
-        qty: Number(adjustQty),
-        note: adjustNote,
-      });
-      setAdjustId(null);
-      setAdjustQty('');
-      setAdjustNote('');
-      setFeedback('Stok bahan baku berhasil diperbarui.');
-      loadAll();
+      const cleanName = ingForm.name.trim();
+      if (ingForm.id) {
+        const res = await posApi.updateIngredient(ingForm.id, {
+          name: cleanName,
+          category: ingForm.category,
+          unit: ingForm.unit.trim(),
+          minStock: Number(ingForm.minStock) || 0,
+          ...(isOwner ? { unitCost: Number(String(ingForm.unitCost).replace(/\D/g, '')) || 0 } : {}),
+        });
+        toast.success(
+          `Bahan "${cleanName}" diperbarui`,
+          res.updatedProductsCount > 0
+            ? `HPP ${res.updatedProductsCount} menu resep otomatis disesuaikan.`
+            : 'Perubahan tersimpan ke database.'
+        );
+        if (res.updatedProductsCount > 0) onCatalogUpdated?.();
+      } else {
+        await posApi.createIngredient({
+          name: cleanName,
+          category: ingForm.category,
+          unit: ingForm.unit.trim(),
+          stockQty: Number(ingForm.stockQty) || 0,
+          minStock: Number(ingForm.minStock) || 0,
+          ...(isOwner ? { unitCost: Number(String(ingForm.unitCost).replace(/\D/g, '')) || 0 } : {}),
+        });
+        toast.success(`Bahan "${cleanName}" ditambahkan`, 'Siap dipakai di resep menu.');
+        onCatalogUpdated?.();
+      }
+      setIngModalOpen(false);
+      await loadAll();
     } catch (err) {
-      setFeedback(err.message);
+      toast.error('Gagal menyimpan bahan baku', err.message);
+    } finally {
+      setBusy(false);
     }
   };
 
-  const isOwner = Boolean(canDeleteExpense);
+  const handleDeleteIngredient = async (ing) => {
+    const used = Number(ing.recipe_usage_count || 0);
+    const ok = await confirm({
+      title: `Hapus "${ing.name}"?`,
+      message: 'Bahan baku beserta riwayat mutasi stoknya akan dihapus permanen dari inventori.',
+      detail:
+        used > 0
+          ? `Perhatian: Bahan ini sedang terhubung di ${used} resep menu. HPP menu terkait akan disesuaikan otomatis.`
+          : `SKU ${ing.sku} · Stok tersisa ${Number(ing.stock_qty).toLocaleString('id-ID')} ${ing.unit}`,
+      confirmLabel: 'Hapus Bahan',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    try {
+      const res = await posApi.deleteIngredient(ing.id);
+      toast.success(
+        `Bahan "${ing.name}" dihapus`,
+        res.affectedRecipesCount > 0
+          ? `${res.affectedRecipesCount} resep menu terkait telah disesuaikan.`
+          : 'Inventori diperbarui.'
+      );
+      await loadAll();
+      if (res.affectedRecipesCount > 0) onCatalogUpdated?.();
+    } catch (err) {
+      toast.error('Gagal menghapus bahan baku', err.message);
+    }
+  };
+
+  const handleAdjustSubmit = async (e) => {
+    e.preventDefault();
+    if (!adjustTarget || busy) return;
+    const qtyNum = Number(adjustQty);
+    if (!Number.isFinite(qtyNum) || qtyNum <= 0) return;
+    setBusy(true);
+    try {
+      await posApi.adjustIngredient(adjustTarget.id, {
+        type: adjustType,
+        qty: qtyNum,
+        note: adjustNote.trim(),
+      });
+      const label = adjustType === 'in' ? '+' : '-';
+      toast.success(
+        `Stok "${adjustTarget.name}" diperbarui`,
+        `${label}${qtyNum.toLocaleString('id-ID')} ${adjustTarget.unit} (${adjustType === 'in' ? 'Stok Masuk' : adjustType === 'waste' ? 'Waste / Rusak' : 'Pemakaian'})`
+      );
+      setAdjustTarget(null);
+      await loadAll();
+    } catch (err) {
+      toast.error('Gagal memperbarui stok', err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleUpdateIngredientCost = async (ing, nextCostRaw) => {
     const nextCost = Math.max(0, Math.round(Number(String(nextCostRaw || '').replace(/\D/g, '')) || 0));
     if (nextCost === Number(ing.unit_cost || 0)) return;
     try {
       const res = await posApi.updateIngredient(ing.id, { unitCost: nextCost });
-      const syncMsg =
+      toast.success(
+        `Harga modal "${ing.name}" → ${formatIDR(nextCost)}/${ing.unit}`,
         res.updatedProductsCount > 0
-          ? ` — HPP ${res.updatedProductsCount} menu otomatis disesuaikan.`
-          : '.';
-      setFeedback(`Harga modal "${ing.name}" diperbarui ke ${formatIDR(nextCost)}/${ing.unit}${syncMsg}`);
-      loadAll();
+          ? `HPP ${res.updatedProductsCount} menu resep otomatis disesuaikan.`
+          : 'Tersimpan untuk perhitungan HPP resep.'
+      );
+      await loadAll();
       if (res.updatedProductsCount > 0) onCatalogUpdated?.();
     } catch (err) {
-      setFeedback(err.message);
-    }
-  };
-
-  const handleCreateIngredient = async (e) => {
-    e.preventDefault();
-    try {
-      await posApi.createIngredient({
-        ...newIng,
-        unitCost: isOwner ? Number(String(newIng.unitCost || '').replace(/\D/g, '')) || 0 : undefined,
-      });
-      setNewIng({ name: '', category: 'Bahan Baku', unit: 'gram', stockQty: '', minStock: '', unitCost: '' });
-      setFeedback('Bahan baku baru berhasil ditambahkan.');
-      loadAll();
-      onCatalogUpdated?.();
-    } catch (err) {
-      setFeedback(err.message);
+      toast.error('Gagal memperbarui harga modal', err.message);
     }
   };
 
@@ -304,275 +487,317 @@ export function PosInventoryView({ products, onCatalogUpdated, canDeleteExpense,
         stockQty: nextStock,
         isAvailable: nextAvailable,
       });
-      onCatalogUpdated();
+      toast.success(
+        `Status "${prod.name}" diperbarui`,
+        `${nextAvailable ? 'Tersedia di katalog' : 'Ditandai Habis (Sold Out)'} · Stok: ${nextStock === null ? 'Tak terbatas' : `${nextStock} porsi`}`
+      );
+      onCatalogUpdated?.();
     } catch (err) {
-      setFeedback(err.message);
+      toast.error('Gagal memperbarui stok menu', err.message);
     }
   };
 
   const handleCreateExpense = async (e) => {
     e.preventDefault();
+    if (busy) return;
+    const amt = Number(String(expForm.amount).replace(/\D/g, ''));
+    if (!amt || amt <= 0) return;
+    setBusy(true);
     try {
       await posApi.createExpense({
         ...expForm,
-        amount: Number(String(expForm.amount).replace(/\D/g, '')),
+        amount: amt,
       });
+      toast.success('Biaya operasional dicatat', `${expForm.category} · ${formatIDR(amt)}`);
       setExpForm((prev) => ({ ...prev, description: '', amount: '' }));
-      setFeedback('Biaya operasional berhasil dicatat.');
-      loadAll();
+      await loadAll();
     } catch (err) {
-      setFeedback(err.message);
+      toast.error('Gagal mencatat biaya', err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteExpense = async (ex) => {
+    const ok = await confirm({
+      title: 'Hapus Biaya Operasional?',
+      message: 'Catatan biaya ini akan dihapus dari laporan Laba & Rugi.',
+      detail: `${ex.category} · ${ex.description} (${formatIDR(ex.amount)})`,
+      confirmLabel: 'Hapus Biaya',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await posApi.deleteExpense(ex.id);
+      toast.success('Biaya operasional dihapus', `${ex.description} (${formatIDR(ex.amount)})`);
+      await loadAll();
+    } catch (err) {
+      toast.error('Gagal menghapus biaya', err.message);
     }
   };
 
   const Wrapper = embedded ? 'section' : 'main';
 
+  const adjustPreviewQty = useMemo(() => {
+    if (!adjustTarget) return 0;
+    const cur = Number(adjustTarget.stock_qty || 0);
+    const q = Math.abs(Number(adjustQty) || 0);
+    return adjustType === 'in' ? cur + q : Math.max(0, cur - q);
+  }, [adjustTarget, adjustType, adjustQty]);
+
   return (
     <Wrapper className={`cw-pos-subpage${embedded ? ' cw-pos-subpage--embedded' : ''}`}>
-      <div className="cw-pos-subpage__inner">
-        <div className="cw-pos-subpage__head">
+      <div className="cw-pos-subpage__inner sm-inv">
+        {/* Apple Header */}
+        <header className="sm-inv-head">
           <div>
             {embedded && <p className="sm-adm-eyebrow">Manajemen Kasir &amp; POS</p>}
             <h1>Stok Bahan Baku &amp; Menu</h1>
-            <p>
-              Kelola stok bahan baku (otomatis berkurang saat terjual), stok porsi menu, dan catatan pengeluaran harian cafe.
+            <p className="sm-inv-head__sub">
+              Pantau bahan baku yang terpotong otomatis dari resep, stok porsi harian, dan biaya operasional.
             </p>
           </div>
-          {lowStockList.length > 0 && (
-            <span className="cw-pos-status-pill cw-pos-status-pill--new">
-              {lowStockList.length} bahan menipis
-            </span>
-          )}
-        </div>
-
-        {feedback && (
-          <div className="cw-pos-inline-notice" role="status">
-            <span>{feedback}</span>
-            <button type="button" onClick={() => setFeedback('')}>
-              Tutup
+          <div className="sm-inv-head__actions">
+            {lowStockList.length > 0 && (
+              <span className="sm-inv-alert-pill">
+                <i aria-hidden="true" />
+                {lowStockList.length} bahan menipis
+              </span>
+            )}
+            <button type="button" className="sm-inv-primary-btn" onClick={openCreateIngredient}>
+              <IconPlus size={15} /> Tambah Bahan
             </button>
           </div>
-        )}
+        </header>
 
-        <div className="cw-pos-history-filters" role="group" aria-label="Tab stok">
+        {/* Apple Bento KPI Summary Strip */}
+        <div className={`sm-inv-kpis${isOwner ? '' : ' sm-inv-kpis--3'}`}>
+          <div className="sm-inv-kpi">
+            <span>Total Bahan Baku</span>
+            <strong className="cw-pos-tabular">{ingredients.length}</strong>
+            <small>{Math.max(0, availableCategories.length - 1)} kategori aktif</small>
+          </div>
+          <div className="sm-inv-kpi">
+            <span>Kesehatan Stok</span>
+            <strong className={lowStockList.length > 0 ? 'is-warn' : 'is-ok'}>
+              {lowStockList.length > 0 ? `${lowStockList.length} Menipis` : 'Semua Aman'}
+            </strong>
+            <small>
+              {lowStockList.length > 0 ? 'Segera lakukan restok' : 'Di atas batas minimum'}
+            </small>
+          </div>
+          {isOwner && (
+            <div className="sm-inv-kpi">
+              <span>Estimasi Nilai Inventori</span>
+              <strong className="cw-pos-tabular">{formatIDR(inventoryValue)}</strong>
+              <small>Total stok × harga modal</small>
+            </div>
+          )}
+          <div className="sm-inv-kpi">
+            <span>Katalog Menu</span>
+            <strong className="cw-pos-tabular">
+              {availableMenuCount}
+              <em>/{products.length}</em>
+            </strong>
+            <small>
+              {products.length - availableMenuCount > 0
+                ? `${products.length - availableMenuCount} menu ditandai habis`
+                : 'Semua menu tersedia'}
+            </small>
+          </div>
+        </div>
+
+        {/* Apple Segmented Tab Bar */}
+        <div className="sm-inv-seg-bar" role="tablist" aria-label="Kategori manajemen stok">
           <button
             type="button"
-            className="cw-pos-cat-btn"
-            aria-pressed={tab === 'ingredients'}
+            role="tab"
+            aria-selected={tab === 'ingredients'}
+            className={tab === 'ingredients' ? 'is-active' : ''}
             onClick={() => setTab('ingredients')}
           >
-            Bahan Baku ({ingredients.length})
+            Bahan Baku <span>{ingredients.length}</span>
           </button>
           <button
             type="button"
-            className="cw-pos-cat-btn"
-            aria-pressed={tab === 'menu-stock'}
+            role="tab"
+            aria-selected={tab === 'menu-stock'}
+            className={tab === 'menu-stock' ? 'is-active' : ''}
             onClick={() => setTab('menu-stock')}
           >
-            Stok Menu &amp; Habis ({products.length})
+            Stok Menu &amp; Habis <span>{products.length}</span>
           </button>
           <button
             type="button"
-            className="cw-pos-cat-btn"
-            aria-pressed={tab === 'expenses'}
+            role="tab"
+            aria-selected={tab === 'expenses'}
+            className={tab === 'expenses' ? 'is-active' : ''}
             onClick={() => setTab('expenses')}
           >
-            Catat Biaya Operasional ({expenses.length})
+            Biaya Operasional <span>{expenses.length}</span>
           </button>
         </div>
 
         {loading ? (
-          <p className="cw-pos-muted">Memuat data stok dari PostgreSQL...</p>
+          <div className="sm-inv-card sm-inv-loading">Memuat data inventori dari PostgreSQL...</div>
         ) : tab === 'ingredients' ? (
-          <div className="cw-pos-stack-lg">
-            <div className="cw-pos-table-wrap">
-              <table className="cw-pos-table">
-                <thead>
-                  <tr>
-                    <th scope="col">Bahan Baku</th>
-                    <th scope="col">Kategori</th>
-                    <th scope="col">Stok Saat Ini</th>
-                    <th scope="col">Batas Min.</th>
-                    {isOwner && <th scope="col">Harga Modal / Satuan</th>}
-                    <th scope="col">Status</th>
-                    <th scope="col">Aksi</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {ingredients.map((ing) => {
-                    const isLow = Number(ing.stock_qty) <= Number(ing.min_stock);
-                    const isEditing = adjustId === ing.id;
-                    return (
-                      <tr key={ing.id}>
-                        <td>
-                          <strong>{ing.name}</strong>
-                          <div className="cw-pos-muted">{ing.sku}</div>
-                        </td>
-                        <td>{ing.category}</td>
-                        <td className="cw-pos-tabular">
-                          <strong>
-                            {Number(ing.stock_qty).toLocaleString('id-ID')} {ing.unit}
-                          </strong>
-                        </td>
-                        <td className="cw-pos-muted cw-pos-tabular">
-                          {Number(ing.min_stock).toLocaleString('id-ID')} {ing.unit}
-                        </td>
-                        {isOwner && (
-                          <td className="cw-pos-tabular">
-                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                              <span className="cw-pos-muted" style={{ fontSize: '0.78rem' }}>Rp</span>
-                              <input
-                                type="text"
-                                inputMode="numeric"
-                                aria-label={`Harga modal ${ing.name} per ${ing.unit}`}
-                                className="cw-pos-price-input"
-                                style={{ width: 82 }}
-                                defaultValue={String(ing.unit_cost ?? 0)}
-                                key={`cost-${ing.id}-${ing.unit_cost}`}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') e.currentTarget.blur();
-                                }}
-                                onBlur={(e) => handleUpdateIngredientCost(ing, e.target.value)}
-                              />
-                              <span className="cw-pos-muted" style={{ fontSize: '0.76rem' }}>
-                                /{ing.unit}
-                              </span>
-                            </div>
-                          </td>
-                        )}
-                        <td>
-                          <span
-                            className={`cw-pos-status-pill ${isLow ? 'cw-pos-status-pill--new' : 'cw-pos-status-pill--completed'}`}
-                          >
-                            {isLow ? 'Menipis' : 'Aman'}
-                          </span>
-                        </td>
-                        <td>
-                          {isEditing ? (
-                            <form className="cw-pos-inline-form" onSubmit={handleAdjustSubmit}>
-                              <select
-                                value={adjustType}
-                                onChange={(e) => setAdjustType(e.target.value)}
-                              >
-                                <option value="in">+ Masuk</option>
-                                <option value="out">- Keluar</option>
-                                <option value="waste">- Waste</option>
-                              </select>
-                              <input
-                                type="number"
-                                min="1"
-                                step="any"
-                                placeholder={`Qty (${ing.unit})`}
-                                value={adjustQty}
-                                onChange={(e) => setAdjustQty(e.target.value)}
-                                required
-                              />
-                              <input
-                                type="text"
-                                placeholder="Catatan..."
-                                value={adjustNote}
-                                onChange={(e) => setAdjustNote(e.target.value)}
-                              />
-                              <button type="submit" className="cw-pos-table-btn">
-                                Simpan
-                              </button>
-                              <button
-                                type="button"
-                                className="cw-pos-text-btn"
-                                onClick={() => setAdjustId(null)}
-                              >
-                                Batal
-                              </button>
-                            </form>
-                          ) : (
-                            <button
-                              type="button"
-                              className="cw-pos-table-btn"
-                              onClick={() => {
-                                setAdjustId(ing.id);
-                                setAdjustType('in');
-                                setAdjustQty('');
-                                setAdjustNote('');
-                              }}
-                            >
-                              + / - Stok
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+          <div className="sm-inv-stack">
+            {/* Search & Category Chips Toolbar */}
+            <div className="sm-inv-toolbar">
+              <label className="sm-inv-search">
+                <IconSearch size={15} />
+                <input
+                  type="search"
+                  placeholder="Cari nama bahan, SKU, atau kategori..."
+                  value={ingQuery}
+                  onChange={(e) => setIngQuery(e.target.value)}
+                />
+              </label>
+              <div className="sm-inv-chips" role="group" aria-label="Filter kategori bahan">
+                {availableCategories.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    className={`sm-inv-chip${ingCat === c ? ' is-active' : ''}`}
+                    onClick={() => setIngCat(c)}
+                  >
+                    {c === 'all' ? 'Semua' : c}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            <form className="cw-pos-panel-card" onSubmit={handleCreateIngredient}>
-              <h2 className="cw-pos-panel-card__title">Tambah Bahan Baku / Makanan Baru</h2>
-              <div className="cw-pos-form-row">
-                <input
-                  type="text"
-                  className="cw-input"
-                  placeholder="Nama bahan (mis. Croissant Butter)"
-                  value={newIng.name}
-                  onChange={(e) => setNewIng({ ...newIng, name: e.target.value })}
-                  required
-                />
-                <select
-                  className="cw-select"
-                  value={newIng.category}
-                  onChange={(e) => setNewIng({ ...newIng, category: e.target.value })}
-                >
-                  <option value="Bahan Baku">Bahan Baku</option>
-                  <option value="Kopi">Kopi</option>
-                  <option value="Dairy">Dairy</option>
-                  <option value="Makanan">Makanan</option>
-                  <option value="Kemasan">Kemasan</option>
-                </select>
-                <input
-                  type="text"
-                  className="cw-input"
-                  placeholder="Satuan (gram/ml/pcs)"
-                  value={newIng.unit}
-                  onChange={(e) => setNewIng({ ...newIng, unit: e.target.value })}
-                  required
-                />
-                <input
-                  type="number"
-                  className="cw-input"
-                  placeholder="Stok awal"
-                  value={newIng.stockQty}
-                  onChange={(e) => setNewIng({ ...newIng, stockQty: e.target.value })}
-                  required
-                />
-                <input
-                  type="number"
-                  className="cw-input"
-                  placeholder="Batas min."
-                  value={newIng.minStock}
-                  onChange={(e) => setNewIng({ ...newIng, minStock: e.target.value })}
-                  required
-                />
-                {isOwner && (
-                  <input
-                    type="number"
-                    min="0"
-                    className="cw-input"
-                    placeholder="Harga modal / satuan (Rp)"
-                    value={newIng.unitCost}
-                    onChange={(e) => setNewIng({ ...newIng, unitCost: e.target.value })}
-                  />
-                )}
-                <button type="submit" className="cw-btn">
-                  <IconPlus size={16} /> Tambah
-                </button>
+            {/* Apple Inset Grouped Table Card */}
+            <div className="sm-inv-card">
+              <div className="sm-inv-table-scroll">
+                <table className="sm-inv-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Bahan Baku</th>
+                      <th scope="col">Kategori</th>
+                      <th scope="col">Stok &amp; Batas Min.</th>
+                      {isOwner && <th scope="col">Modal / Satuan</th>}
+                      <th scope="col">Status</th>
+                      <th scope="col" className="is-right">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredIngredients.length === 0 ? (
+                      <tr>
+                        <td colSpan={isOwner ? 6 : 5} className="sm-inv-empty-cell">
+                          Tidak ada bahan baku yang cocok dengan pencarian Anda.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredIngredients.map((ing) => {
+                        const qty = Number(ing.stock_qty || 0);
+                        const min = Number(ing.min_stock || 0);
+                        const isLow = qty <= min;
+                        const ratio = min > 0 ? Math.min(100, Math.round((qty / (min * 3)) * 100)) : 100;
+                        const barTone = isLow ? 'is-low' : qty <= min * 1.6 ? 'is-mid' : 'is-ok';
+                        const usedCount = Number(ing.recipe_usage_count || 0);
+
+                        return (
+                          <tr key={ing.id}>
+                            <td>
+                              <div className="sm-inv-item-cell">
+                                <strong>{ing.name}</strong>
+                                <div className="sm-inv-item-meta">
+                                  <code>{ing.sku}</code>
+                                  {usedCount > 0 && <span>· {usedCount} resep</span>}
+                                </div>
+                              </div>
+                            </td>
+                            <td>
+                              <span className="sm-inv-cat-pill">{ing.category}</span>
+                            </td>
+                            <td>
+                              <div className="sm-inv-stock-cell">
+                                <div className="sm-inv-stock-top cw-pos-tabular">
+                                  <strong>
+                                    {qty.toLocaleString('id-ID')} {ing.unit}
+                                  </strong>
+                                  <span>Min. {min.toLocaleString('id-ID')}</span>
+                                </div>
+                                <div className="sm-inv-meter" aria-hidden="true">
+                                  <i className={barTone} style={{ width: `${Math.max(8, ratio)}%` }} />
+                                </div>
+                              </div>
+                            </td>
+                            {isOwner && (
+                              <td>
+                                <div className="sm-inv-cost-pill">
+                                  <span className="sm-inv-cost-pill__prefix">Rp</span>
+                                  <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    aria-label={`Harga modal ${ing.name} per ${ing.unit}`}
+                                    className="cw-pos-tabular"
+                                    defaultValue={String(ing.unit_cost ?? 0)}
+                                    key={`cost-${ing.id}-${ing.unit_cost}`}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') e.currentTarget.blur();
+                                    }}
+                                    onBlur={(e) => handleUpdateIngredientCost(ing, e.target.value)}
+                                  />
+                                  <span className="sm-inv-cost-pill__unit">/{ing.unit}</span>
+                                </div>
+                              </td>
+                            )}
+                            <td>
+                              <span className={`sm-inv-status${isLow ? ' is-low' : ' is-ok'}`}>
+                                <i aria-hidden="true" />
+                                {isLow ? 'Menipis' : 'Aman'}
+                              </span>
+                            </td>
+                            <td className="is-right">
+                              <div className="sm-inv-actions">
+                                <button
+                                  type="button"
+                                  className="sm-inv-act-btn"
+                                  onClick={() => openAdjustModal(ing)}
+                                >
+                                  + / - Stok
+                                </button>
+                                <button
+                                  type="button"
+                                  className="sm-inv-icon-btn"
+                                  title={`Edit ${ing.name}`}
+                                  aria-label={`Edit bahan ${ing.name}`}
+                                  onClick={() => openEditIngredient(ing)}
+                                >
+                                  <IconEdit size={14} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="sm-inv-icon-btn is-danger"
+                                  title={`Hapus ${ing.name}`}
+                                  aria-label={`Hapus bahan ${ing.name}`}
+                                  onClick={() => handleDeleteIngredient(ing)}
+                                >
+                                  <IconTrash size={14} />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
               </div>
-            </form>
+            </div>
 
             {movements.length > 0 && (
-              <div className="cw-pos-panel-card">
-                <h2 className="cw-pos-panel-card__title">Riwayat Pergerakan Stok Terakhir</h2>
-                <div className="cw-pos-table-wrap">
-                  <table className="cw-pos-table">
+              <div className="sm-inv-card">
+                <div className="sm-inv-card__head">
+                  <div>
+                    <h2>Riwayat Pergerakan Stok</h2>
+                    <p>15 mutasi terakhir dari penjualan otomatis, restok, dan waste.</p>
+                  </div>
+                </div>
+                <div className="sm-inv-table-scroll">
+                  <table className="sm-inv-table sm-inv-table--compact">
                     <thead>
                       <tr>
                         <th scope="col">Bahan</th>
@@ -583,28 +808,37 @@ export function PosInventoryView({ products, onCatalogUpdated, canDeleteExpense,
                       </tr>
                     </thead>
                     <tbody>
-                      {movements.slice(0, 15).map((m) => (
-                        <tr key={m.id}>
-                          <td>
-                            <strong>{m.ingredient_name}</strong>
-                          </td>
-                          <td>
-                            <span
-                              className={`cw-pos-badge ${m.type === 'in' ? 'cw-pos-badge--cash' : m.type === 'waste' ? 'cw-pos-badge--unpaid' : 'cw-pos-badge--edc'}`}
-                            >
-                              {m.type.toUpperCase()}
-                            </span>
-                          </td>
-                          <td className="cw-pos-tabular">
-                            <strong>
-                              {Number(m.qty_delta) > 0 ? '+' : ''}
-                              {Number(m.qty_delta).toLocaleString('id-ID')} {m.unit}
-                            </strong>
-                          </td>
-                          <td>{m.note}</td>
-                          <td className="cw-pos-muted">{m.actor_name || 'Sistem POS'}</td>
-                        </tr>
-                      ))}
+                      {movements.slice(0, 15).map((m) => {
+                        const delta = Number(m.qty_delta);
+                        const typeLabel =
+                          m.type === 'in'
+                            ? 'Masuk'
+                            : m.type === 'sale'
+                              ? 'Terjual'
+                              : m.type === 'waste'
+                                ? 'Waste'
+                                : 'Keluar';
+                        return (
+                          <tr key={m.id}>
+                            <td>
+                              <strong>{m.ingredient_name}</strong>
+                            </td>
+                            <td>
+                              <span className={`sm-inv-move-pill sm-inv-move-pill--${m.type}`}>
+                                {typeLabel}
+                              </span>
+                            </td>
+                            <td className="cw-pos-tabular">
+                              <strong className={delta >= 0 ? 'sm-inv-delta-in' : 'sm-inv-delta-out'}>
+                                {delta > 0 ? '+' : ''}
+                                {delta.toLocaleString('id-ID')} {m.unit}
+                              </strong>
+                            </td>
+                            <td className="sm-inv-muted">{m.note}</td>
+                            <td className="sm-inv-muted">{m.actor_name || 'Sistem POS'}</td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -612,190 +846,465 @@ export function PosInventoryView({ products, onCatalogUpdated, canDeleteExpense,
             )}
           </div>
         ) : tab === 'menu-stock' ? (
-          <div>
-            <search className="cw-pos-search cw-pos-search--wide">
-              <label htmlFor="pos-stock-menu-search" className="visually-hidden">
-                Cari menu untuk atur stok porsi
+          <div className="sm-inv-stack">
+            <div className="sm-inv-toolbar">
+              <label className="sm-inv-search">
+                <IconSearch size={15} />
+                <input
+                  id="pos-stock-menu-search"
+                  type="search"
+                  placeholder="Cari menu minuman atau pastry..."
+                  value={menuQuery}
+                  onChange={(e) => setMenuQuery(e.target.value)}
+                />
               </label>
-              <span className="cw-pos-search__icon" aria-hidden="true">
-                <IconSearch size={17} />
-              </span>
-              <input
-                id="pos-stock-menu-search"
-                type="search"
-                className="cw-pos-search__input"
-                placeholder="Cari menu minuman / dessert..."
-                value={menuQuery}
-                onChange={(e) => setMenuQuery(e.target.value)}
-              />
-            </search>
+            </div>
 
-            <div className="cw-pos-table-wrap">
-              <table className="cw-pos-table">
-                <thead>
-                  <tr>
-                    <th scope="col">Menu</th>
-                    <th scope="col">Kategori</th>
-                    <th scope="col">Stok Porsi (kosong = Unlimited)</th>
-                    <th scope="col">Status di Kasir &amp; QR Meja</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredMenu.map((p) => (
-                    <tr key={p.id}>
-                      <td>
-                        <div className="cw-pos-price-product">
-                          <img src={p.thumbnail} alt="" width="38" height="38" loading="lazy" />
-                          <span>{p.name}</span>
-                        </div>
-                      </td>
-                      <td>{p.catLabel}</td>
-                      <td>
-                        <input
-                          type="number"
-                          min="0"
-                          className="cw-pos-price-input"
-                          placeholder="Unlimited"
-                          defaultValue={p.stockQty ?? ''}
-                          key={`${p.id}-${p.stockQty}`}
-                          onBlur={(e) => {
-                            const val = e.target.value.trim();
-                            const parsed = val === '' ? null : Math.max(0, Math.floor(Number(val)));
-                            if (parsed !== p.stockQty) {
-                              handleUpdateMenuStock(p, parsed, parsed === 0 ? false : p.isAvailable);
-                            }
-                          }}
-                        />
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className={`cw-pos-cat-btn`}
-                          aria-pressed={p.isAvailable}
-                          onClick={() =>
-                            handleUpdateMenuStock(
-                              p,
-                              !p.isAvailable && p.stockQty === 0 ? 10 : p.stockQty,
-                              !p.isAvailable
-                            )
-                          }
-                        >
-                          {p.isAvailable ? 'Tersedia' : 'Habis (Sold Out)'}
-                        </button>
-                      </td>
+            <div className="sm-inv-card">
+              <div className="sm-inv-table-scroll">
+                <table className="sm-inv-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Menu</th>
+                      <th scope="col">Kategori</th>
+                      <th scope="col">Stok Porsi Harian</th>
+                      <th scope="col" className="is-right">Tersedia di Katalog</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {filteredMenu.map((p) => (
+                      <tr key={p.id}>
+                        <td>
+                          <div className="sm-inv-menu-cell">
+                            <img src={p.thumbnail} alt="" width="40" height="40" loading="lazy" />
+                            <div>
+                              <strong>{p.name}</strong>
+                              <span>{formatIDR(p.price)}</span>
+                            </div>
+                          </div>
+                        </td>
+                        <td>
+                          <span className="sm-inv-cat-pill">{p.catLabel}</span>
+                        </td>
+                        <td>
+                          <div className="sm-inv-cost-pill sm-inv-cost-pill--qty">
+                            <input
+                              type="number"
+                              min="0"
+                              aria-label={`Stok porsi ${p.name}`}
+                              placeholder="Tak terbatas"
+                              defaultValue={p.stockQty ?? ''}
+                              key={`${p.id}-${p.stockQty}`}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') e.currentTarget.blur();
+                              }}
+                              onBlur={(e) => {
+                                const val = e.target.value.trim();
+                                const parsed = val === '' ? null : Math.max(0, Math.floor(Number(val)));
+                                if (parsed !== p.stockQty) {
+                                  handleUpdateMenuStock(p, parsed, parsed === 0 ? false : p.isAvailable);
+                                }
+                              }}
+                            />
+                            <span className="sm-inv-cost-pill__unit">porsi</span>
+                          </div>
+                        </td>
+                        <td className="is-right">
+                          <label className="sm-inv-toggle-wrap">
+                            <span className={p.isAvailable ? 'is-ok' : 'is-low'}>
+                              {p.isAvailable ? 'Tersedia' : 'Habis'}
+                            </span>
+                            <input
+                              type="checkbox"
+                              role="switch"
+                              className="sm-ios-switch"
+                              aria-label={`Ketersediaan ${p.name}`}
+                              checked={p.isAvailable}
+                              onChange={() =>
+                                handleUpdateMenuStock(
+                                  p,
+                                  !p.isAvailable && p.stockQty === 0 ? 10 : p.stockQty,
+                                  !p.isAvailable
+                                )
+                              }
+                            />
+                          </label>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         ) : (
-          <div className="cw-pos-stack-lg">
-            <form className="cw-pos-panel-card" onSubmit={handleCreateExpense}>
-              <h2 className="cw-pos-panel-card__title">Catat Biaya Operasional Cafe</h2>
-              <div className="cw-pos-form-row">
-                <input
-                  type="date"
-                  className="cw-input"
-                  value={expForm.expenseDate}
-                  onChange={(e) => setExpForm({ ...expForm, expenseDate: e.target.value })}
-                  required
-                />
-                <select
-                  className="cw-select"
-                  value={expForm.category}
-                  onChange={(e) => setExpForm({ ...expForm, category: e.target.value })}
-                >
-                  <option value="Bahan & Kemasan">Bahan &amp; Kemasan</option>
-                  <option value="Listrik & Air">Listrik &amp; Air</option>
-                  <option value="Gaji">Gaji Staf</option>
-                  <option value="Sewa">Sewa Tempat</option>
-                  <option value="Marketing">Marketing</option>
-                  <option value="Lainnya">Lainnya</option>
-                </select>
-                <input
-                  type="text"
-                  className="cw-input"
-                  placeholder="Keterangan (mis. Beli es batu 20 bag)"
-                  value={expForm.description}
-                  onChange={(e) => setExpForm({ ...expForm, description: e.target.value })}
-                  required
-                />
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  className="cw-input cw-pos-tabular"
-                  placeholder="Nominal (Rp)"
-                  value={expForm.amount}
-                  onChange={(e) => setExpForm({ ...expForm, amount: e.target.value.replace(/\D/g, '') })}
-                  required
-                />
-                <button type="submit" className="cw-btn">
-                  <IconPlus size={16} /> Catat
+          <div className="sm-inv-stack">
+            <form className="sm-inv-card sm-inv-exp-form" onSubmit={handleCreateExpense}>
+              <div className="sm-inv-card__head sm-inv-card__head--plain">
+                <div>
+                  <h2>Catat Biaya Operasional</h2>
+                  <p>Pengeluaran harian otomatis masuk ke perhitungan Laba Bersih Owner.</p>
+                </div>
+              </div>
+              <div className="sm-inv-exp-grid">
+                <label className="sm-inv-field">
+                  <span>Tanggal</span>
+                  <input
+                    type="date"
+                    value={expForm.expenseDate}
+                    onChange={(e) => setExpForm({ ...expForm, expenseDate: e.target.value })}
+                    required
+                  />
+                </label>
+                <label className="sm-inv-field">
+                  <span>Kategori</span>
+                  <select
+                    value={expForm.category}
+                    onChange={(e) => setExpForm({ ...expForm, category: e.target.value })}
+                  >
+                    <option value="Bahan & Kemasan">Bahan &amp; Kemasan</option>
+                    <option value="Listrik & Air">Listrik &amp; Air</option>
+                    <option value="Gaji">Gaji Staf</option>
+                    <option value="Sewa">Sewa Tempat</option>
+                    <option value="Marketing">Marketing</option>
+                    <option value="Lainnya">Lainnya</option>
+                  </select>
+                </label>
+                <label className="sm-inv-field sm-inv-field--wide">
+                  <span>Keterangan</span>
+                  <input
+                    type="text"
+                    placeholder="mis. Beli es batu kristal 20 bag"
+                    value={expForm.description}
+                    onChange={(e) => setExpForm({ ...expForm, description: e.target.value })}
+                    required
+                  />
+                </label>
+                <label className="sm-inv-field">
+                  <span>Nominal (Rp)</span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    className="cw-pos-tabular"
+                    placeholder="50000"
+                    value={expForm.amount}
+                    onChange={(e) => setExpForm({ ...expForm, amount: e.target.value.replace(/\D/g, '') })}
+                    required
+                  />
+                </label>
+                <button type="submit" className="sm-inv-primary-btn" disabled={busy}>
+                  <IconPlus size={15} /> {busy ? 'Menyimpan...' : 'Catat Biaya'}
                 </button>
               </div>
             </form>
 
-            <div className="cw-pos-table-wrap">
-              <table className="cw-pos-table">
-                <thead>
-                  <tr>
-                    <th scope="col">Tanggal</th>
-                    <th scope="col">Kategori</th>
-                    <th scope="col">Keterangan</th>
-                    <th scope="col">Dicatat Oleh</th>
-                    <th scope="col">Nominal</th>
-                    {canDeleteExpense && <th scope="col">Hapus</th>}
-                  </tr>
-                </thead>
-                <tbody>
-                  {expenses.length === 0 ? (
+            <div className="sm-inv-card">
+              <div className="sm-inv-table-scroll">
+                <table className="sm-inv-table">
+                  <thead>
                     <tr>
-                      <td colSpan={canDeleteExpense ? 6 : 5} className="cw-pos-muted">
-                        Belum ada catatan biaya operasional.
-                      </td>
+                      <th scope="col">Tanggal</th>
+                      <th scope="col">Kategori</th>
+                      <th scope="col">Keterangan</th>
+                      <th scope="col">Dicatat Oleh</th>
+                      <th scope="col" className="is-right">Nominal</th>
+                      {isOwner && <th scope="col" className="is-right">Hapus</th>}
                     </tr>
-                  ) : (
-                    expenses.map((ex) => (
-                      <tr key={ex.id}>
-                        <td className="cw-pos-tabular">{String(ex.expense_date).slice(0, 10)}</td>
-                        <td>
-                          <span className="cw-pos-badge cw-pos-badge--edc">{ex.category}</span>
+                  </thead>
+                  <tbody>
+                    {expenses.length === 0 ? (
+                      <tr>
+                        <td colSpan={isOwner ? 6 : 5} className="sm-inv-empty-cell">
+                          Belum ada catatan biaya operasional.
                         </td>
-                        <td>{ex.description}</td>
-                        <td className="cw-pos-muted">{ex.actor_name || '-'}</td>
-                        <td className="cw-pos-tabular">
-                          <strong>{formatIDR(ex.amount)}</strong>
-                        </td>
-                        {canDeleteExpense && (
-                          <td>
-                            <button
-                              type="button"
-                              className="cw-pos-icon-del"
-                              aria-label="Hapus biaya"
-                              onClick={async () => {
-                                await posApi.deleteExpense(ex.id);
-                                loadAll();
-                              }}
-                            >
-                              <IconTrash size={14} />
-                            </button>
-                          </td>
-                        )}
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
+                    ) : (
+                      expenses.map((ex) => (
+                        <tr key={ex.id}>
+                          <td className="cw-pos-tabular sm-inv-muted">{String(ex.expense_date).slice(0, 10)}</td>
+                          <td>
+                            <span className="sm-inv-cat-pill">{ex.category}</span>
+                          </td>
+                          <td><strong>{ex.description}</strong></td>
+                          <td className="sm-inv-muted">{ex.actor_name || '-'}</td>
+                          <td className="cw-pos-tabular is-right">
+                            <strong>{formatIDR(ex.amount)}</strong>
+                          </td>
+                          {isOwner && (
+                            <td className="is-right">
+                              <button
+                                type="button"
+                                className="sm-inv-icon-btn is-danger"
+                                aria-label={`Hapus biaya ${ex.description}`}
+                                onClick={() => handleDeleteExpense(ex)}
+                              >
+                                <IconTrash size={14} />
+                              </button>
+                            </td>
+                          )}
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         )}
       </div>
+
+      {/* Apple Sheet Modal 1: Tambah / Edit Bahan Baku */}
+      <dialog
+        ref={ingDialogRef}
+        className="sm-inv-sheet"
+        aria-labelledby="sm-ing-sheet-title"
+        {...{ closedby: 'any' }}
+        onClose={() => setIngModalOpen(false)}
+      >
+        <form className="sm-inv-sheet__box" onSubmit={handleSaveIngredient}>
+          <div className="sm-inv-sheet__head">
+            <div>
+              <h2 id="sm-ing-sheet-title">
+                {ingForm.id ? 'Edit Bahan Baku' : 'Tambah Bahan Baku Baru'}
+              </h2>
+              <p>
+                {ingForm.id
+                  ? 'Ubah nama, kategori, batas minimum, atau harga modal bahan.'
+                  : 'Bahan baru langsung tersedia untuk dipilih di Resep Menu (BOM).'}
+              </p>
+            </div>
+            <button
+              type="button"
+              className="sm-inv-sheet__close"
+              aria-label="Tutup modal bahan"
+              onClick={() => setIngModalOpen(false)}
+            >
+              <IconClose size={15} />
+            </button>
+          </div>
+
+          <div className="sm-inv-sheet__body">
+            <label className="sm-inv-field">
+              <span>Nama Bahan Baku *</span>
+              <input
+                type="text"
+                required
+                autoFocus
+                placeholder="mis. Oat Milk Barista"
+                value={ingForm.name}
+                onChange={(e) => setIngForm({ ...ingForm, name: e.target.value })}
+              />
+            </label>
+
+            <div className="sm-inv-sheet__grid">
+              <label className="sm-inv-field">
+                <span>Kategori</span>
+                <select
+                  value={ingForm.category}
+                  onChange={(e) => setIngForm({ ...ingForm, category: e.target.value })}
+                >
+                  {INGREDIENT_CATEGORIES.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="sm-inv-field">
+                <span>Satuan *</span>
+                <input
+                  type="text"
+                  required
+                  placeholder="gram / ml / pcs"
+                  value={ingForm.unit}
+                  onChange={(e) => setIngForm({ ...ingForm, unit: e.target.value })}
+                />
+              </label>
+            </div>
+
+            <div className="sm-inv-sheet__grid">
+              {!ingForm.id && (
+                <label className="sm-inv-field">
+                  <span>Stok Awal *</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    required
+                    placeholder="0"
+                    value={ingForm.stockQty}
+                    onChange={(e) => setIngForm({ ...ingForm, stockQty: e.target.value })}
+                  />
+                </label>
+              )}
+              <label className="sm-inv-field">
+                <span>Batas Stok Minimum *</span>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  required
+                  placeholder="500"
+                  value={ingForm.minStock}
+                  onChange={(e) => setIngForm({ ...ingForm, minStock: e.target.value })}
+                />
+              </label>
+              {isOwner && (
+                <label className="sm-inv-field">
+                  <span>Harga Modal / {ingForm.unit || 'satuan'} (Rp)</span>
+                  <input
+                    type="number"
+                    min="0"
+                    placeholder="0"
+                    value={ingForm.unitCost}
+                    onChange={(e) => setIngForm({ ...ingForm, unitCost: e.target.value })}
+                  />
+                </label>
+              )}
+            </div>
+          </div>
+
+          <div className="sm-inv-sheet__foot">
+            <button
+              type="button"
+              className="sm-inv-ghost-btn"
+              onClick={() => setIngModalOpen(false)}
+            >
+              Batal
+            </button>
+            <button type="submit" className="sm-inv-primary-btn" disabled={busy}>
+              <IconCheck size={14} /> {busy ? 'Menyimpan...' : ingForm.id ? 'Simpan Perubahan' : 'Tambah Bahan'}
+            </button>
+          </div>
+        </form>
+      </dialog>
+
+      {/* Apple Sheet Modal 2: Sesuaikan Stok (+/- / Waste) */}
+      <dialog
+        ref={adjustDialogRef}
+        className="sm-inv-sheet"
+        aria-labelledby="sm-adj-sheet-title"
+        {...{ closedby: 'any' }}
+        onClose={() => setAdjustTarget(null)}
+      >
+        {adjustTarget && (
+          <form className="sm-inv-sheet__box" onSubmit={handleAdjustSubmit}>
+            <div className="sm-inv-sheet__head">
+              <div>
+                <h2 id="sm-adj-sheet-title">Sesuaikan Stok</h2>
+                <p>
+                  {adjustTarget.name} · <code>{adjustTarget.sku}</code>
+                </p>
+              </div>
+              <button
+                type="button"
+                className="sm-inv-sheet__close"
+                aria-label="Tutup penyesuaian stok"
+                onClick={() => setAdjustTarget(null)}
+              >
+                <IconClose size={15} />
+              </button>
+            </div>
+
+            <div className="sm-inv-sheet__body">
+              <div className="sm-inv-adj-seg" role="group" aria-label="Jenis penyesuaian stok">
+                {[
+                  { id: 'in', label: '+ Stok Masuk' },
+                  { id: 'out', label: '− Pemakaian' },
+                  { id: 'waste', label: '− Waste / Rusak' },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={adjustType === opt.id ? 'is-active' : ''}
+                    onClick={() => setAdjustType(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="sm-inv-adj-preview cw-pos-tabular">
+                <div>
+                  <span>Stok Saat Ini</span>
+                  <strong>
+                    {Number(adjustTarget.stock_qty).toLocaleString('id-ID')} {adjustTarget.unit}
+                  </strong>
+                </div>
+                <i aria-hidden="true">→</i>
+                <div>
+                  <span>Estimasi Setelah Simpan</span>
+                  <strong className={adjustType === 'in' ? 'sm-inv-delta-in' : 'sm-inv-delta-out'}>
+                    {adjustPreviewQty.toLocaleString('id-ID')} {adjustTarget.unit}
+                  </strong>
+                </div>
+              </div>
+
+              <label className="sm-inv-field">
+                <span>Jumlah ({adjustTarget.unit}) *</span>
+                <input
+                  type="number"
+                  min="0.1"
+                  step="any"
+                  required
+                  autoFocus
+                  placeholder={`Masukkan jumlah ${adjustTarget.unit}`}
+                  value={adjustQty}
+                  onChange={(e) => setAdjustQty(e.target.value)}
+                />
+              </label>
+
+              <div className="sm-inv-presets">
+                {getQuickStockPresets(adjustTarget.unit).map((val) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => setAdjustQty(String(val))}
+                  >
+                    {adjustType === 'in' ? '+' : '−'}
+                    {val.toLocaleString('id-ID')} {adjustTarget.unit}
+                  </button>
+                ))}
+              </div>
+
+              <label className="sm-inv-field">
+                <span>Catatan Mutasi (opsional)</span>
+                <input
+                  type="text"
+                  placeholder={
+                    adjustType === 'in'
+                      ? 'mis. Restok supplier pagi'
+                      : adjustType === 'waste'
+                        ? 'mis. Tumpah / kadaluwarsa'
+                        : 'mis. Pemakaian tester barista'
+                  }
+                  value={adjustNote}
+                  onChange={(e) => setAdjustNote(e.target.value)}
+                />
+              </label>
+            </div>
+
+            <div className="sm-inv-sheet__foot">
+              <button
+                type="button"
+                className="sm-inv-ghost-btn"
+                onClick={() => setAdjustTarget(null)}
+              >
+                Batal
+              </button>
+              <button type="submit" className="sm-inv-primary-btn" disabled={busy}>
+                <IconCheck size={14} /> {busy ? 'Menyimpan...' : 'Simpan Mutasi'}
+              </button>
+            </div>
+          </form>
+        )}
+      </dialog>
     </Wrapper>
   );
 }
 
 export function PosProfitView({ embedded = false }) {
+  const { confirm, toast } = useUiFeedback();
   const todayIso = useMemo(() => new Date().toISOString().slice(0, 10), []);
   const weekAgoIso = useMemo(
     () => new Date(Date.now() - 6 * 86400000).toISOString().slice(0, 10),
@@ -910,14 +1419,20 @@ export function PosProfitView({ embedded = false }) {
 
   const handleAddExpense = async (e) => {
     e.preventDefault();
-    await posApi.createExpense({
-      ...expForm,
-      outletSlug: outlet === 'all' ? expForm.outletSlug : outlet,
-      amount: Number(String(expForm.amount).replace(/\D/g, '')),
-    });
-    setExpForm((prev) => ({ ...prev, description: '', amount: '' }));
-    setDemoMode(false);
-    loadReport();
+    const amt = Number(String(expForm.amount).replace(/\D/g, ''));
+    try {
+      await posApi.createExpense({
+        ...expForm,
+        outletSlug: outlet === 'all' ? expForm.outletSlug : outlet,
+        amount: amt,
+      });
+      toast.success('Biaya operasional dicatat', `${expForm.category} · ${formatIDR(amt)}`);
+      setExpForm((prev) => ({ ...prev, description: '', amount: '' }));
+      setDemoMode(false);
+      loadReport();
+    } catch (err) {
+      toast.error('Gagal mencatat biaya', err.message);
+    }
   };
 
   const handleExportProfitCsv = () => {
@@ -1411,8 +1926,21 @@ export function PosProfitView({ embedded = false }) {
                             className="cw-pos-icon-del"
                             aria-label="Hapus biaya"
                             onClick={async () => {
-                              await posApi.deleteExpense(ex.id);
-                              loadReport();
+                              const ok = await confirm({
+                                title: 'Hapus Biaya Operasional?',
+                                message: 'Biaya ini akan dihapus dan Laba Bersih akan dihitung ulang.',
+                                detail: `${ex.category} · ${ex.description} (${formatIDR(ex.amount)})`,
+                                confirmLabel: 'Hapus Biaya',
+                                tone: 'danger',
+                              });
+                              if (!ok) return;
+                              try {
+                                await posApi.deleteExpense(ex.id);
+                                toast.success('Biaya operasional dihapus', `${ex.description} (${formatIDR(ex.amount)})`);
+                                loadReport();
+                              } catch (err) {
+                                toast.error('Gagal menghapus biaya', err.message);
+                              }
                             }}
                           >
                             <IconTrash size={14} />
@@ -1432,6 +1960,7 @@ export function PosProfitView({ embedded = false }) {
 }
 
 export function PosUsersView({ currentUserId, embedded = false }) {
+  const { confirm, toast } = useUiFeedback();
   const [users, setUsers] = useState([]);
   const [form, setForm] = useState({
     username: '',
@@ -1456,11 +1985,12 @@ export function PosUsersView({ currentUserId, embedded = false }) {
     setMsg('');
     try {
       await posApi.createUser(form);
+      toast.success(`Akun "${form.displayName}" dibuat`, `${ROLE_LABELS[form.role] || form.role} · @${form.username}`);
       setForm({ username: '', displayName: '', role: 'kasir', outletSlug: 'blok-m', pin: '' });
-      setMsg('Akun staf baru berhasil ditambahkan.');
       loadUsers();
     } catch (err) {
       setMsg(err.message);
+      toast.error('Gagal membuat akun staf', err.message);
     }
   };
 
@@ -1592,8 +2122,17 @@ export function PosUsersView({ currentUserId, embedded = false }) {
                           value={u.outlet_slug || 'all'}
                           style={{ padding: '4px 8px', fontSize: '0.8rem' }}
                           onChange={async (e) => {
-                            await posApi.updateUser(u.id, { outletSlug: e.target.value });
-                            loadUsers();
+                            const nextOutlet = e.target.value;
+                            try {
+                              await posApi.updateUser(u.id, { outletSlug: nextOutlet });
+                              toast.success(
+                                `Cabang "${u.display_name}" diperbarui`,
+                                nextOutlet === 'all' ? 'Semua Cabang' : OUTLET_LABELS[nextOutlet] || nextOutlet
+                              );
+                              loadUsers();
+                            } catch (err) {
+                              toast.error('Gagal mengubah cabang', err.message);
+                            }
                           }}
                         >
                           {u.role !== 'kasir' && <option value="all">Semua Cabang</option>}
@@ -1620,8 +2159,26 @@ export function PosUsersView({ currentUserId, embedded = false }) {
                           type="button"
                           className="cw-pos-table-btn"
                           onClick={async () => {
-                            await posApi.updateUser(u.id, { active: !u.active });
-                            loadUsers();
+                            const nextActive = !u.active;
+                            const ok = await confirm({
+                              title: nextActive ? `Aktifkan "${u.display_name}"?` : `Nonaktifkan "${u.display_name}"?`,
+                              message: nextActive
+                                ? 'Akun staf ini akan bisa login kembali ke sistem POS.'
+                                : 'Akun staf ini tidak dapat login ke kasir / admin hingga diaktifkan kembali.',
+                              detail: `@${u.username} · ${ROLE_LABELS[u.role] || u.role}`,
+                              confirmLabel: nextActive ? 'Aktifkan Akun' : 'Nonaktifkan',
+                              tone: nextActive ? 'primary' : 'danger',
+                            });
+                            if (!ok) return;
+                            try {
+                              await posApi.updateUser(u.id, { active: nextActive });
+                              toast.success(
+                                nextActive ? `Akun "${u.display_name}" diaktifkan` : `Akun "${u.display_name}" dinonaktifkan`
+                              );
+                              loadUsers();
+                            } catch (err) {
+                              toast.error('Gagal mengubah status akun', err.message);
+                            }
                           }}
                         >
                           {u.active ? 'Nonaktifkan' : 'Aktifkan'}
@@ -1664,6 +2221,7 @@ const SHIFT_LABEL_PRESETS = ['Shift Pagi', 'Shift Sore', 'Shift Full Day'];
 const CASH_EVENT_PRESETS = [25000, 50000, 100000, 200000];
 
 export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embedded = false, onShiftChanged }) {
+  const { confirm, toast } = useUiFeedback();
   const [selectedOutlet, setSelectedOutlet] = useState(outletSlug);
   const [currentShift, setCurrentShift] = useState(null);
   const [history, setHistory] = useState([]);
@@ -1740,11 +2298,14 @@ export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embe
         notes: openNotes.trim(),
       });
       setOpenNotes('');
-      setFeedback(`Shift ${OUTLET_LABELS[selectedOutlet]} berhasil dibuka.`);
+      const msg = `Shift ${OUTLET_LABELS[selectedOutlet]} berhasil dibuka.`;
+      setFeedback(msg);
+      toast.success(msg, `Modal awal ${formatIDR(Number(openingCash.replace(/\D/g, '')) || 0)}`);
       await loadShifts();
       onShiftChanged?.();
     } catch (err) {
       setError(err.message || 'Gagal membuka shift.');
+      toast.error('Gagal membuka shift', err.message);
     } finally {
       setBusy(false);
     }
@@ -1765,11 +2326,14 @@ export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embe
       });
       setCashAmount('');
       setCashNote('');
-      setFeedback(cashType === 'in' ? `Kas masuk ${formatIDR(amt)} dicatat.` : `Kas keluar ${formatIDR(amt)} dicatat.`);
+      const msg = cashType === 'in' ? `Kas masuk ${formatIDR(amt)} dicatat.` : `Kas keluar ${formatIDR(amt)} dicatat.`;
+      setFeedback(msg);
+      toast.success(msg, cashNote.trim() || OUTLET_LABELS[selectedOutlet]);
       await loadShifts();
       onShiftChanged?.();
     } catch (err) {
       setError(err.message || 'Gagal mencatat mutasi kas.');
+      toast.error('Gagal mencatat mutasi kas', err.message);
     } finally {
       setBusy(false);
     }
@@ -1779,7 +2343,15 @@ export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embe
     e.preventDefault();
     if (!currentShift || busy) return;
     const actual = Number(closingCash.replace(/\D/g, '')) || 0;
-    if (!window.confirm(`Tutup shift dengan uang fisik ${formatIDR(actual)}?`)) return;
+    const diff = actual - Number(currentShift.expectedCash || 0);
+    const ok = await confirm({
+      title: 'Tutup Shift & Simpan Rekap?',
+      message: 'Pastikan uang fisik di laci kasir sudah dihitung dengan benar sebelum menutup shift.',
+      detail: `Uang fisik: ${formatIDR(actual)} · Estimasi laci: ${formatIDR(currentShift.expectedCash || 0)} · Selisih: ${diff === 0 ? 'Pas (Rp 0)' : formatIDR(diff)}`,
+      confirmLabel: 'Tutup Shift',
+      tone: diff === 0 ? 'primary' : 'warning',
+    });
+    if (!ok) return;
     setError('');
     setBusy(true);
     try {
@@ -1789,13 +2361,14 @@ export function PosShiftView({ outletSlug = 'blok-m', lockedOutlet = false, embe
       });
       setCloseNotes('');
       setClosingCash('');
-      setFeedback(
-        `Shift #${shift.id} ditutup. Selisih kas: ${shift.cashDiff === 0 ? 'Pas (Rp 0)' : formatIDR(shift.cashDiff)}`
-      );
+      const diffTxt = shift.cashDiff === 0 ? 'Pas (Rp 0)' : formatIDR(shift.cashDiff);
+      setFeedback(`Shift #${shift.id} ditutup. Selisih kas: ${diffTxt}`);
+      toast.success(`Shift #${shift.id} berhasil ditutup`, `Selisih kas: ${diffTxt}`);
       await loadShifts();
       onShiftChanged?.();
     } catch (err) {
       setError(err.message || 'Gagal menutup shift.');
+      toast.error('Gagal menutup shift', err.message);
     } finally {
       setBusy(false);
     }
