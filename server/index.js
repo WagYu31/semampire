@@ -1205,6 +1205,7 @@ export async function handleRequest(req, res) {
           bcaHttpStatus: err?.bcaHttpStatus || null,
           bcaCode: err?.bcaCode || '',
           bcaMessage: err?.bcaMessage || '',
+          ...(err?.sandboxDebug ? { sandboxDebug: err.sandboxDebug } : {}),
         },
         { 'Cache-Control': 'no-store' }
       );

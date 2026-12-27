@@ -244,6 +244,16 @@ export async function generateBcaDynamicQris({
         bcaCode: data.responseCode || '',
         bcaMessage: data.responseMessage || '',
         bcaResponse: data,
+        sandboxDebug: cfg.mode === 'sandbox'
+          ? {
+              baseUrl: cfg.baseUrl,
+              partnerId: cfg.partnerId,
+              merchantId: cfg.merchantId,
+              terminalId: cfg.terminalId,
+              channelId: cfg.channelId,
+              partnerReferenceNo,
+            }
+          : undefined,
       }
     );
   }
