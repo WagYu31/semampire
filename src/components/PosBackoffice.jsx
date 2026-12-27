@@ -387,7 +387,7 @@ export function PosInventoryView({ products, onCatalogUpdated, canDeleteExpense,
             ? `HPP ${res.updatedProductsCount} menu resep otomatis disesuaikan.`
             : 'Perubahan tersimpan ke database.'
         );
-        if (res.updatedProductsCount > 0) onCatalogUpdated?.();
+        onCatalogUpdated?.();
       } else {
         await posApi.createIngredient({
           name: cleanName,
@@ -431,7 +431,7 @@ export function PosInventoryView({ products, onCatalogUpdated, canDeleteExpense,
           : 'Inventori diperbarui.'
       );
       await loadAll();
-      if (res.affectedRecipesCount > 0) onCatalogUpdated?.();
+      onCatalogUpdated?.();
     } catch (err) {
       toast.error('Gagal menghapus bahan baku', err.message);
     }
@@ -475,7 +475,7 @@ export function PosInventoryView({ products, onCatalogUpdated, canDeleteExpense,
           : 'Tersimpan untuk perhitungan HPP resep.'
       );
       await loadAll();
-      if (res.updatedProductsCount > 0) onCatalogUpdated?.();
+      onCatalogUpdated?.();
     } catch (err) {
       toast.error('Gagal memperbarui harga modal', err.message);
     }
