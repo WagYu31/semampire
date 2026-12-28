@@ -2680,8 +2680,8 @@ export function KasirPage() {
 
             <div className="cw-pos-subpage__head">
               <div>
-                <h1>Pesanan Masuk dari Meja ({OUTLET_LABELS[effectiveOutlet]})</h1>
-                <p>Pesanan dari QR meja tersimpan di PostgreSQL dan masuk ke sini secara real-time.</p>
+                <h1>Antrean Pesanan · {OUTLET_LABELS[effectiveOutlet]}</h1>
+                <p>Pesanan dari QR Meja dan Ambil di Bar masuk otomatis secara real-time.</p>
               </div>
               <div className="cw-pos-head-actions">
                 <label className="cw-pos-toggle-row">
@@ -2740,18 +2740,16 @@ export function KasirPage() {
                 {filteredTableOrders.map((order) => {
                   const isUnpaid = order.payment?.paid === false;
                   const status = getEffectiveTableStatus(order);
+                  const shortCreatedAt = formatDateTime(order.createdAt).replace(/\s*20\d{2},?\s*/, ', ');
+                  const displayCustomer =
+                    order.customerName ||
+                    (order.tableNumber ? `Meja ${order.tableNumber}` : 'Tamu Bar');
                   return (
                     <li key={order.id} className="cw-pos-queue-card">
                       <div className="cw-pos-queue-card__head">
-                        <div className="cw-pos-queue-card__table">
-                          <span className="cw-pos-table-tag">
-                            {order.tableNumber ? `Meja ${order.tableNumber}` : 'Ambil di Bar'}
-                          </span>
-                          <div>
-                            <strong>{order.orderNumber}</strong>
-                            <small className="cw-pos-muted">{formatDateTime(order.createdAt)}</small>
-                          </div>
-                        </div>
+                        <span className="cw-pos-table-tag">
+                          {order.tableNumber ? `Meja ${order.tableNumber}` : 'Ambil di Bar'}
+                        </span>
                         <span className={`cw-pos-status-pill cw-pos-status-pill--${status}`}>
                           {status === 'new' && isUnpaid
                             ? 'Menunggu Bayar'
@@ -2759,22 +2757,26 @@ export function KasirPage() {
                         </span>
                       </div>
 
-                      <div className="cw-pos-queue-card__meta">
-                        <span>
-                          {order.customerName ||
-                            (order.tableNumber ? `Meja ${order.tableNumber}` : 'Ambil di Bar')}
-                        </span>
-                        <span
-                          className={`cw-pos-badge ${isUnpaid ? 'cw-pos-badge--unpaid' : 'cw-pos-badge--qris'}`}
-                        >
-                          {isUnpaid
-                            ? order.payment?.method === 'qris'
-                              ? 'Menunggu QRIS'
-                              : 'Bayar di Kasir'
-                            : order.tableNumber
-                              ? 'LUNAS · QRIS Meja'
-                              : 'LUNAS · QRIS Pick-Up'}
-                        </span>
+                      <div className="cw-pos-queue-card__identity">
+                        <div className="cw-pos-queue-card__customer-row">
+                          <strong className="cw-pos-queue-card__customer">{displayCustomer}</strong>
+                          <span
+                            className={`cw-pos-badge ${isUnpaid ? 'cw-pos-badge--unpaid' : 'cw-pos-badge--qris'}`}
+                          >
+                            {isUnpaid
+                              ? order.payment?.method === 'qris'
+                                ? 'Menunggu QRIS'
+                                : 'Bayar di Kasir'
+                              : order.tableNumber
+                                ? 'LUNAS · QRIS Meja'
+                                : 'LUNAS · QRIS'}
+                          </span>
+                        </div>
+                        <p className="cw-pos-queue-card__ref cw-pos-tabular">
+                          <span>{order.orderNumber}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{shortCreatedAt}</span>
+                        </p>
                       </div>
 
                       <ul className="cw-pos-queue-items" role="list">
