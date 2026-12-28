@@ -237,6 +237,7 @@ export function ensureSchemaReady() {
             to_regclass('public.customers') IS NOT NULL AS has_customers,
             to_regclass('public.product_recipes') IS NOT NULL AS has_recipes,
             to_regclass('public.qris_payments') IS NOT NULL AS has_qris_payments,
+            to_regclass('public.approval_requests') IS NOT NULL AS has_approvals,
             EXISTS (
               SELECT 1 FROM information_schema.columns
               WHERE table_schema = 'public' AND table_name = 'orders' AND column_name = 'idempotency_key'
@@ -247,7 +248,7 @@ export function ensureSchemaReady() {
             ) AS has_hpp_mode
         `);
         const r = rows[0];
-        if (r?.has_assets && r?.has_customers && r?.has_recipes && r?.has_qris_payments && r?.has_idem && r?.has_hpp_mode) {
+        if (r?.has_assets && r?.has_customers && r?.has_recipes && r?.has_qris_payments && r?.has_approvals && r?.has_idem && r?.has_hpp_mode) {
           const { rows: counts } = await pool.query(
             'SELECT (SELECT COUNT(*)::int FROM users) AS u, (SELECT COUNT(*)::int FROM product_catalog) AS p'
           );

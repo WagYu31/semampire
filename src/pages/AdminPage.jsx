@@ -31,6 +31,7 @@ import {
 } from '../components/Icons';
 import { usePageTitle } from '../components/Layout';
 import {
+  PosApprovalsView,
   PosInventoryView,
   PosLoginGate,
   PosProfitView,
@@ -264,6 +265,7 @@ function formatDateTime(iso) {
 
 const TAB_META = {
   inbox: { label: 'Inbox & Ringkasan', group: 'Operasional' },
+  approvals: { label: 'Persetujuan Owner', group: 'Manajemen Kasir & POS' },
   orders: { label: 'Transaksi & Antrean', group: 'Manajemen Kasir & POS' },
   shifts: { label: 'Shift & Kas Laci', group: 'Manajemen Kasir & POS' },
   profit: { label: 'Grafik BI & Laba Rugi', group: 'Manajemen Kasir & POS' },
@@ -326,6 +328,8 @@ export function AdminPage() {
   const [orderFilter, setOrderFilter] = useState('all');
   const [orderOutletFilter, setOrderOutletFilter] = useState('all');
   const [voidTargetOrder, setVoidTargetOrder] = useState(null);
+  const [pendingVoidOrderIds, setPendingVoidOrderIds] = useState([]);
+  const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
   const [openShiftsCount, setOpenShiftsCount] = useState(0);
   const [qrBaseOrigin, setQrBaseOrigin] = useState(() =>
     typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5173'
@@ -415,6 +419,10 @@ export function AdminPage() {
       setEmailDelivery(data.emailDelivery || { configured: false, provider: null, sender: null });
       if (data.bcaSnapStatus) setBcaSnapStatus(data.bcaSnapStatus);
       setOrders(Array.isArray(ordersRes.orders) ? ordersRes.orders : []);
+      setPendingVoidOrderIds(
+        Array.isArray(ordersRes.pendingVoidOrderIds) ? ordersRes.pendingVoidOrderIds : []
+      );
+      setPendingApprovalsCount(Number(data.stats?.pendingApprovals) || 0);
       setTables(Array.isArray(tablesRes.tables) ? tablesRes.tables : []);
       setOpenShiftsCount(
         (shiftsRes.shifts || []).filter((s) => s.status === 'open').length
@@ -822,8 +830,12 @@ export function AdminPage() {
         imageUrl: productForm.imageUrl.trim() || '/images/menu-kopi-susu.jpg',
       };
       if (productForm.productId) {
-        await posApi.updateAdminProduct(productForm.productId, payload);
-        showToast(`Menu "${payload.name}" & resep bahan baku diperbarui.`);
+        const res = await posApi.updateAdminProduct(productForm.productId, payload);
+        if (res?.pendingApproval) {
+          uiToast.info('Menunggu Persetujuan Owner', res.message || `Edit menu "${payload.name}" diajukan ke Owner.`);
+        } else {
+          showToast(`Menu "${payload.name}" & resep bahan baku diperbarui.`);
+        }
       } else {
         await posApi.createAdminProduct(payload);
         showToast(`Menu baru "${payload.name}" ditambahkan.`);
@@ -839,18 +851,24 @@ export function AdminPage() {
 
   const handleDeleteProduct = async (p) => {
     const ok = await confirm({
-      title: `Hapus "${p.name}"?`,
-      message: 'Menu ini akan dihapus permanen dari katalog website, QR Meja, dan mesin kasir.',
+      title: isOwner ? `Hapus "${p.name}"?` : `Ajukan Hapus "${p.name}" ke Owner?`,
+      message: isOwner
+        ? 'Menu ini akan dihapus permanen dari katalog website, QR Meja, dan mesin kasir.'
+        : 'Penghapusan menu wajib disetujui Owner terlebih dahulu. Permintaan akan masuk ke antrean Persetujuan Owner.',
       detail: `${CATEGORY_LABELS[p.category_slug] || p.category_slug} · ${formatIDR(p.price)}`,
-      confirmLabel: 'Hapus Menu',
+      confirmLabel: isOwner ? 'Hapus Menu' : 'Ajukan ke Owner',
       tone: 'danger',
     });
     if (!ok) return;
     setErrorMsg('');
     try {
-      await posApi.deleteAdminProduct(p.product_id);
+      const res = await posApi.deleteAdminProduct(p.product_id);
       await Promise.all([loadAdminData(), refreshCms()]);
-      showToast(`Menu "${p.name}" dihapus.`, 'Katalog website & kasir telah diperbarui.');
+      if (res?.pendingApproval) {
+        uiToast.info('Pengajuan Hapus Dikirim', res.message || `Menunggu persetujuan Owner untuk menghapus "${p.name}".`);
+      } else {
+        showToast(`Menu "${p.name}" dihapus.`, 'Katalog website & kasir telah diperbarui.');
+      }
     } catch (err) {
       setErrorMsg(err.message || 'Gagal menghapus menu.');
       uiToast.error('Gagal menghapus menu', err.message);
@@ -1273,6 +1291,25 @@ export function AdminPage() {
 
           <div className="sm-adm-nav-group">
             <p className="sm-adm-nav-group__label">Manajemen Kasir &amp; POS</p>
+            <button
+              type="button"
+              aria-current={activeTab === 'approvals' ? 'page' : undefined}
+              className={`sm-adm-nav__btn${activeTab === 'approvals' ? ' sm-adm-nav__btn--active' : ''}`}
+              onClick={() => setActiveTab('approvals')}
+            >
+              <span className="sm-adm-nav__left">
+                <span className="sm-adm-nav__icon">
+                  <IconClock size={17} />
+                </span>
+                <span className="sm-adm-nav__label">
+                  {isOwner ? 'Persetujuan Owner' : 'Status Pengajuan'}
+                </span>
+              </span>
+              {pendingApprovalsCount > 0 && (
+                <span className="sm-adm-badge">{pendingApprovalsCount}</span>
+              )}
+            </button>
+
             <button
               type="button"
               aria-current={activeTab === 'orders' ? 'page' : undefined}
@@ -2287,13 +2324,19 @@ export function AdminPage() {
                                       </button>
                                     )}
                                     {!isVoided && (
-                                      <button
-                                        type="button"
-                                        className="sm-adm-pill-btn cw-pos-table-btn--danger"
-                                        onClick={() => setVoidTargetOrder(order)}
-                                      >
-                                        Void
-                                      </button>
+                                      pendingVoidOrderIds.includes(order.id) ? (
+                                        <span className="sm-appr-pill sm-appr-pill--pending">
+                                          Menunggu Void Owner
+                                        </span>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          className="sm-adm-pill-btn cw-pos-table-btn--danger"
+                                          onClick={() => setVoidTargetOrder(order)}
+                                        >
+                                          Void
+                                        </button>
+                                      )
                                     )}
                                   </div>
                                 </td>
@@ -2305,6 +2348,17 @@ export function AdminPage() {
                     </div>
                   )}
                 </section>
+              )}
+
+              {/* TAB POS 0: ANTREAN PERSETUJUAN OWNER */}
+              {activeTab === 'approvals' && (
+                <PosApprovalsView
+                  isOwner={isOwner}
+                  onResolved={() => {
+                    loadAdminData();
+                    refreshCms();
+                  }}
+                />
               )}
 
               {/* TAB POS 1B: SHIFT KASIR & CASH DRAWER */}
@@ -3206,10 +3260,17 @@ export function AdminPage() {
         order={voidTargetOrder}
         userRole={currentUser.role}
         onClose={() => setVoidTargetOrder(null)}
-        onSuccess={(order, type) => {
-          showToast(
-            `${order.orderNumber} berhasil di-${type === 'refunded' ? 'refund' : 'void'}.`
-          );
+        onSuccess={(order, type, res) => {
+          if (res?.pendingApproval) {
+            uiToast.info(
+              'Menunggu Persetujuan Owner',
+              res.message || `Permintaan ${type === 'refunded' ? 'Refund' : 'Void'} ${order.orderNumber} dikirim ke Owner.`
+            );
+          } else {
+            showToast(
+              `${order.orderNumber} berhasil di-${type === 'refunded' ? 'refund' : 'void'}.`
+            );
+          }
           loadAdminData();
         }}
       />
@@ -3572,7 +3633,12 @@ export function AdminPage() {
               Batal
             </button>
             <button type="submit" className="sm-adm-btn-primary" disabled={saving}>
-              <IconCheck size={15} /> {saving ? 'Menyimpan...' : 'Simpan Menu'}
+              <IconCheck size={15} />{' '}
+              {saving
+                ? 'Menyimpan...'
+                : productForm.productId && !isOwner
+                  ? 'Ajukan Edit ke Owner'
+                  : 'Simpan Menu'}
             </button>
           </div>
         </form>

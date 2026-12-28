@@ -314,6 +314,7 @@ function formatOrderRow(row, items, includeHpp) {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     items: items.map((it) => ({
+      itemId: it.id,
       id: it.product_id,
       name: it.product_name,
       qty: it.qty,
@@ -338,15 +339,17 @@ function validateAndFormatPayment(payment, total, source) {
   if (payMethod === 'split' && payPaid) {
     const rawSplits = Array.isArray(payment?.splits) ? payment.splits : [];
     const cleanSplits = rawSplits
+      .slice(0, 12)
       .map((s) => ({
         method: ['qris', 'edc_bca', 'cash'].includes(s?.method) ? s.method : null,
         amount: Math.max(0, Math.round(Number(s?.amount) || 0)),
+        ...(s?.label ? { label: String(s.label).trim().slice(0, 28) } : {}),
       }))
       .filter((s) => s.method && s.amount > 0);
     const sum = cleanSplits.reduce((acc, s) => acc + s.amount, 0);
     if (cleanSplits.length < 2 || sum < total) {
       throw Object.assign(
-        new Error('Split Bill butuh minimal 2 metode bayar dengan total >= tagihan.'),
+        new Error('Split Bill butuh minimal 2 bagian pembayaran dengan total >= tagihan.'),
         { status: 400 }
       );
     }
@@ -354,7 +357,11 @@ function validateAndFormatPayment(payment, total, source) {
     if (sum > total) payMeta.change = sum - total;
     const methodNames = { qris: 'QRIS', edc_bca: 'EDC', cash: 'Tunai' };
     if (!payLabel) {
-      payLabel = `Split (${cleanSplits.map((s) => methodNames[s.method]).join(' + ')})`;
+      if (cleanSplits.length <= 2) {
+        payLabel = `Split (${cleanSplits.map((s) => methodNames[s.method]).join(' + ')})`;
+      } else {
+        payLabel = `Split ${cleanSplits.length} Bagian`;
+      }
     }
   } else if (payMethod === 'cash' && payPaid) {
     const received = Math.round(Number(payment?.cashReceived) || 0);
@@ -568,6 +575,245 @@ async function recalcRecipeHppForIngredientTx(client, ingredientId) {
   return rows.length;
 }
 
+async function generateNextOrderNumberTx(client, effectiveNow = new Date()) {
+  const wibParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Jakarta',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(effectiveNow);
+  const yPart = wibParts.find((p) => p.type === 'year')?.value || String(effectiveNow.getFullYear());
+  const mPart = wibParts.find((p) => p.type === 'month')?.value || String(effectiveNow.getMonth() + 1).padStart(2, '0');
+  const dPart = wibParts.find((p) => p.type === 'day')?.value || String(effectiveNow.getDate()).padStart(2, '0');
+  const prefix = `SM-${yPart}${mPart}${dPart}-`;
+  const { rows } = await client.query(
+    `SELECT COALESCE(MAX(
+       CASE WHEN split_part(order_number, '-', 3) ~ '^[0-9]+$'
+            THEN split_part(order_number, '-', 3)::int
+            ELSE 0 END
+     ), 0)::int AS max_seq
+     FROM orders
+     WHERE order_number LIKE $1`,
+    [`${prefix}%`]
+  );
+  return `${prefix}${String((rows[0]?.max_seq || 0) + 1).padStart(3, '0')}`;
+}
+
+function stripSensitiveApprovalObj(obj, isOwner) {
+  if (!obj || typeof obj !== 'object') return obj || {};
+  if (isOwner) return obj;
+  const copy = { ...obj };
+  delete copy.hpp;
+  delete copy.hppMode;
+  delete copy.hpp_mode;
+  delete copy.unitCost;
+  delete copy.unit_cost;
+  delete copy.totalHpp;
+  return copy;
+}
+
+function formatApprovalRow(row, isOwner) {
+  return {
+    id: row.id,
+    actionType: row.action_type,
+    targetId: row.target_id,
+    targetLabel: row.target_label,
+    outletSlug: row.outlet_slug || 'all',
+    payload: stripSensitiveApprovalObj(row.payload, isOwner),
+    beforeSnapshot: stripSensitiveApprovalObj(row.before_snapshot, isOwner),
+    reason: row.reason || '',
+    status: row.status,
+    requestedBy: row.requested_by,
+    requestedByName: row.requested_by_name || '',
+    requestedByRole: row.requested_by_role || '',
+    reviewedBy: row.reviewed_by,
+    reviewedByName: row.reviewed_by_name || '',
+    reviewNote: row.review_note || '',
+    reviewedAt: row.reviewed_at || null,
+    createdAt: row.created_at,
+  };
+}
+
+async function applyProductEditTx(client, pid, body, isOwner) {
+  const { rows: existingRows } = await client.query(
+    'SELECT * FROM product_catalog WHERE product_id = $1 FOR UPDATE',
+    [pid]
+  );
+  const cur = existingRows[0];
+  if (!cur) throw Object.assign(new Error('Menu tidak ditemukan.'), { status: 404 });
+
+  const name = body.name !== undefined ? String(body.name).trim().slice(0, 100) : cur.name;
+  const categorySlug = ['coffee', 'non-coffee', 'pastry'].includes(body.categorySlug)
+    ? body.categorySlug
+    : cur.category_slug;
+  const price = body.price !== undefined ? Math.max(0, Math.round(Number(body.price) || 0)) : cur.price;
+  const description =
+    body.description !== undefined ? String(body.description).trim().slice(0, 400) : cur.description;
+  const imageUrl =
+    body.imageUrl !== undefined ? String(body.imageUrl).trim().slice(0, 300) : cur.image_url;
+  const stockQty =
+    body.stockQty === undefined
+      ? cur.stock_qty
+      : body.stockQty === null || body.stockQty === ''
+        ? null
+        : Math.max(0, Math.floor(Number(body.stockQty)));
+  const isAvailable = typeof body.isAvailable === 'boolean' ? body.isAvailable : cur.is_available;
+
+  if (!name || price <= 0) {
+    throw Object.assign(new Error('Nama menu dan harga (> 0) wajib valid.'), { status: 400 });
+  }
+
+  let recipeSummary = null;
+  if (Array.isArray(body.recipe)) {
+    const recipeItems = normalizeRecipeItems(body.recipe);
+    recipeSummary = await saveProductRecipeTx(client, pid, recipeItems);
+  } else {
+    const { rows: rSum } = await client.query(
+      `SELECT COUNT(*)::int AS cnt, COALESCE(ROUND(SUM(r.qty * i.unit_cost))::int, 0) AS recipe_hpp
+       FROM product_recipes r JOIN ingredients i ON i.id = r.ingredient_id
+       WHERE r.product_id = $1`,
+      [pid]
+    );
+    recipeSummary = { count: rSum[0]?.cnt || 0, recipeHpp: rSum[0]?.recipe_hpp || 0 };
+  }
+
+  let hppMode = cur.hpp_mode || 'manual';
+  let hpp = cur.hpp;
+
+  if (isOwner) {
+    const requestedMode =
+      body.hppMode === 'recipe' || body.hppMode === 'manual' ? body.hppMode : hppMode;
+    if (requestedMode === 'recipe' && recipeSummary.count > 0) {
+      hppMode = 'recipe';
+      hpp = recipeSummary.recipeHpp;
+    } else {
+      hppMode = 'manual';
+      hpp =
+        body.hpp !== undefined && body.hpp !== ''
+          ? Math.max(0, Math.round(Number(body.hpp) || 0))
+          : cur.hpp;
+    }
+  } else if (Array.isArray(body.recipe)) {
+    if (hppMode === 'recipe' && recipeSummary.count > 0) {
+      hpp = recipeSummary.recipeHpp;
+    } else if (recipeSummary.count === 0) {
+      hppMode = 'manual';
+    }
+  }
+
+  const { rows } = await client.query(
+    `UPDATE product_catalog
+     SET name = $1, category_slug = $2, price = $3, hpp = $4, hpp_mode = $5, description = $6, image_url = $7, stock_qty = $8, is_available = $9, updated_at = NOW()
+     WHERE product_id = $10
+     RETURNING *`,
+    [name, categorySlug, price, hpp, hppMode, description, imageUrl, stockQty, isAvailable, pid]
+  );
+  const updatedProduct = {
+    ...rows[0],
+    recipe_count: recipeSummary.count,
+    ...(isOwner ? { recipe_hpp: recipeSummary.recipeHpp } : {}),
+  };
+  if (!isOwner) {
+    delete updatedProduct.hpp;
+    delete updatedProduct.hpp_mode;
+  }
+  return updatedProduct;
+}
+
+async function applyProductDeleteTx(client, pid) {
+  const { rows } = await client.query(
+    'DELETE FROM product_catalog WHERE product_id = $1 RETURNING product_id, name',
+    [pid]
+  );
+  if (!rows[0]) throw Object.assign(new Error('Menu tidak ditemukan atau sudah dihapus.'), { status: 404 });
+  return rows[0];
+}
+
+async function applyIngredientEditTx(client, id, body, isOwner) {
+  const { rows: existing } = await client.query('SELECT * FROM ingredients WHERE id = $1 FOR UPDATE', [id]);
+  const cur = existing[0];
+  if (!cur) throw Object.assign(new Error('Bahan baku tidak ditemukan.'), { status: 404 });
+
+  const name = body.name !== undefined ? String(body.name).trim().slice(0, 60) : cur.name;
+  const category = body.category !== undefined ? String(body.category).trim().slice(0, 30) : cur.category;
+  const unit = body.unit !== undefined ? String(body.unit).trim().slice(0, 16) : cur.unit;
+  const minStock = body.minStock !== undefined ? Math.max(0, Number(body.minStock) || 0) : Number(cur.min_stock);
+  const unitCost =
+    isOwner && body.unitCost !== undefined
+      ? Math.max(0, Math.round(Number(body.unitCost) || 0))
+      : Number(cur.unit_cost || 0);
+  if (!name || !unit) {
+    throw Object.assign(new Error('Nama bahan dan satuan wajib diisi.'), { status: 400 });
+  }
+  const { rows } = await client.query(
+    `UPDATE ingredients
+     SET name = $1, category = $2, unit = $3, min_stock = $4, unit_cost = $5, updated_at = NOW()
+     WHERE id = $6
+     RETURNING *`,
+    [name, category, unit, minStock, unitCost, id]
+  );
+  let updatedProductsCount = 0;
+  if (isOwner && unitCost !== Number(cur.unit_cost || 0)) {
+    updatedProductsCount = await recalcRecipeHppForIngredientTx(client, id);
+  }
+  return { ingredient: sanitizeIngredientRow(rows[0], isOwner), updatedProductsCount };
+}
+
+async function applyIngredientDeleteTx(client, id) {
+  const { rows: found } = await client.query('SELECT id, name FROM ingredients WHERE id = $1 FOR UPDATE', [id]);
+  if (!found[0]) throw Object.assign(new Error('Bahan baku tidak ditemukan atau sudah dihapus.'), { status: 404 });
+  const { rows: linked } = await client.query(
+    'SELECT product_id FROM product_recipes WHERE ingredient_id = $1',
+    [id]
+  );
+  const affectedProductIds = linked.map((r) => r.product_id);
+  await client.query('DELETE FROM ingredients WHERE id = $1', [id]);
+
+  if (affectedProductIds.length > 0) {
+    await client.query(
+      `UPDATE product_catalog p
+       SET hpp = COALESCE(sub.calc_hpp, p.hpp),
+           hpp_mode = CASE WHEN sub.cnt IS NULL OR sub.cnt = 0 THEN 'manual' ELSE p.hpp_mode END,
+           updated_at = NOW()
+       FROM (
+         SELECT pid,
+                COUNT(r.id)::int AS cnt,
+                CASE WHEN COUNT(r.id) > 0 THEN ROUND(SUM(r.qty * i.unit_cost))::int ELSE NULL END AS calc_hpp
+         FROM unnest($1::int[]) AS pid
+         LEFT JOIN product_recipes r ON r.product_id = pid
+         LEFT JOIN ingredients i ON i.id = r.ingredient_id
+         GROUP BY pid
+       ) sub
+       WHERE p.product_id = sub.pid AND p.hpp_mode = 'recipe'`,
+      [affectedProductIds]
+    );
+  }
+  return { ok: true, name: found[0].name, affectedRecipesCount: affectedProductIds.length };
+}
+
+async function applyOrderVoidTx(client, orderId, { nextStatus, reason, approverId }) {
+  const { rows: existing } = await client.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
+  const cur = existing[0];
+  if (!cur) throw Object.assign(new Error('Pesanan tidak ditemukan.'), { status: 404 });
+  if (['voided', 'refunded'].includes(cur.status)) {
+    throw Object.assign(new Error('Transaksi ini sudah dibatalkan sebelumnya.'), { status: 409 });
+  }
+  await client.query(
+    `UPDATE orders
+     SET status = $1, payment_paid = FALSE, void_reason = $2, voided_by = $3, voided_at = NOW(), updated_at = NOW()
+     WHERE id = $4`,
+    [nextStatus, reason, approverId, orderId]
+  );
+  const { rows: items } = await client.query('SELECT product_id, qty FROM order_items WHERE order_id = $1', [orderId]);
+  for (const it of items) {
+    await client.query(
+      'UPDATE product_catalog SET stock_qty = stock_qty + $1, is_available = TRUE, updated_at = NOW() WHERE product_id = $2 AND stock_qty IS NOT NULL',
+      [it.qty, it.product_id]
+    );
+  }
+  return { ok: true, status: nextStatus, orderNumber: cur.order_number };
+}
+
 async function createOrderTx(
   client,
   {
@@ -743,21 +989,7 @@ async function createOrderTx(
     : payMeta;
 
   // Generate sequential daily order number safely inside transaction (WIB calendar date)
-  const wibParts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Jakarta',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(effectiveNow);
-  const yPart = wibParts.find((p) => p.type === 'year')?.value || String(effectiveNow.getFullYear());
-  const mPart = wibParts.find((p) => p.type === 'month')?.value || String(effectiveNow.getMonth() + 1).padStart(2, '0');
-  const dPart = wibParts.find((p) => p.type === 'day')?.value || String(effectiveNow.getDate()).padStart(2, '0');
-  const prefix = `SM-${yPart}${mPart}${dPart}-`;
-  const { rows: seqRows } = await client.query(
-    'SELECT COUNT(*)::int AS cnt FROM orders WHERE order_number LIKE $1',
-    [`${prefix}%`]
-  );
-  const orderNumber = `${prefix}${String(seqRows[0].cnt + 1).padStart(3, '0')}`;
+  const orderNumber = await generateNextOrderNumberTx(client, effectiveNow);
   const orderId = crypto.randomUUID();
 
   const status = isOpenBill ? 'open_bill' : source === 'table' ? 'new' : 'completed';
@@ -1745,7 +1977,7 @@ export async function handleRequest(req, res) {
   if (method === 'GET' && pathname === '/api/admin/overview') {
     if (!requireRole(user, ['manager', 'owner'], req, res)) return;
     const isOwner = user.role === 'owner';
-    const [settings, prodRes, inqRes, revRes, ingRes] = await Promise.all([
+    const [settings, prodRes, inqRes, revRes, ingRes, apprCountRes] = await Promise.all([
       loadCmsSettingsMap(),
       pool.query(
         isOwner
@@ -1757,6 +1989,12 @@ export async function handleRequest(req, res) {
         "SELECT COUNT(*)::int AS orders_today, COALESCE(SUM(total), 0)::int AS revenue_today FROM orders WHERE payment_paid = TRUE AND status NOT IN ('voided', 'refunded', 'open_bill') AND created_at >= date_trunc('day', NOW() AT TIME ZONE 'Asia/Jakarta') AT TIME ZONE 'Asia/Jakarta'"
       ),
       pool.query('SELECT * FROM ingredients ORDER BY category ASC, name ASC'),
+      isOwner
+        ? pool.query("SELECT COUNT(*)::int AS cnt FROM approval_requests WHERE status = 'pending'")
+        : pool.query(
+            "SELECT COUNT(*)::int AS cnt FROM approval_requests WHERE status = 'pending' AND requested_by = $1",
+            [user.id]
+          ),
     ]);
     const enrichedProducts = await attachRecipeSummaries(prodRes.rows, isOwner);
     return sendJson(req, res, 200, {
@@ -1773,6 +2011,7 @@ export async function handleRequest(req, res) {
         ordersToday: revRes.rows[0]?.orders_today || 0,
         revenueToday: isOwner ? revRes.rows[0]?.revenue_today || 0 : null,
         newInquiries: inqRes.rows.filter((i) => i.status === 'new').length,
+        pendingApprovals: apprCountRes.rows[0]?.cnt || 0,
         activeProducts: prodRes.rows.filter((p) => p.is_available).length,
         totalProducts: prodRes.rows.length,
         totalOutlets: Array.isArray(settings.outlets) ? settings.outlets.length : 0,
@@ -1926,98 +2165,82 @@ export async function handleRequest(req, res) {
     const pid = Number(adminProdMatch[1]);
     const body = await readBody(req);
 
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      const { rows: existingRows } = await client.query(
-        'SELECT * FROM product_catalog WHERE product_id = $1 FOR UPDATE',
+    // Manager edits require Owner approval before mutating product catalog
+    if (!isOwner) {
+      const { rows: existingRows } = await pool.query(
+        'SELECT product_id, name, category_slug, price, description, image_url, stock_qty, is_available FROM product_catalog WHERE product_id = $1',
         [pid]
       );
       const cur = existingRows[0];
-      if (!cur) {
-        await client.query('ROLLBACK');
-        return sendJson(req, res, 404, { error: 'Menu tidak ditemukan.' });
-      }
-
-      const name = body.name !== undefined ? String(body.name).trim().slice(0, 100) : cur.name;
-      const categorySlug = ['coffee', 'non-coffee', 'pastry'].includes(body.categorySlug)
-        ? body.categorySlug
-        : cur.category_slug;
-      const price = body.price !== undefined ? Math.max(0, Math.round(Number(body.price) || 0)) : cur.price;
-      const description =
-        body.description !== undefined ? String(body.description).trim().slice(0, 400) : cur.description;
-      const imageUrl =
-        body.imageUrl !== undefined ? String(body.imageUrl).trim().slice(0, 300) : cur.image_url;
-      const stockQty =
-        body.stockQty === undefined
-          ? cur.stock_qty
-          : body.stockQty === null || body.stockQty === ''
-            ? null
-            : Math.max(0, Math.floor(Number(body.stockQty)));
-      const isAvailable = typeof body.isAvailable === 'boolean' ? body.isAvailable : cur.is_available;
-
-      if (!name || price <= 0) {
-        await client.query('ROLLBACK');
+      if (!cur) return sendJson(req, res, 404, { error: 'Menu tidak ditemukan.' });
+      const reqName = body.name !== undefined ? String(body.name).trim().slice(0, 100) : cur.name;
+      const reqPrice = body.price !== undefined ? Math.max(0, Math.round(Number(body.price) || 0)) : cur.price;
+      if (!reqName || reqPrice <= 0) {
         return sendJson(req, res, 400, { error: 'Nama menu dan harga (> 0) wajib valid.' });
       }
-
-      let recipeSummary = null;
-      if (Array.isArray(body.recipe)) {
-        const recipeItems = normalizeRecipeItems(body.recipe);
-        recipeSummary = await saveProductRecipeTx(client, pid, recipeItems);
-      } else {
-        const { rows: rSum } = await client.query(
-          `SELECT COUNT(*)::int AS cnt, COALESCE(ROUND(SUM(r.qty * i.unit_cost))::int, 0) AS recipe_hpp
-           FROM product_recipes r JOIN ingredients i ON i.id = r.ingredient_id
-           WHERE r.product_id = $1`,
-          [pid]
-        );
-        recipeSummary = { count: rSum[0]?.cnt || 0, recipeHpp: rSum[0]?.recipe_hpp || 0 };
-      }
-
-      let hppMode = cur.hpp_mode || 'manual';
-      let hpp = cur.hpp;
-
-      if (isOwner) {
-        const requestedMode =
-          body.hppMode === 'recipe' || body.hppMode === 'manual' ? body.hppMode : hppMode;
-        if (requestedMode === 'recipe' && recipeSummary.count > 0) {
-          hppMode = 'recipe';
-          hpp = recipeSummary.recipeHpp;
-        } else {
-          hppMode = 'manual';
-          hpp =
-            body.hpp !== undefined && body.hpp !== ''
-              ? Math.max(0, Math.round(Number(body.hpp) || 0))
-              : cur.hpp;
-        }
-      } else if (Array.isArray(body.recipe)) {
-        // Kepala Cafe editing recipe quantities keeps Owner's auto-HPP synchronized without exposing HPP
-        if (hppMode === 'recipe' && recipeSummary.count > 0) {
-          hpp = recipeSummary.recipeHpp;
-        } else if (recipeSummary.count === 0) {
-          hppMode = 'manual';
-        }
-      }
-
-      const { rows } = await client.query(
-        `UPDATE product_catalog
-         SET name = $1, category_slug = $2, price = $3, hpp = $4, hpp_mode = $5, description = $6, image_url = $7, stock_qty = $8, is_available = $9, updated_at = NOW()
-         WHERE product_id = $10
-         RETURNING *`,
-        [name, categorySlug, price, hpp, hppMode, description, imageUrl, stockQty, isAvailable, pid]
+      const { rows: curRecipeRows } = await pool.query(
+        'SELECT COUNT(*)::int AS cnt FROM product_recipes WHERE product_id = $1',
+        [pid]
       );
+      const cleanPayload = {
+        name: reqName,
+        categorySlug: ['coffee', 'non-coffee', 'pastry'].includes(body.categorySlug)
+          ? body.categorySlug
+          : cur.category_slug,
+        price: reqPrice,
+        description: body.description !== undefined ? String(body.description).trim().slice(0, 400) : cur.description,
+        imageUrl: body.imageUrl !== undefined ? String(body.imageUrl).trim().slice(0, 300) : cur.image_url,
+        stockQty:
+          body.stockQty === undefined
+            ? cur.stock_qty
+            : body.stockQty === null || body.stockQty === ''
+              ? null
+              : Math.max(0, Math.floor(Number(body.stockQty))),
+        isAvailable: typeof body.isAvailable === 'boolean' ? body.isAvailable : cur.is_available,
+        ...(Array.isArray(body.recipe) ? { recipe: normalizeRecipeItems(body.recipe) } : {}),
+      };
+      const beforeSnapshot = {
+        name: cur.name,
+        categorySlug: cur.category_slug,
+        price: cur.price,
+        description: cur.description,
+        stockQty: cur.stock_qty,
+        isAvailable: cur.is_available,
+        recipeCount: curRecipeRows[0]?.cnt || 0,
+      };
+      const reason = String(body.approvalReason || 'Pengajuan perubahan detail menu & resep').trim().slice(0, 180);
+      const { rows: apprRows } = await pool.query(
+        `INSERT INTO approval_requests (
+           action_type, target_id, target_label, outlet_slug, payload, before_snapshot, reason,
+           status, requested_by, requested_by_name, requested_by_role
+         )
+         VALUES ('product_edit', $1, $2, 'all', $3::jsonb, $4::jsonb, $5, 'pending', $6, $7, $8)
+         RETURNING *`,
+        [
+          String(pid),
+          cur.name,
+          JSON.stringify(cleanPayload),
+          JSON.stringify(beforeSnapshot),
+          reason,
+          user.id,
+          user.display_name || user.username,
+          user.role,
+        ]
+      );
+      broadcastSse('approvals-updated', { approvalId: apprRows[0].id, actionType: 'product_edit' });
+      return sendJson(req, res, 202, {
+        pendingApproval: true,
+        approval: formatApprovalRow(apprRows[0], false),
+        message: `Perubahan menu "${cur.name}" diajukan dan menunggu persetujuan Owner.`,
+      });
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const updatedProduct = await applyProductEditTx(client, pid, body, true);
       await client.query('COMMIT');
       broadcastSse('catalog-updated', { productId: pid });
-      const updatedProduct = {
-        ...rows[0],
-        recipe_count: recipeSummary.count,
-        ...(isOwner ? { recipe_hpp: recipeSummary.recipeHpp } : {}),
-      };
-      if (!isOwner) {
-        delete updatedProduct.hpp;
-        delete updatedProduct.hpp_mode;
-      }
       return sendJson(req, res, 200, { product: updatedProduct });
     } catch (err) {
       await client.query('ROLLBACK');
@@ -2030,10 +2253,59 @@ export async function handleRequest(req, res) {
   if (method === 'DELETE' && adminProdMatch) {
     if (!requireRole(user, ['manager', 'owner'], req, res)) return;
     const pid = Number(adminProdMatch[1]);
-    const { rowCount } = await pool.query('DELETE FROM product_catalog WHERE product_id = $1', [pid]);
-    if (rowCount === 0) return sendJson(req, res, 404, { error: 'Menu tidak ditemukan.' });
-    broadcastSse('catalog-updated', { productId: pid });
-    return sendJson(req, res, 200, { ok: true });
+
+    if (user.role !== 'owner') {
+      const { rows: existing } = await pool.query(
+        'SELECT product_id, name, category_slug, price FROM product_catalog WHERE product_id = $1',
+        [pid]
+      );
+      const cur = existing[0];
+      if (!cur) return sendJson(req, res, 404, { error: 'Menu tidak ditemukan.' });
+      const { rows: dup } = await pool.query(
+        "SELECT id FROM approval_requests WHERE action_type = 'product_delete' AND target_id = $1 AND status = 'pending'",
+        [String(pid)]
+      );
+      if (dup[0]) {
+        return sendJson(req, res, 409, { error: `Permintaan hapus menu "${cur.name}" sudah menunggu persetujuan Owner.` });
+      }
+      const { rows: apprRows } = await pool.query(
+        `INSERT INTO approval_requests (
+           action_type, target_id, target_label, outlet_slug, payload, before_snapshot, reason,
+           status, requested_by, requested_by_name, requested_by_role
+         )
+         VALUES ('product_delete', $1, $2, 'all', '{}'::jsonb, $3::jsonb, $4, 'pending', $5, $6, $7)
+         RETURNING *`,
+        [
+          String(pid),
+          cur.name,
+          JSON.stringify({ name: cur.name, categorySlug: cur.category_slug, price: cur.price }),
+          'Pengajuan hapus menu dari katalog',
+          user.id,
+          user.display_name || user.username,
+          user.role,
+        ]
+      );
+      broadcastSse('approvals-updated', { approvalId: apprRows[0].id, actionType: 'product_delete' });
+      return sendJson(req, res, 202, {
+        pendingApproval: true,
+        approval: formatApprovalRow(apprRows[0], false),
+        message: `Permintaan hapus menu "${cur.name}" dikirim ke Owner untuk disetujui.`,
+      });
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await applyProductDeleteTx(client, pid);
+      await client.query('COMMIT');
+      broadcastSse('catalog-updated', { productId: pid });
+      return sendJson(req, res, 200, { ok: true });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   if (method === 'POST' && pathname === '/api/admin/upload-image') {
@@ -2232,8 +2504,12 @@ export async function handleRequest(req, res) {
       }
     }
     const includeHpp = user.role === 'owner';
+    const { rows: pendingVoidRows } = await pool.query(
+      "SELECT target_id FROM approval_requests WHERE action_type = 'order_void' AND status = 'pending'"
+    );
     return sendJson(req, res, 200, {
       orders: oRows.map((o) => formatOrderRow(o, itemsByOrder.get(o.id) || [], includeHpp)),
+      pendingVoidOrderIds: pendingVoidRows.map((r) => r.target_id),
     });
   }
 
@@ -2324,7 +2600,229 @@ export async function handleRequest(req, res) {
     return sendJson(req, res, 200, { order: formatted });
   }
 
-  // Void or Refund Order (Owner/Manager directly, OR Kasir with Manager/Owner PIN)
+  // Split Open Bill by Selected Items -> creates paid child order & shrinks remaining Open Bill atomically
+  const orderSplitItemsMatch = pathname.match(/^\/api\/orders\/([^/]+)\/split-items$/);
+  if (method === 'POST' && orderSplitItemsMatch) {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    const orderId = decodeURIComponent(orderSplitItemsMatch[1]);
+    const body = await readBody(req);
+    const requestedItems = Array.isArray(body.items) ? body.items : [];
+    if (requestedItems.length === 0) {
+      return sendJson(req, res, 400, { error: 'Pilih minimal 1 item untuk dibayar pada Split Bill.' });
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: existing } = await client.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
+      const cur = existing[0];
+      if (!cur) throw Object.assign(new Error('Open Bill tidak ditemukan.'), { status: 404 });
+      if (
+        (user.outlet_slug === 'blok-m' || user.outlet_slug === 'subud') &&
+        (cur.outlet_slug || 'blok-m') !== user.outlet_slug
+      ) {
+        throw Object.assign(new Error('Akses ditolak: pesanan milik cabang lain.'), { status: 403 });
+      }
+      if (cur.status !== 'open_bill') {
+        throw Object.assign(new Error('Split per item hanya berlaku untuk transaksi Open Bill aktif.'), { status: 409 });
+      }
+      const { rows: curItems } = await client.query(
+        'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id ASC FOR UPDATE',
+        [orderId]
+      );
+      if (curItems.length === 0) {
+        throw Object.assign(new Error('Open Bill tidak memiliki item.'), { status: 400 });
+      }
+
+      // Map requested split qty per order_items.id (fallback to product_id if itemId omitted)
+      const splitQtyByItemId = new Map();
+      for (const reqItem of requestedItems) {
+        const qty = Math.max(0, Math.floor(Number(reqItem.qty) || 0));
+        if (qty <= 0) continue;
+        let matched = null;
+        if (reqItem.itemId) {
+          matched = curItems.find((ci) => ci.id === Number(reqItem.itemId));
+        }
+        if (!matched && reqItem.productId) {
+          matched = curItems.find(
+            (ci) => ci.product_id === Number(reqItem.productId) && (splitQtyByItemId.get(ci.id) || 0) < ci.qty
+          );
+        }
+        if (!matched) {
+          throw Object.assign(new Error('Salah satu item yang dipilih tidak ada di Open Bill.'), { status: 400 });
+        }
+        const nextQty = (splitQtyByItemId.get(matched.id) || 0) + qty;
+        if (nextQty > matched.qty) {
+          throw Object.assign(new Error(`Jumlah split untuk ${matched.product_name} melebihi sisa Open Bill.`), {
+            status: 400,
+          });
+        }
+        splitQtyByItemId.set(matched.id, nextQty);
+      }
+
+      if (splitQtyByItemId.size === 0) {
+        throw Object.assign(new Error('Pilih minimal 1 item untuk Split Bill.'), { status: 400 });
+      }
+
+      const selectedLines = [];
+      const remainingLines = [];
+      for (const ci of curItems) {
+        const take = splitQtyByItemId.get(ci.id) || 0;
+        const left = ci.qty - take;
+        if (take > 0) selectedLines.push({ ...ci, splitQty: take });
+        if (left > 0) remainingLines.push({ ...ci, remainQty: left });
+      }
+
+      const { rows: sRows } = await client.query(
+        "SELECT id FROM shifts WHERE outlet_slug = $1 AND status = 'open' ORDER BY opened_at DESC LIMIT 1",
+        [cur.outlet_slug || 'blok-m']
+      );
+      const activeShiftId = sRows[0]?.id || cur.shift_id || null;
+
+      // If cashier selected ALL remaining items, settle the existing Open Bill cleanly in place
+      if (remainingLines.length === 0) {
+        const { payMethod, payMeta, payLabel } = validateAndFormatPayment(
+          { ...(body.payment || {}), paid: true },
+          cur.total,
+          cur.source
+        );
+        const { rows: updated } = await client.query(
+          `UPDATE orders
+           SET status = 'completed',
+               payment_method = $1,
+               payment_label = $2,
+               payment_paid = TRUE,
+               payment_meta = $3::jsonb,
+               shift_id = COALESCE($4, shift_id),
+               updated_at = NOW()
+           WHERE id = $5
+           RETURNING *`,
+          [payMethod, payLabel, JSON.stringify(payMeta), activeShiftId, orderId]
+        );
+        await client.query('COMMIT');
+        const paidOrder = formatOrderRow(updated[0], curItems, user.role === 'owner');
+        broadcastSse('orders-updated', { orderId, settled: true });
+        return sendJson(req, res, 200, { paidOrder, remainingOrder: null, settledFull: true });
+      }
+
+      // Partial split: compute exact proportional discount & PB1 with zero rounding drift
+      const splitSubtotal = selectedLines.reduce((acc, l) => acc + l.unit_price * l.splitQty, 0);
+      const splitHpp = selectedLines.reduce((acc, l) => acc + l.unit_hpp * l.splitQty, 0);
+      const remainSubtotal = remainingLines.reduce((acc, l) => acc + l.unit_price * l.remainQty, 0);
+      const remainHpp = remainingLines.reduce((acc, l) => acc + l.unit_hpp * l.remainQty, 0);
+
+      const splitDiscount =
+        cur.discount > 0 && cur.subtotal > 0
+          ? Math.min(cur.discount, Math.round((cur.discount * splitSubtotal) / cur.subtotal))
+          : 0;
+      const remainDiscount = Math.max(0, cur.discount - splitDiscount);
+
+      const hasTax = cur.tax > 0;
+      const splitTax = hasTax ? Math.round(Math.max(0, splitSubtotal - splitDiscount) * 0.1) : 0;
+      const remainTax = hasTax ? Math.max(0, cur.tax - splitTax) : 0;
+
+      const splitTotal = Math.max(0, splitSubtotal - splitDiscount) + splitTax;
+      const remainTotal = Math.max(0, remainSubtotal - remainDiscount) + remainTax;
+
+      const { payMethod, payMeta, payLabel } = validateAndFormatPayment(
+        { ...(body.payment || {}), paid: true },
+        splitTotal,
+        cur.source
+      );
+      const childMeta = { ...payMeta, splitFromOrder: cur.order_number };
+      const childOrderNumber = await generateNextOrderNumberTx(client, new Date());
+      const childOrderId = crypto.randomUUID();
+      const childCustomer =
+        String(body.customerName || '').trim().slice(0, 60) ||
+        (cur.customer_name ? `${cur.customer_name} (Split)` : `Split ${cur.order_number}`);
+
+      const { rows: insertedChild } = await client.query(
+        `INSERT INTO orders (
+           id, order_number, outlet_slug, shift_id, source, table_number, order_type, customer_name, status,
+           subtotal, discount, tax, total, total_hpp,
+           payment_method, payment_label, payment_paid, payment_meta, cashier_user_id, created_at, updated_at
+         )
+         VALUES ($1,$2,$3,$4,'kasir',$5,$6,$7,'completed',$8,$9,$10,$11,$12,$13,$14,TRUE,$15::jsonb,$16,NOW(),NOW())
+         RETURNING *`,
+        [
+          childOrderId,
+          childOrderNumber,
+          cur.outlet_slug || 'blok-m',
+          activeShiftId,
+          cur.table_number || '',
+          cur.order_type || 'dine-in',
+          childCustomer,
+          splitSubtotal,
+          splitDiscount,
+          splitTax,
+          splitTotal,
+          splitHpp,
+          payMethod,
+          payLabel,
+          JSON.stringify(childMeta),
+          user.id,
+        ]
+      );
+
+      const insertedChildItems = [];
+      for (const l of selectedLines) {
+        const { rows: cItem } = await client.query(
+          `INSERT INTO order_items (order_id, product_id, product_name, qty, unit_price, unit_hpp, note, modifiers)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb)
+           RETURNING *`,
+          [
+            childOrderId,
+            l.product_id,
+            l.product_name,
+            l.splitQty,
+            l.unit_price,
+            l.unit_hpp,
+            l.note || '',
+            JSON.stringify(Array.isArray(l.modifiers) ? l.modifiers : []),
+          ]
+        );
+        insertedChildItems.push(cItem[0]);
+      }
+
+      // Shrink or delete split item rows on the parent Open Bill (stock was already deducted when Open Bill was created)
+      for (const ci of curItems) {
+        const take = splitQtyByItemId.get(ci.id) || 0;
+        if (take <= 0) continue;
+        const left = ci.qty - take;
+        if (left <= 0) {
+          await client.query('DELETE FROM order_items WHERE id = $1', [ci.id]);
+        } else {
+          await client.query('UPDATE order_items SET qty = $1 WHERE id = $2', [left, ci.id]);
+        }
+      }
+
+      const { rows: updatedParent } = await client.query(
+        `UPDATE orders
+         SET subtotal = $1, discount = $2, tax = $3, total = $4, total_hpp = $5, updated_at = NOW()
+         WHERE id = $6
+         RETURNING *`,
+        [remainSubtotal, remainDiscount, remainTax, remainTotal, remainHpp, orderId]
+      );
+      const { rows: updatedParentItems } = await client.query(
+        'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id ASC',
+        [orderId]
+      );
+
+      await client.query('COMMIT');
+      const includeHpp = user.role === 'owner';
+      const paidOrder = formatOrderRow(insertedChild[0], insertedChildItems, includeHpp);
+      const remainingOrder = formatOrderRow(updatedParent[0], updatedParentItems, includeHpp);
+      broadcastSse('orders-updated', { orderId, splitChildId: childOrderId });
+      return sendJson(req, res, 201, { paidOrder, remainingOrder, settledFull: false });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  // Void or Refund Order (Owner directly; Kasir/Manager require Owner approval OR Owner-only PIN)
   const orderVoidMatch = pathname.match(/^\/api\/orders\/([^/]+)\/void$/);
   if (method === 'POST' && orderVoidMatch) {
     if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
@@ -2336,53 +2834,131 @@ export async function handleRequest(req, res) {
       return sendJson(req, res, 400, { error: 'Alasan void / refund wajib diisi.' });
     }
 
+    const { rows: targetRows } = await pool.query('SELECT * FROM orders WHERE id = $1', [orderId]);
+    const curOrder = targetRows[0];
+    if (!curOrder) return sendJson(req, res, 404, { error: 'Pesanan tidak ditemukan.' });
+    if (!requireBranchMatch(user, curOrder.outlet_slug || 'blok-m', req, res)) return;
+    if (['voided', 'refunded'].includes(curOrder.status)) {
+      return sendJson(req, res, 409, { error: 'Transaksi ini sudah dibatalkan sebelumnya.' });
+    }
+
     let approverId = user.id;
-    if (user.role === 'kasir') {
-      const managerPin = String(body.managerPin || '').trim();
-      if (!managerPin) {
-        return sendJson(req, res, 403, { error: 'PIN Owner atau Kepala Cafe diperlukan untuk void/refund.' });
+    let approvedViaOwnerPin = null;
+
+    if (user.role !== 'owner') {
+      const ownerPin = String(body.ownerPin || body.managerPin || '').trim();
+      if (!ownerPin) {
+        // Remote Owner approval flow: queue request for Owner in Admin Studio
+        const { rows: dup } = await pool.query(
+          "SELECT id FROM approval_requests WHERE action_type = 'order_void' AND target_id = $1 AND status = 'pending'",
+          [orderId]
+        );
+        if (dup[0]) {
+          return sendJson(req, res, 409, {
+            error: `Permintaan Void/Refund untuk ${curOrder.order_number} sudah menunggu persetujuan Owner.`,
+          });
+        }
+        const { rows: itemRows } = await pool.query(
+          'SELECT product_name, qty, unit_price FROM order_items WHERE order_id = $1 ORDER BY id ASC',
+          [orderId]
+        );
+        const { rows: apprRows } = await pool.query(
+          `INSERT INTO approval_requests (
+             action_type, target_id, target_label, outlet_slug, payload, before_snapshot, reason,
+             status, requested_by, requested_by_name, requested_by_role
+           )
+           VALUES ('order_void', $1, $2, $3, $4::jsonb, $5::jsonb, $6, 'pending', $7, $8, $9)
+           RETURNING *`,
+          [
+            orderId,
+            curOrder.order_number,
+            curOrder.outlet_slug || 'blok-m',
+            JSON.stringify({ type: nextStatus, reason }),
+            JSON.stringify({
+              orderNumber: curOrder.order_number,
+              outletSlug: curOrder.outlet_slug || 'blok-m',
+              customerName: curOrder.customer_name || '',
+              tableNumber: curOrder.table_number || '',
+              total: curOrder.total,
+              paymentLabel: curOrder.payment_label,
+              status: curOrder.status,
+              items: itemRows.map((it) => ({
+                name: it.product_name,
+                qty: it.qty,
+                price: it.unit_price,
+              })),
+            }),
+            reason,
+            user.id,
+            user.display_name || user.username,
+            user.role,
+          ]
+        );
+        broadcastSse('approvals-updated', { approvalId: apprRows[0].id, actionType: 'order_void', orderId });
+        return sendJson(req, res, 202, {
+          pendingApproval: true,
+          approval: formatApprovalRow(apprRows[0], false),
+          message: `Permintaan ${nextStatus === 'refunded' ? 'Refund' : 'Void'} ${curOrder.order_number} dikirim ke Owner untuk disetujui.`,
+        });
       }
-      const { rows: managers } = await pool.query(
-        "SELECT id, pin_hash FROM users WHERE role IN ('manager', 'owner') AND active = TRUE"
+
+      // Direct on-the-spot PIN authorization: STRICTLY Owner PIN only (Manager PIN rejected)
+      const { rows: owners } = await pool.query(
+        "SELECT id, display_name, username, pin_hash FROM users WHERE role = 'owner' AND active = TRUE"
       );
-      const matched = managers.find((m) => verifyPin(managerPin, m.pin_hash));
-      if (!matched) {
-        return sendJson(req, res, 403, { error: 'PIN otorisasi Owner / Kepala Cafe salah.' });
+      const matchedOwner = owners.find((o) => verifyPin(ownerPin, o.pin_hash));
+      if (!matchedOwner) {
+        return sendJson(req, res, 403, {
+          error: 'PIN Owner salah. Void/Refund hanya dapat disetujui oleh Owner (atau ajukan persetujuan tanpa PIN).',
+        });
       }
-      approverId = matched.id;
+      approverId = matchedOwner.id;
+      approvedViaOwnerPin = matchedOwner;
     }
 
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const { rows: existing } = await client.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
-      const cur = existing[0];
-      if (!cur) throw Object.assign(new Error('Pesanan tidak ditemukan.'), { status: 404 });
-      if (
-        (user.outlet_slug === 'blok-m' || user.outlet_slug === 'subud') &&
-        (cur.outlet_slug || 'blok-m') !== user.outlet_slug
-      ) {
-        throw Object.assign(new Error('Akses ditolak: pesanan milik cabang lain.'), { status: 403 });
-      }
-      if (['voided', 'refunded'].includes(cur.status)) {
-        throw Object.assign(new Error('Transaksi ini sudah dibatalkan sebelumnya.'), { status: 409 });
-      }
+      await applyOrderVoidTx(client, orderId, { nextStatus, reason, approverId });
+      // Auto-resolve any pending void request for this order & record audit trail when authorized by Owner PIN
       await client.query(
-        `UPDATE orders
-         SET status = $1, payment_paid = FALSE, void_reason = $2, voided_by = $3, voided_at = NOW(), updated_at = NOW()
-         WHERE id = $4`,
-        [nextStatus, reason, approverId, orderId]
+        `UPDATE approval_requests
+         SET status = 'approved', reviewed_by = $1, reviewed_by_name = $2,
+             review_note = COALESCE(NULLIF(review_note, ''), $3), reviewed_at = NOW()
+         WHERE action_type = 'order_void' AND target_id = $4 AND status = 'pending'`,
+        [
+          approverId,
+          approvedViaOwnerPin?.display_name || user.display_name || 'Owner',
+          approvedViaOwnerPin ? 'Disetujui langsung via PIN Owner di kasir' : 'Dieksekusi langsung oleh Owner',
+          orderId,
+        ]
       );
-      // Restore limited portion stock if applicable
-      const { rows: items } = await client.query('SELECT product_id, qty FROM order_items WHERE order_id = $1', [orderId]);
-      for (const it of items) {
+      if (approvedViaOwnerPin) {
         await client.query(
-          'UPDATE product_catalog SET stock_qty = stock_qty + $1, is_available = TRUE, updated_at = NOW() WHERE product_id = $2 AND stock_qty IS NOT NULL',
-          [it.qty, it.product_id]
+          `INSERT INTO approval_requests (
+             action_type, target_id, target_label, outlet_slug, payload, before_snapshot, reason,
+             status, requested_by, requested_by_name, requested_by_role,
+             reviewed_by, reviewed_by_name, review_note, reviewed_at
+           )
+           VALUES ('order_void', $1, $2, $3, $4::jsonb, $5::jsonb, $6, 'approved', $7, $8, $9, $10, $11, 'Disetujui langsung via PIN Owner di kasir', NOW())`,
+          [
+            orderId,
+            curOrder.order_number,
+            curOrder.outlet_slug || 'blok-m',
+            JSON.stringify({ type: nextStatus, reason }),
+            JSON.stringify({ orderNumber: curOrder.order_number, total: curOrder.total, paymentLabel: curOrder.payment_label }),
+            reason,
+            user.id,
+            user.display_name || user.username,
+            user.role,
+            approvedViaOwnerPin.id,
+            approvedViaOwnerPin.display_name || approvedViaOwnerPin.username,
+          ]
         );
       }
       await client.query('COMMIT');
       broadcastSse('orders-updated', { orderId, status: nextStatus });
+      broadcastSse('approvals-updated', { orderId });
       return sendJson(req, res, 200, { ok: true, status: nextStatus });
     } catch (err) {
       await client.query('ROLLBACK');
@@ -2655,45 +3231,51 @@ export async function handleRequest(req, res) {
     const id = Number(ingUpdateMatch[1]);
     const body = await readBody(req);
 
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      const { rows: existing } = await client.query('SELECT * FROM ingredients WHERE id = $1 FOR UPDATE', [id]);
+    if (!isOwner) {
+      const { rows: existing } = await pool.query('SELECT * FROM ingredients WHERE id = $1', [id]);
       const cur = existing[0];
-      if (!cur) {
-        await client.query('ROLLBACK');
-        return sendJson(req, res, 404, { error: 'Bahan baku tidak ditemukan.' });
-      }
+      if (!cur) return sendJson(req, res, 404, { error: 'Bahan baku tidak ditemukan.' });
       const name = body.name !== undefined ? String(body.name).trim().slice(0, 60) : cur.name;
       const category = body.category !== undefined ? String(body.category).trim().slice(0, 30) : cur.category;
       const unit = body.unit !== undefined ? String(body.unit).trim().slice(0, 16) : cur.unit;
       const minStock = body.minStock !== undefined ? Math.max(0, Number(body.minStock) || 0) : Number(cur.min_stock);
-      const unitCost =
-        isOwner && body.unitCost !== undefined
-          ? Math.max(0, Math.round(Number(body.unitCost) || 0))
-          : Number(cur.unit_cost || 0);
       if (!name || !unit) {
-        await client.query('ROLLBACK');
         return sendJson(req, res, 400, { error: 'Nama bahan dan satuan wajib diisi.' });
       }
-      const { rows } = await client.query(
-        `UPDATE ingredients
-         SET name = $1, category = $2, unit = $3, min_stock = $4, unit_cost = $5, updated_at = NOW()
-         WHERE id = $6
+      const { rows: apprRows } = await pool.query(
+        `INSERT INTO approval_requests (
+           action_type, target_id, target_label, outlet_slug, payload, before_snapshot, reason,
+           status, requested_by, requested_by_name, requested_by_role
+         )
+         VALUES ('ingredient_edit', $1, $2, 'all', $3::jsonb, $4::jsonb, $5, 'pending', $6, $7, $8)
          RETURNING *`,
-        [name, category, unit, minStock, unitCost, id]
+        [
+          String(id),
+          cur.name,
+          JSON.stringify({ name, category, unit, minStock }),
+          JSON.stringify({ name: cur.name, category: cur.category, unit: cur.unit, minStock: Number(cur.min_stock) }),
+          String(body.approvalReason || 'Pengajuan perubahan detail bahan baku').trim().slice(0, 180),
+          user.id,
+          user.display_name || user.username,
+          user.role,
+        ]
       );
-      let updatedProductsCount = 0;
-      if (isOwner && unitCost !== Number(cur.unit_cost || 0)) {
-        updatedProductsCount = await recalcRecipeHppForIngredientTx(client, id);
-      }
+      broadcastSse('approvals-updated', { approvalId: apprRows[0].id, actionType: 'ingredient_edit' });
+      return sendJson(req, res, 202, {
+        pendingApproval: true,
+        approval: formatApprovalRow(apprRows[0], false),
+        message: `Perubahan bahan baku "${cur.name}" diajukan dan menunggu persetujuan Owner.`,
+      });
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await applyIngredientEditTx(client, id, body, true);
       await client.query('COMMIT');
       broadcastSse('stock-updated');
-      if (updatedProductsCount > 0) broadcastSse('catalog-updated');
-      return sendJson(req, res, 200, {
-        ingredient: sanitizeIngredientRow(rows[0], isOwner),
-        updatedProductsCount,
-      });
+      if (result.updatedProductsCount > 0) broadcastSse('catalog-updated');
+      return sendJson(req, res, 200, result);
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
@@ -2705,50 +3287,168 @@ export async function handleRequest(req, res) {
   if (method === 'DELETE' && ingUpdateMatch) {
     if (!requireRole(user, ['manager', 'owner'], req, res)) return;
     const id = Number(ingUpdateMatch[1]);
+
+    if (user.role !== 'owner') {
+      const { rows: found } = await pool.query(
+        `SELECT i.id, i.name, i.category, i.unit, i.stock_qty,
+                (SELECT COUNT(*)::int FROM product_recipes WHERE ingredient_id = i.id) AS usage_count
+         FROM ingredients i WHERE i.id = $1`,
+        [id]
+      );
+      const cur = found[0];
+      if (!cur) return sendJson(req, res, 404, { error: 'Bahan baku tidak ditemukan.' });
+      const { rows: dup } = await pool.query(
+        "SELECT id FROM approval_requests WHERE action_type = 'ingredient_delete' AND target_id = $1 AND status = 'pending'",
+        [String(id)]
+      );
+      if (dup[0]) {
+        return sendJson(req, res, 409, {
+          error: `Permintaan hapus bahan "${cur.name}" sudah menunggu persetujuan Owner.`,
+        });
+      }
+      const { rows: apprRows } = await pool.query(
+        `INSERT INTO approval_requests (
+           action_type, target_id, target_label, outlet_slug, payload, before_snapshot, reason,
+           status, requested_by, requested_by_name, requested_by_role
+         )
+         VALUES ('ingredient_delete', $1, $2, 'all', '{}'::jsonb, $3::jsonb, $4, 'pending', $5, $6, $7)
+         RETURNING *`,
+        [
+          String(id),
+          cur.name,
+          JSON.stringify({
+            name: cur.name,
+            category: cur.category,
+            unit: cur.unit,
+            stockQty: Number(cur.stock_qty),
+            recipeUsageCount: cur.usage_count || 0,
+          }),
+          'Pengajuan hapus bahan baku dari inventori',
+          user.id,
+          user.display_name || user.username,
+          user.role,
+        ]
+      );
+      broadcastSse('approvals-updated', { approvalId: apprRows[0].id, actionType: 'ingredient_delete' });
+      return sendJson(req, res, 202, {
+        pendingApproval: true,
+        approval: formatApprovalRow(apprRows[0], false),
+        message: `Permintaan hapus bahan "${cur.name}" dikirim ke Owner untuk disetujui.`,
+      });
+    }
+
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const { rows: found } = await client.query('SELECT id, name FROM ingredients WHERE id = $1 FOR UPDATE', [id]);
-      if (!found[0]) {
-        await client.query('ROLLBACK');
-        return sendJson(req, res, 404, { error: 'Bahan baku tidak ditemukan.' });
-      }
-      const { rows: linked } = await client.query(
-        'SELECT product_id FROM product_recipes WHERE ingredient_id = $1',
-        [id]
-      );
-      const affectedProductIds = linked.map((r) => r.product_id);
-
-      await client.query('DELETE FROM ingredients WHERE id = $1', [id]);
-
-      // Recalculate Auto-HPP for affected recipe products; if no ingredients remain, preserve HPP & switch to manual
-      if (affectedProductIds.length > 0) {
-        await client.query(
-          `UPDATE product_catalog p
-           SET hpp = COALESCE(sub.calc_hpp, p.hpp),
-               hpp_mode = CASE WHEN sub.cnt IS NULL OR sub.cnt = 0 THEN 'manual' ELSE p.hpp_mode END,
-               updated_at = NOW()
-           FROM (
-             SELECT pid,
-                    COUNT(r.id)::int AS cnt,
-                    CASE WHEN COUNT(r.id) > 0 THEN ROUND(SUM(r.qty * i.unit_cost))::int ELSE NULL END AS calc_hpp
-             FROM unnest($1::int[]) AS pid
-             LEFT JOIN product_recipes r ON r.product_id = pid
-             LEFT JOIN ingredients i ON i.id = r.ingredient_id
-             GROUP BY pid
-           ) sub
-           WHERE p.product_id = sub.pid AND p.hpp_mode = 'recipe'`,
-          [affectedProductIds]
-        );
-      }
-
+      const result = await applyIngredientDeleteTx(client, id);
       await client.query('COMMIT');
       broadcastSse('stock-updated');
-      if (affectedProductIds.length > 0) broadcastSse('catalog-updated');
+      if (result.affectedRecipesCount > 0) broadcastSse('catalog-updated');
+      return sendJson(req, res, 200, result);
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  // --- OWNER APPROVAL QUEUE (Edit/Hapus Menu & Bahan, Void/Refund Transaksi) ---
+  if (method === 'GET' && pathname === '/api/approvals') {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    const isOwner = user.role === 'owner';
+    const statusParam = String(searchParams.get('status') || 'all').toLowerCase();
+    const validStatus = ['pending', 'approved', 'rejected'].includes(statusParam) ? statusParam : null;
+    const conditions = [];
+    const params = [];
+    if (!isOwner) {
+      params.push(user.id);
+      conditions.push(`requested_by = $${params.length}`);
+    }
+    if (validStatus) {
+      params.push(validStatus);
+      conditions.push(`status = $${params.length}`);
+    }
+    const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const [{ rows }, { rows: cntRows }] = await Promise.all([
+      pool.query(
+        `SELECT * FROM approval_requests ${whereSql} ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT 120`,
+        params
+      ),
+      isOwner
+        ? pool.query("SELECT COUNT(*)::int AS cnt FROM approval_requests WHERE status = 'pending'")
+        : pool.query(
+            "SELECT COUNT(*)::int AS cnt FROM approval_requests WHERE status = 'pending' AND requested_by = $1",
+            [user.id]
+          ),
+    ]);
+    return sendJson(req, res, 200, {
+      approvals: rows.map((r) => formatApprovalRow(r, isOwner)),
+      pendingCount: cntRows[0]?.cnt || 0,
+    });
+  }
+
+  const approvalApproveMatch = pathname.match(/^\/api\/approvals\/(\d+)\/approve$/);
+  if (method === 'POST' && approvalApproveMatch) {
+    if (!requireRole(user, ['owner'], req, res)) return;
+    const id = Number(approvalApproveMatch[1]);
+    const body = await readBody(req);
+    const reviewNote = String(body.note || '').trim().slice(0, 180);
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: found } = await client.query(
+        'SELECT * FROM approval_requests WHERE id = $1 FOR UPDATE',
+        [id]
+      );
+      const reqRow = found[0];
+      if (!reqRow) throw Object.assign(new Error('Permintaan persetujuan tidak ditemukan.'), { status: 404 });
+      if (reqRow.status !== 'pending') {
+        throw Object.assign(new Error('Permintaan ini sudah diproses sebelumnya.'), { status: 409 });
+      }
+
+      let execResult = null;
+      const payload = reqRow.payload && typeof reqRow.payload === 'object' ? reqRow.payload : {};
+      if (reqRow.action_type === 'product_edit') {
+        execResult = await applyProductEditTx(client, Number(reqRow.target_id), payload, false);
+      } else if (reqRow.action_type === 'product_delete') {
+        execResult = await applyProductDeleteTx(client, Number(reqRow.target_id));
+      } else if (reqRow.action_type === 'ingredient_edit') {
+        execResult = await applyIngredientEditTx(client, Number(reqRow.target_id), payload, false);
+      } else if (reqRow.action_type === 'ingredient_delete') {
+        execResult = await applyIngredientDeleteTx(client, Number(reqRow.target_id));
+      } else if (reqRow.action_type === 'order_void') {
+        execResult = await applyOrderVoidTx(client, reqRow.target_id, {
+          nextStatus: payload.type === 'refunded' ? 'refunded' : 'voided',
+          reason: payload.reason || reqRow.reason || 'Disetujui Owner',
+          approverId: user.id,
+        });
+      }
+
+      const { rows: updated } = await client.query(
+        `UPDATE approval_requests
+         SET status = 'approved', reviewed_by = $1, reviewed_by_name = $2, review_note = $3, reviewed_at = NOW()
+         WHERE id = $4
+         RETURNING *`,
+        [user.id, user.display_name || user.username, reviewNote, id]
+      );
+      await client.query('COMMIT');
+
+      broadcastSse('approvals-updated', { approvalId: id, status: 'approved' });
+      if (reqRow.action_type === 'product_edit' || reqRow.action_type === 'product_delete') {
+        broadcastSse('catalog-updated', { productId: Number(reqRow.target_id) });
+      } else if (reqRow.action_type === 'ingredient_edit' || reqRow.action_type === 'ingredient_delete') {
+        broadcastSse('stock-updated');
+        broadcastSse('catalog-updated');
+      } else if (reqRow.action_type === 'order_void') {
+        broadcastSse('orders-updated', { orderId: reqRow.target_id, status: execResult?.status });
+      }
+
       return sendJson(req, res, 200, {
         ok: true,
-        name: found[0].name,
-        affectedRecipesCount: affectedProductIds.length,
+        approval: formatApprovalRow(updated[0], true),
+        result: execResult,
       });
     } catch (err) {
       await client.query('ROLLBACK');
@@ -2756,6 +3456,27 @@ export async function handleRequest(req, res) {
     } finally {
       client.release();
     }
+  }
+
+  const approvalRejectMatch = pathname.match(/^\/api\/approvals\/(\d+)\/reject$/);
+  if (method === 'POST' && approvalRejectMatch) {
+    if (!requireRole(user, ['owner'], req, res)) return;
+    const id = Number(approvalRejectMatch[1]);
+    const body = await readBody(req);
+    const reviewNote = String(body.note || '').trim().slice(0, 180) || 'Ditolak oleh Owner';
+
+    const { rows } = await pool.query(
+      `UPDATE approval_requests
+       SET status = 'rejected', reviewed_by = $1, reviewed_by_name = $2, review_note = $3, reviewed_at = NOW()
+       WHERE id = $4 AND status = 'pending'
+       RETURNING *`,
+      [user.id, user.display_name || user.username, reviewNote, id]
+    );
+    if (!rows[0]) {
+      return sendJson(req, res, 404, { error: 'Permintaan tidak ditemukan atau sudah diproses.' });
+    }
+    broadcastSse('approvals-updated', { approvalId: id, status: 'rejected' });
+    return sendJson(req, res, 200, { ok: true, approval: formatApprovalRow(rows[0], true) });
   }
 
   const ingAdjustMatch = pathname.match(/^\/api\/ingredients\/(\d+)\/adjust$/);

@@ -277,7 +277,7 @@ function ReceiptView({ order, cashierName = '' }) {
           order.payment.splits.map((s, idx) => (
             <div key={`${s.method}-${idx}`} className="cw-pos-receipt__split-leg">
               <dt>
-                •{' '}
+                • {s.label ? `${s.label} (` : ''}
                 {s.method === 'cash'
                   ? 'Tunai'
                   : s.method === 'qris'
@@ -285,6 +285,7 @@ function ReceiptView({ order, cashierName = '' }) {
                     : s.method === 'edc_bca'
                       ? 'EDC BCA'
                       : s.method}
+                {s.label ? ')' : ''}
               </dt>
               <dd>{formatIDR(s.amount)}</dd>
             </div>
@@ -379,6 +380,14 @@ export function KasirPage() {
   const [modNote, setModNote] = useState('');
   const [settlingOrder, setSettlingOrder] = useState(null);
   const [voidTargetOrder, setVoidTargetOrder] = useState(null);
+  const [pendingVoidOrderIds, setPendingVoidOrderIds] = useState([]);
+  const [splitMode, setSplitMode] = useState('items'); // 'items' | 'equal' | 'amount'
+  const [splitItemQty, setSplitItemQty] = useState({});
+  const [splitItemMethod, setSplitItemMethod] = useState('qris');
+  const [splitItemCash, setSplitItemCash] = useState('');
+  const [splitItemName, setSplitItemName] = useState('');
+  const [splitEqualCount, setSplitEqualCount] = useState(2);
+  const [splitEqualMethods, setSplitEqualMethods] = useState(['cash', 'qris', 'qris', 'qris', 'qris', 'qris']);
   const [splitMethod1, setSplitMethod1] = useState('cash');
   const [splitMethod2, setSplitMethod2] = useState('qris');
   const [splitAmount1, setSplitAmount1] = useState('');
@@ -513,6 +522,9 @@ export function KasirPage() {
           : siteFeatures;
       setCatalogById(nextCatalog);
       setOrders(ordersRes.orders || []);
+      setPendingVoidOrderIds(
+        Array.isArray(ordersRes.pendingVoidOrderIds) ? ordersRes.pendingVoidOrderIds : []
+      );
       setCurrentShift(shiftRes.shift || null);
       if (Array.isArray(tablesRes.tables)) {
         setTables(tablesRes.tables);
@@ -1013,22 +1025,31 @@ export function KasirPage() {
     return false;
   };
 
-  const openCheckout = (openBillOrder = null) => {
+  const openCheckout = (openBillOrder = null, initialTab = 'qris') => {
     const targetOrder = openBillOrder && openBillOrder.id ? openBillOrder : null;
     if (!targetOrder && liveCart.length === 0) return;
     if (!targetOrder && !ensureOrderIdentity()) return;
     const amountToPay = targetOrder ? targetOrder.total : totals.total;
+    const sourceItems = targetOrder ? targetOrder.items || [] : liveCart;
+    const totalQtyCount = sourceItems.reduce((acc, it) => acc + (Number(it.qty) || 0), 0);
     clearEdcTimers();
     setSettlingOrder(targetOrder);
     setCheckoutError('');
     setPendingOrderNumber(targetOrder ? targetOrder.orderNumber : generateOrderNumber(orders));
-    setPayTab('qris');
+    setPayTab(initialTab);
     setQrisCountdown(300);
     setEdcStep('idle');
     setManualApproval('');
     setManualTrace('');
     setManualError('');
     setCashInput(String(amountToPay));
+    setSplitMode(totalQtyCount > 1 ? 'items' : 'equal');
+    setSplitItemQty({});
+    setSplitItemMethod('qris');
+    setSplitItemCash('');
+    setSplitItemName('');
+    setSplitEqualCount(2);
+    setSplitEqualMethods(['cash', 'qris', 'qris', 'qris', 'qris', 'qris']);
     setSplitMethod1('cash');
     setSplitMethod2('qris');
     setSplitAmount1(String(Math.floor(amountToPay / 2 / 1000) * 1000 || Math.floor(amountToPay / 2)));
@@ -1262,6 +1283,115 @@ export function KasirPage() {
   const splitVal1 = Number(splitAmount1.replace(/\D/g, '')) || 0;
   const splitVal2 = Math.max(0, checkoutTotal - splitVal1);
 
+  const splitSourceItems = useMemo(() => {
+    if (settlingOrder) {
+      return (settlingOrder.items || []).map((it, idx) => ({
+        key: String(it.itemId || `${it.id}-${idx}`),
+        itemId: it.itemId || null,
+        id: it.id,
+        name: it.name,
+        price: Number(it.price) || 0,
+        qty: Number(it.qty) || 0,
+        note: it.note || '',
+        modifiers: Array.isArray(it.modifiers) ? it.modifiers : [],
+      }));
+    }
+    return liveCart.map((it) => ({
+      key: it.lineKey,
+      lineKey: it.lineKey,
+      itemId: null,
+      id: it.id,
+      name: it.name,
+      price: Number(it.price) || 0,
+      qty: Number(it.qty) || 0,
+      note: it.note || '',
+      modifiers: Array.isArray(it.modifiers) ? it.modifiers : [],
+    }));
+  }, [settlingOrder, liveCart]);
+
+  const splitItemsCalc = useMemo(() => {
+    const baseSubtotal = settlingOrder ? Number(settlingOrder.subtotal) || 0 : totals.subtotal;
+    const baseDiscount = settlingOrder ? Number(settlingOrder.discount) || 0 : totals.discount;
+    const baseTax = settlingOrder ? Number(settlingOrder.tax) || 0 : totals.tax;
+    const hasTax = settlingOrder ? baseTax > 0 : taxEnabled;
+
+    let selectedSubtotal = 0;
+    let selectedQtyCount = 0;
+    let totalQtyCount = 0;
+    const selectedLines = [];
+    for (const it of splitSourceItems) {
+      totalQtyCount += it.qty;
+      const take = Math.min(it.qty, Math.max(0, Number(splitItemQty[it.key]) || 0));
+      if (take > 0) {
+        selectedQtyCount += take;
+        selectedSubtotal += it.price * take;
+        selectedLines.push({ ...it, splitQty: take });
+      }
+    }
+    const isAllSelected = totalQtyCount > 0 && selectedQtyCount === totalQtyCount;
+    const splitDiscount = isAllSelected
+      ? baseDiscount
+      : baseDiscount > 0 && baseSubtotal > 0
+        ? Math.min(baseDiscount, Math.round((baseDiscount * selectedSubtotal) / baseSubtotal))
+        : 0;
+    const splitTax = isAllSelected
+      ? baseTax
+      : hasTax
+        ? Math.round(Math.max(0, selectedSubtotal - splitDiscount) * 0.1)
+        : 0;
+    const splitTotal = isAllSelected
+      ? checkoutTotal
+      : Math.max(0, selectedSubtotal - splitDiscount) + splitTax;
+    const remainingTotal = Math.max(0, checkoutTotal - splitTotal);
+
+    return {
+      selectedLines,
+      selectedQtyCount,
+      totalQtyCount,
+      isAllSelected,
+      subtotal: selectedSubtotal,
+      discount: splitDiscount,
+      tax: splitTax,
+      total: splitTotal,
+      remainingTotal,
+    };
+  }, [settlingOrder, totals, taxEnabled, splitSourceItems, splitItemQty, checkoutTotal]);
+
+  const splitItemQrisInfo = useMemo(() => {
+    if (splitItemsCalc.total <= 0) {
+      return { payload: '', isLive: false, merchantName: 'SEMAMPIRE COFFEE', acquirer: 'Simulasi' };
+    }
+    return buildQrisPayload({
+      staticQris: resolveBranchQrisStatic(siteFeatures, effectiveOutlet),
+      orderNumber: `${pendingOrderNumber || 'SPLIT'}-S`,
+      amount: splitItemsCalc.total,
+    });
+  }, [splitItemsCalc.total, siteFeatures, effectiveOutlet, pendingOrderNumber]);
+
+  const splitEqualLegs = useMemo(() => {
+    const n = Math.min(6, Math.max(2, Number(splitEqualCount) || 2));
+    const base = Math.floor(checkoutTotal / n);
+    const legs = [];
+    for (let i = 0; i < n; i += 1) {
+      const amount = i === n - 1 ? Math.max(0, checkoutTotal - base * (n - 1)) : base;
+      legs.push({
+        index: i,
+        label: `Orang #${i + 1}`,
+        amount,
+        method: splitEqualMethods[i] || (i === 0 ? 'cash' : 'qris'),
+      });
+    }
+    return legs;
+  }, [splitEqualCount, checkoutTotal, splitEqualMethods]);
+
+  const adjustSplitItemQty = (key, maxQty, delta) => {
+    setSplitItemQty((prev) => {
+      const cur = Number(prev[key]) || 0;
+      const next = Math.min(maxQty, Math.max(0, cur + delta));
+      return { ...prev, [key]: next };
+    });
+  };
+
   const handleConfirmSplit = (e) => {
     e.preventDefault();
     if (splitVal1 <= 0 || splitVal2 <= 0) return;
@@ -1273,6 +1403,123 @@ export function KasirPage() {
       ],
       simulated: false,
     });
+  };
+
+  const handleConfirmSplitEqual = (e) => {
+    e.preventDefault();
+    if (checkoutTotal <= 0 || splitEqualLegs.length < 2) return;
+    const validLegs = splitEqualLegs.filter((l) => l.amount > 0);
+    if (validLegs.length < 2) return;
+    finalizeOrder({
+      method: 'split',
+      label: `Split ${validLegs.length} Orang`,
+      splits: validLegs.map(({ method, amount, label }) => ({ method, amount, label })),
+      simulated: false,
+    });
+  };
+
+  const handleConfirmSplitItems = async (e) => {
+    e.preventDefault();
+    if (submittingOrder || splitItemsCalc.selectedLines.length === 0 || splitItemsCalc.total <= 0) return;
+    const cashVal = Number(splitItemCash.replace(/\D/g, '')) || splitItemsCalc.total;
+    if (splitItemMethod === 'cash' && cashVal < splitItemsCalc.total) {
+      setCheckoutError('Uang tunai diterima kurang dari total nota split ini.');
+      return;
+    }
+
+    const paymentObj =
+      splitItemMethod === 'cash'
+        ? {
+            method: 'cash',
+            label: 'Tunai (Split Item)',
+            cashReceived: cashVal,
+            change: cashVal - splitItemsCalc.total,
+          }
+        : splitItemMethod === 'edc_bca'
+          ? {
+              method: 'edc_bca',
+              label: 'EDC BCA (Split Item)',
+              channelLabel: 'EDC BCA',
+            }
+          : {
+              method: 'qris',
+              label: splitItemQrisInfo.isLive ? `QRIS ${splitItemQrisInfo.acquirer} (Split)` : 'QRIS Dinamis (Split)',
+              refId: `QRS${Date.now().toString().slice(-7)}`,
+              simulated: !splitItemQrisInfo.isLive,
+            };
+
+    setSubmittingOrder(true);
+    setCheckoutError('');
+    try {
+      if (settlingOrder) {
+        const res = await posApi.splitOpenBillItems(settlingOrder.id, {
+          items: splitItemsCalc.selectedLines.map((l) => ({
+            itemId: l.itemId,
+            productId: l.id,
+            qty: l.splitQty,
+          })),
+          customerName: splitItemName.trim(),
+          payment: paymentObj,
+        });
+        setCheckoutOpen(false);
+        setSettlingOrder(null);
+        setReceiptOrder(res.paidOrder);
+        toast.success(
+          res.settledFull ? 'Open Bill Lunas Seluruhnya' : `Split Bill ${res.paidOrder.orderNumber} Lunas`,
+          res.remainingOrder
+            ? `Sisa tagihan Open Bill: ${formatIDR(res.remainingOrder.total)}`
+            : 'Seluruh item Open Bill telah dibayar.'
+        );
+        await loadWorkspaceData();
+      } else if (splitItemsCalc.isAllSelected) {
+        setSubmittingOrder(false);
+        await finalizeOrder(paymentObj);
+        return;
+      } else {
+        const splitCust =
+          splitItemName.trim() ||
+          (resolvedCustomerName ? `${resolvedCustomerName} (Split)` : `Meja ${resolvedTableNumber} (Split)`);
+        const { order } = await posApi.createOrder({
+          outletSlug: effectiveOutlet,
+          tableNumber: resolvedTableNumber,
+          orderType,
+          customerName: splitCust,
+          items: splitItemsCalc.selectedLines.map(({ id, splitQty, note, modifiers }) => ({
+            id,
+            qty: splitQty,
+            note,
+            modifiers,
+          })),
+          discount: splitItemsCalc.discount,
+          taxEnabled,
+          payment: paymentObj,
+        });
+
+        setCart((prev) =>
+          prev
+            .map((ci) => {
+              const taken = Math.max(0, Number(splitItemQty[ci.lineKey]) || 0);
+              return taken > 0 ? { ...ci, qty: ci.qty - taken } : ci;
+            })
+            .filter((ci) => ci.qty > 0)
+        );
+        if (splitItemsCalc.discount > 0 && totals.discount > 0) {
+          const nextDisc = Math.max(0, totals.discount - splitItemsCalc.discount);
+          setDiscountInput(nextDisc > 0 ? String(nextDisc) : '');
+        }
+        setCheckoutOpen(false);
+        setReceiptOrder(order);
+        toast.success(
+          `Split Bill ${order.orderNumber} Lunas`,
+          `Sisa ${formatIDR(splitItemsCalc.remainingTotal)} tetap di keranjang untuk pembayaran berikutnya.`
+        );
+        await loadWorkspaceData();
+      }
+    } catch (err) {
+      setCheckoutError(err.message || 'Gagal memproses Split Bill.');
+    } finally {
+      setSubmittingOrder(false);
+    }
   };
 
   const handleUpdatePricing = async (prod, nextPrice, nextHpp) => {
@@ -2172,7 +2419,7 @@ export function KasirPage() {
                 </div>
               </dl>
 
-              <div className="cw-pos-cart-cta-row">
+              <div className="cw-pos-cart-cta-row cw-pos-cart-cta-row--3">
                 <button
                   type="button"
                   className="cw-pos-hold-btn"
@@ -2183,9 +2430,17 @@ export function KasirPage() {
                 </button>
                 <button
                   type="button"
+                  className="cw-pos-hold-btn cw-pos-split-trigger"
+                  disabled={liveCart.length === 0}
+                  onClick={() => openCheckout(null, 'split')}
+                >
+                  Split Bill
+                </button>
+                <button
+                  type="button"
                   className="cw-pos-pay-btn"
                   disabled={liveCart.length === 0}
-                  onClick={() => openCheckout(null)}
+                  onClick={() => openCheckout(null, 'qris')}
                 >
                   <span>Bayar</span>
                   <strong>{formatIDR(totals.total)}</strong>
@@ -2256,17 +2511,28 @@ export function KasirPage() {
                           <button
                             type="button"
                             className="cw-pos-queue-btn cw-pos-queue-btn--pay"
-                            onClick={() => openCheckout(bill)}
+                            onClick={() => openCheckout(bill, 'qris')}
                           >
-                            Bayar / Split Bill
+                            Bayar
                           </button>
                           <button
                             type="button"
                             className="cw-pos-queue-btn"
-                            onClick={() => setVoidTargetOrder(bill)}
+                            onClick={() => openCheckout(bill, 'split')}
                           >
-                            Void
+                            Split Bill
                           </button>
+                          {pendingVoidOrderIds.includes(bill.id) ? (
+                            <span className="sm-appr-pill sm-appr-pill--pending">Menunggu Void</span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="cw-pos-queue-btn"
+                              onClick={() => setVoidTargetOrder(bill)}
+                            >
+                              Void
+                            </button>
+                          )}
                         </div>
                       </div>
                     </li>
@@ -2864,13 +3130,19 @@ export function KasirPage() {
                                 <span>Struk</span>
                               </button>
                               {!isVoided && !order.offlinePending && (
-                                <button
-                                  type="button"
-                                  className="cw-pos-table-btn cw-pos-table-btn--danger"
-                                  onClick={() => setVoidTargetOrder(order)}
-                                >
-                                  Void
-                                </button>
+                                pendingVoidOrderIds.includes(order.id) ? (
+                                  <span className="sm-appr-pill sm-appr-pill--pending">
+                                    Menunggu Void Owner
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="cw-pos-table-btn cw-pos-table-btn--danger"
+                                    onClick={() => setVoidTargetOrder(order)}
+                                  >
+                                    Void
+                                  </button>
+                                )
                               )}
                             </div>
                           </td>
@@ -3230,67 +3502,310 @@ export function KasirPage() {
           )}
 
           {payTab === 'split' && (
-            <form className="cw-pos-pay-panel" onSubmit={handleConfirmSplit}>
-              <p className="cw-pos-hint cw-pos-hint--left">
-                Bagi tagihan <strong>{formatIDR(checkoutTotal)}</strong> ke 2 metode pembayaran (mis. sebagian Tunai, sisanya QRIS/EDC).
-              </p>
-
-              <div className="cw-pos-field-grid">
-                <label className="cw-field">
-                  <span className="cw-field__label">Metode #1</span>
-                  <select
-                    className="cw-select"
-                    value={splitMethod1}
-                    onChange={(e) => setSplitMethod1(e.target.value)}
-                  >
-                    <option value="cash">Tunai</option>
-                    <option value="qris">QRIS Dinamis</option>
-                    <option value="edc_bca">EDC BCA</option>
-                  </select>
-                </label>
-                <label className="cw-field">
-                  <span className="cw-field__label">Nominal #1 (Rp)</span>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    className="cw-input cw-pos-tabular"
-                    value={splitAmount1}
-                    onChange={(e) => setSplitAmount1(e.target.value.replace(/\D/g, ''))}
-                    required
-                  />
-                </label>
+            <div className="cw-pos-pay-panel">
+              <div className="cw-pos-segment cw-pos-segment--full" role="group" aria-label="Mode Split Bill">
+                <button
+                  type="button"
+                  aria-pressed={splitMode === 'items'}
+                  onClick={() => {
+                    setSplitMode('items');
+                    setCheckoutError('');
+                  }}
+                >
+                  Pisah per Item
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={splitMode === 'equal'}
+                  onClick={() => {
+                    setSplitMode('equal');
+                    setCheckoutError('');
+                  }}
+                >
+                  Patungan (Bagi Rata)
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={splitMode === 'amount'}
+                  onClick={() => {
+                    setSplitMode('amount');
+                    setCheckoutError('');
+                  }}
+                >
+                  Multi Metode
+                </button>
               </div>
 
-              <div className="cw-pos-field-grid">
-                <label className="cw-field">
-                  <span className="cw-field__label">Metode #2 (Sisa Otomatis)</span>
-                  <select
-                    className="cw-select"
-                    value={splitMethod2}
-                    onChange={(e) => setSplitMethod2(e.target.value)}
-                  >
-                    <option value="qris">QRIS Dinamis</option>
-                    <option value="edc_bca">EDC BCA</option>
-                    <option value="cash">Tunai</option>
-                  </select>
-                </label>
-                <div className="cw-field">
-                  <span className="cw-field__label">Nominal #2 (Rp)</span>
-                  <div className="cw-pos-split-readonly cw-pos-tabular">
-                    {formatIDR(splitVal2)}
+              {splitMode === 'items' && (
+                <form className="cw-pos-split-stack" onSubmit={handleConfirmSplitItems}>
+                  <p className="cw-pos-hint cw-pos-hint--left">
+                    Pilih item yang mau dibayar pada nota ini. Item yang belum dipilih otomatis tetap tersimpan untuk pembayaran berikutnya.
+                  </p>
+
+                  <ul className="cw-pos-split-items" role="list">
+                    {splitSourceItems.map((it) => {
+                      const picked = Math.min(it.qty, Math.max(0, Number(splitItemQty[it.key]) || 0));
+                      return (
+                        <li
+                          key={it.key}
+                          className={`cw-pos-split-item${picked > 0 ? ' is-picked' : ''}`}
+                        >
+                          <div className="cw-pos-split-item__info">
+                            <strong>{it.name}</strong>
+                            <small className="cw-pos-tabular">
+                              {formatIDR(it.price)} · Sisa {it.qty - picked} dari {it.qty}
+                            </small>
+                          </div>
+                          <div className="cw-pos-split-stepper">
+                            <button
+                              type="button"
+                              aria-label={`Kurangi ${it.name}`}
+                              disabled={picked <= 0}
+                              onClick={() => adjustSplitItemQty(it.key, it.qty, -1)}
+                            >
+                              −
+                            </button>
+                            <span className="cw-pos-tabular">{picked}</span>
+                            <button
+                              type="button"
+                              aria-label={`Tambah ${it.name}`}
+                              disabled={picked >= it.qty}
+                              onClick={() => adjustSplitItemQty(it.key, it.qty, 1)}
+                            >
+                              +
+                            </button>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+
+                  <div className="cw-pos-split-summary cw-pos-tabular">
+                    <div>
+                      <span>Nota Split Ini ({splitItemsCalc.selectedQtyCount} item)</span>
+                      <strong>{formatIDR(splitItemsCalc.total)}</strong>
+                    </div>
+                    <div>
+                      <span>Sisa Belum Dibayar</span>
+                      <span>{formatIDR(splitItemsCalc.remainingTotal)}</span>
+                    </div>
                   </div>
-                </div>
-              </div>
 
-              <button
-                type="submit"
-                className="cw-pos-btn-primary"
-                disabled={splitVal1 <= 0 || splitVal2 <= 0 || submittingOrder}
-              >
-                <IconCheck size={17} />
-                <span>{submittingOrder ? 'Menyimpan...' : 'Selesaikan Split Bill'}</span>
-              </button>
-            </form>
+                  <div className="cw-pos-field-grid">
+                    <label className="cw-field">
+                      <span className="cw-field__label">Metode Nota Ini</span>
+                      <select
+                        className="cw-select"
+                        value={splitItemMethod}
+                        onChange={(e) => {
+                          setSplitItemMethod(e.target.value);
+                          if (e.target.value === 'cash' && splitItemsCalc.total > 0) {
+                            setSplitItemCash(String(splitItemsCalc.total));
+                          }
+                        }}
+                      >
+                        <option value="qris">QRIS</option>
+                        <option value="edc_bca">EDC BCA</option>
+                        <option value="cash">Tunai</option>
+                      </select>
+                    </label>
+                    <label className="cw-field">
+                      <span className="cw-field__label">Nama / Label Nota (Opsional)</span>
+                      <input
+                        type="text"
+                        className="cw-input"
+                        placeholder="mis. Orang #1 / Budi"
+                        value={splitItemName}
+                        onChange={(e) => setSplitItemName(e.target.value)}
+                        maxLength={40}
+                      />
+                    </label>
+                  </div>
+
+                  {splitItemMethod === 'cash' && splitItemsCalc.total > 0 && (
+                    <label className="cw-field">
+                      <span className="cw-field__label">Uang Tunai Diterima (Rp)</span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        className="cw-input cw-pos-tabular"
+                        value={splitItemCash}
+                        placeholder={String(splitItemsCalc.total)}
+                        onChange={(e) => setSplitItemCash(e.target.value.replace(/\D/g, ''))}
+                      />
+                    </label>
+                  )}
+
+                  {splitItemMethod === 'qris' && splitItemsCalc.total > 0 && splitItemQrisInfo.payload && (
+                    <div className="cw-pos-split-qr-box">
+                      <QrCodeSvg
+                        value={splitItemQrisInfo.payload}
+                        size={148}
+                        darkColor="#09090b"
+                        label={`QRIS Split Bill sebesar ${formatIDR(splitItemsCalc.total)}`}
+                      />
+                      <div>
+                        <strong>{splitItemQrisInfo.merchantName}</strong>
+                        <p className="cw-pos-tabular">{formatIDR(splitItemsCalc.total)}</p>
+                        <small>
+                          {splitItemQrisInfo.isLive
+                            ? 'QRIS BCA · Nominal otomatis terkunci'
+                            : 'QRIS Dinamis · Scan lalu klik Konfirmasi'}
+                        </small>
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    className="cw-pos-btn-primary"
+                    disabled={splitItemsCalc.selectedQtyCount <= 0 || submittingOrder}
+                  >
+                    <IconCheck size={17} />
+                    <span>
+                      {submittingOrder
+                        ? 'Menyimpan...'
+                        : splitItemsCalc.selectedQtyCount <= 0
+                          ? 'Pilih Item Terlebih Dahulu'
+                          : `Bayar Nota Ini · ${formatIDR(splitItemsCalc.total)}`}
+                    </span>
+                  </button>
+                </form>
+              )}
+
+              {splitMode === 'equal' && (
+                <form className="cw-pos-split-stack" onSubmit={handleConfirmSplitEqual}>
+                  <p className="cw-pos-hint cw-pos-hint--left">
+                    Bagi rata <strong>{formatIDR(checkoutTotal)}</strong> untuk patungan. Tiap orang bebas pilih metode bayar berbeda.
+                  </p>
+
+                  <div className="cw-pos-split-people" role="group" aria-label="Jumlah orang patungan">
+                    {[2, 3, 4, 5, 6].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        className={`cw-pos-split-people__btn${splitEqualCount === n ? ' is-active' : ''}`}
+                        onClick={() => setSplitEqualCount(n)}
+                      >
+                        {n} Orang
+                      </button>
+                    ))}
+                  </div>
+
+                  <ul className="cw-pos-split-legs" role="list">
+                    {splitEqualLegs.map((leg) => (
+                      <li key={leg.index} className="cw-pos-split-leg">
+                        <div>
+                          <strong>{leg.label}</strong>
+                          <span className="cw-pos-tabular">{formatIDR(leg.amount)}</span>
+                        </div>
+                        <select
+                          className="cw-select"
+                          value={leg.method}
+                          aria-label={`Metode bayar ${leg.label}`}
+                          onChange={(e) => {
+                            const nextVal = e.target.value;
+                            setSplitEqualMethods((prev) =>
+                              prev.map((m, idx) => (idx === leg.index ? nextVal : m))
+                            );
+                          }}
+                        >
+                          <option value="qris">QRIS</option>
+                          <option value="cash">Tunai</option>
+                          <option value="edc_bca">EDC BCA</option>
+                        </select>
+                      </li>
+                    ))}
+                  </ul>
+
+                  <button
+                    type="submit"
+                    className="cw-pos-btn-primary"
+                    disabled={checkoutTotal <= 0 || submittingOrder}
+                  >
+                    <IconCheck size={17} />
+                    <span>
+                      {submittingOrder
+                        ? 'Menyimpan...'
+                        : `Selesaikan Patungan (${splitEqualCount} Orang)`}
+                    </span>
+                  </button>
+                </form>
+              )}
+
+              {splitMode === 'amount' && (
+                <form className="cw-pos-split-stack" onSubmit={handleConfirmSplit}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <p className="cw-pos-hint cw-pos-hint--left" style={{ margin: 0 }}>
+                      Bagi tagihan <strong>{formatIDR(checkoutTotal)}</strong> ke 2 metode pembayaran.
+                    </p>
+                    <button
+                      type="button"
+                      className="cw-pos-text-btn"
+                      onClick={() => setSplitAmount1(String(Math.floor(checkoutTotal / 2)))}
+                    >
+                      Bagi 50/50
+                    </button>
+                  </div>
+
+                  <div className="cw-pos-field-grid">
+                    <label className="cw-field">
+                      <span className="cw-field__label">Metode #1</span>
+                      <select
+                        className="cw-select"
+                        value={splitMethod1}
+                        onChange={(e) => setSplitMethod1(e.target.value)}
+                      >
+                        <option value="cash">Tunai</option>
+                        <option value="qris">QRIS Dinamis</option>
+                        <option value="edc_bca">EDC BCA</option>
+                      </select>
+                    </label>
+                    <label className="cw-field">
+                      <span className="cw-field__label">Nominal #1 (Rp)</span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        className="cw-input cw-pos-tabular"
+                        value={splitAmount1}
+                        onChange={(e) => setSplitAmount1(e.target.value.replace(/\D/g, ''))}
+                        required
+                      />
+                    </label>
+                  </div>
+
+                  <div className="cw-pos-field-grid">
+                    <label className="cw-field">
+                      <span className="cw-field__label">Metode #2 (Sisa Otomatis)</span>
+                      <select
+                        className="cw-select"
+                        value={splitMethod2}
+                        onChange={(e) => setSplitMethod2(e.target.value)}
+                      >
+                        <option value="qris">QRIS Dinamis</option>
+                        <option value="edc_bca">EDC BCA</option>
+                        <option value="cash">Tunai</option>
+                      </select>
+                    </label>
+                    <div className="cw-field">
+                      <span className="cw-field__label">Nominal #2 (Rp)</span>
+                      <div className="cw-pos-split-readonly cw-pos-tabular">
+                        {formatIDR(splitVal2)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="cw-pos-btn-primary"
+                    disabled={splitVal1 <= 0 || splitVal2 <= 0 || submittingOrder}
+                  >
+                    <IconCheck size={17} />
+                    <span>{submittingOrder ? 'Menyimpan...' : 'Selesaikan Split Bill'}</span>
+                  </button>
+                </form>
+              )}
+            </div>
           )}
         </div>
       </dialog>
@@ -3451,12 +3966,25 @@ export function KasirPage() {
         )}
       </dialog>
 
-      {/* NATIVE <dialog>: VOID / REFUND BER-PIN */}
+      {/* NATIVE <dialog>: VOID / REFUND BER-PERSETUJUAN OWNER */}
       <PosVoidDialog
         order={voidTargetOrder}
         userRole={role}
         onClose={() => setVoidTargetOrder(null)}
-        onSuccess={() => loadWorkspaceData()}
+        onSuccess={(order, type, res) => {
+          if (res?.pendingApproval) {
+            toast.info(
+              'Menunggu Persetujuan Owner',
+              res.message || `Permintaan ${type === 'refunded' ? 'Refund' : 'Void'} ${order.orderNumber} dikirim ke Owner.`
+            );
+          } else {
+            toast.success(
+              `${order.orderNumber} berhasil di-${type === 'refunded' ? 'refund' : 'void'}`,
+              'Stok porsi dikembalikan otomatis.'
+            );
+          }
+          loadWorkspaceData();
+        }}
       />
 
       {/* NATIVE <dialog>: ANTREAN OFFLINE & SYNC SAAT CLOSING */}

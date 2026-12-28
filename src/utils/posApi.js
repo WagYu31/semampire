@@ -149,6 +149,8 @@ export const posApi = {
   createOrder: (payload) => request('/api/orders', { method: 'POST', body: payload }),
   settleOrder: (id, payment) =>
     request(`/api/orders/${encodeURIComponent(id)}/settle`, { method: 'POST', body: { payment } }),
+  splitOpenBillItems: (id, payload) =>
+    request(`/api/orders/${encodeURIComponent(id)}/split-items`, { method: 'POST', body: payload }),
   voidOrder: (id, payload) =>
     request(`/api/orders/${encodeURIComponent(id)}/void`, { method: 'POST', body: payload }),
   updateOrderStatus: (id, status) =>
@@ -197,6 +199,14 @@ export const posApi = {
   getUsers: () => request('/api/users'),
   createUser: (payload) => request('/api/users', { method: 'POST', body: payload }),
   updateUser: (id, payload) => request(`/api/users/${id}`, { method: 'PATCH', body: payload }),
+
+  // Owner Approval Queue (Edit/Delete Menu & Ingredients, Void/Refund)
+  getApprovals: (status = 'all') =>
+    request(`/api/approvals?status=${encodeURIComponent(status)}`),
+  approveRequest: (id, note = '') =>
+    request(`/api/approvals/${id}/approve`, { method: 'POST', body: { note } }),
+  rejectRequest: (id, note = '') =>
+    request(`/api/approvals/${id}/reject`, { method: 'POST', body: { note } }),
 
   subscribeEvents(onEvent) {
     if (typeof window === 'undefined') return () => {};

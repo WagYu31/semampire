@@ -227,3 +227,26 @@ CREATE TABLE IF NOT EXISTS qris_payments (
 );
 
 CREATE INDEX IF NOT EXISTS idx_qris_payments_status ON qris_payments(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS approval_requests (
+  id SERIAL PRIMARY KEY,
+  action_type TEXT NOT NULL CHECK (action_type IN ('product_edit', 'product_delete', 'ingredient_edit', 'ingredient_delete', 'order_void')),
+  target_id TEXT NOT NULL,
+  target_label TEXT NOT NULL DEFAULT '',
+  outlet_slug TEXT NOT NULL DEFAULT 'all',
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  before_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+  reason TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+  requested_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  requested_by_name TEXT NOT NULL DEFAULT '',
+  requested_by_role TEXT NOT NULL DEFAULT '',
+  reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  reviewed_by_name TEXT NOT NULL DEFAULT '',
+  review_note TEXT NOT NULL DEFAULT '',
+  reviewed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_approval_requests_status ON approval_requests(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_approval_requests_target ON approval_requests(action_type, target_id, status);
