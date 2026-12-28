@@ -883,37 +883,6 @@ export function KasirPage() {
     };
   }, [checkoutOpen, payTab, checkoutTotal, bcaSnap.enabled, isOnline, offlineMode, effectiveOutlet]);
 
-  // Auto-poll BCA SNAP payment status every 2.5s -> auto-finalize order the instant BCA marks PAID
-  useEffect(() => {
-    const partnerRef = bcaQrisSession?.partnerRef;
-    if (!checkoutOpen || payTab !== 'qris' || !partnerRef || submittingOrder) return undefined;
-    let stopped = false;
-    const poll = async () => {
-      if (stopped || bcaAutoPaidRef.current === partnerRef) return;
-      try {
-        const res = await posApi.checkBcaQrisStatus(partnerRef);
-        if (!stopped && res?.paid && bcaAutoPaidRef.current !== partnerRef) {
-          bcaAutoPaidRef.current = partnerRef;
-          toast.success('Pembayaran QRIS BCA Diterima!', `Otomatis LUNAS · Ref ${res.bcaRef || partnerRef}`);
-          finalizeOrder({
-            method: 'qris',
-            label: 'QRIS BCA Auto',
-            refId: res.bcaRef || partnerRef,
-            partnerRef,
-            simulated: false,
-          });
-        }
-      } catch {
-        // Retry on next interval
-      }
-    };
-    const timer = setInterval(poll, 2500);
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-    };
-  }, [checkoutOpen, payTab, bcaQrisSession, submittingOrder, finalizeOrder, toast]);
-
   const qrisInfo = useMemo(() => {
     if (bcaQrisSession?.qrContent) {
       return {
@@ -1189,6 +1158,37 @@ export function KasirPage() {
       toast,
     ]
   );
+
+  // Auto-poll BCA SNAP payment status every 2.5s -> auto-finalize order the instant BCA marks PAID
+  useEffect(() => {
+    const partnerRef = bcaQrisSession?.partnerRef;
+    if (!checkoutOpen || payTab !== 'qris' || !partnerRef || submittingOrder) return undefined;
+    let stopped = false;
+    const poll = async () => {
+      if (stopped || bcaAutoPaidRef.current === partnerRef) return;
+      try {
+        const res = await posApi.checkBcaQrisStatus(partnerRef);
+        if (!stopped && res?.paid && bcaAutoPaidRef.current !== partnerRef) {
+          bcaAutoPaidRef.current = partnerRef;
+          toast.success('Pembayaran QRIS BCA Diterima!', `Otomatis LUNAS · Ref ${res.bcaRef || partnerRef}`);
+          finalizeOrder({
+            method: 'qris',
+            label: 'QRIS BCA Auto',
+            refId: res.bcaRef || partnerRef,
+            partnerRef,
+            simulated: false,
+          });
+        }
+      } catch {
+        // Retry on next interval
+      }
+    };
+    const timer = setInterval(poll, 2500);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [checkoutOpen, payTab, bcaQrisSession, submittingOrder, finalizeOrder, toast]);
 
   const handleSimulateQrisPaid = () => {
     finalizeOrder({
