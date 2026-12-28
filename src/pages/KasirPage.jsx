@@ -2708,7 +2708,7 @@ export function KasirPage() {
                 { id: 'active', label: `Aktif (${activeTableOrdersCount})` },
                 { id: 'new', label: 'Belum Lunas' },
                 { id: 'preparing', label: 'Diracik' },
-                { id: 'ready', label: 'Siap Antar' },
+                { id: 'ready', label: 'Siap' },
                 { id: 'completed', label: 'Selesai' },
               ].map((tab) => (
                 <button

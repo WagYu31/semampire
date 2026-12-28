@@ -311,7 +311,9 @@ export function AdminPage() {
     pointsRewardLabel: '1 Minuman Gratis',
     qrisStaticBlokM: '',
     qrisStaticSubud: '',
+    branchServiceModes: { 'blok-m': 'both', subud: 'both' },
   });
+  const [savingServiceMode, setSavingServiceMode] = useState('');
   const [togglingLoyalty, setTogglingLoyalty] = useState(false);
   const [loyaltyPanelOpen, setLoyaltyPanelOpen] = useState(false);
   const [loyaltyRuleDraft, setLoyaltyRuleDraft] = useState({
@@ -427,6 +429,10 @@ export function AdminPage() {
         const perAmt = Number(data.features.pointsPerAmount) || 10000;
         const rewardTarget = Number(data.features.pointsRewardTarget) || 10;
         const rewardLabel = String(data.features.pointsRewardLabel || '1 Minuman Gratis');
+        const rawModes =
+          data.features.branchServiceModes && typeof data.features.branchServiceModes === 'object'
+            ? data.features.branchServiceModes
+            : {};
         setFeaturesDraft({
           loyaltyPointsEnabled: data.features.loyaltyPointsEnabled !== false,
           pointsPerAmount: perAmt,
@@ -434,6 +440,10 @@ export function AdminPage() {
           pointsRewardLabel: rewardLabel,
           qrisStaticBlokM: qBlokM,
           qrisStaticSubud: qSubud,
+          branchServiceModes: {
+            'blok-m': rawModes['blok-m'] || 'both',
+            subud: rawModes.subud || 'both',
+          },
         });
         setLoyaltyRuleDraft({
           pointsPerAmount: String(perAmt),
@@ -612,6 +622,31 @@ export function AdminPage() {
       uiToast.error('Gagal membaca foto QRIS', err.message);
     } finally {
       setDecodingQrSlot('');
+    }
+  };
+
+  const handleChangeBranchServiceMode = async (branchSlug, mode) => {
+    if (!isOwner || savingServiceMode) return;
+    const prevModes = featuresDraft.branchServiceModes || { 'blok-m': 'both', subud: 'both' };
+    if (prevModes[branchSlug] === mode) return;
+    const nextModes = { ...prevModes, [branchSlug]: mode };
+    setSavingServiceMode(branchSlug);
+    try {
+      const next = { ...featuresDraft, branchServiceModes: nextModes };
+      const res = await posApi.saveAdminSetting('features', next);
+      if (res?.value) setFeaturesDraft(res.value);
+      else setFeaturesDraft(next);
+      const modeLabel =
+        mode === 'pickup_only'
+          ? 'Ambil di Bar (Tidak Diantar)'
+          : mode === 'table_only'
+            ? 'Antar ke Meja (Scan QR)'
+            : 'Keduanya (Meja & Ambil di Bar)';
+      showToast(`Layanan ${OUTLET_LABELS[branchSlug] || branchSlug}: ${modeLabel}`);
+    } catch (err) {
+      uiToast.error('Gagal menyimpan mode layanan cabang', err.message);
+    } finally {
+      setSavingServiceMode('');
     }
   };
 
@@ -2199,6 +2234,67 @@ export function AdminPage() {
                             </div>
                           </form>
                         )}
+                      </div>
+
+                      {/* Card 3: Mode Layanan Aplikasi per Cabang (Owner Custom) */}
+                      <div className="sm-inb-ctrl-card is-expanded">
+                        <div className="sm-inb-ctrl-card__top">
+                          <div className="sm-inb-ctrl-card__meta">
+                            <span className="sm-inb-ctrl-eyebrow">Konsep Layanan Aplikasi (/order)</span>
+                            <span className="sm-inb-dot-pill is-on">
+                              <i aria-hidden="true" />
+                              Custom per Cabang
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="sm-inb-ctrl-card__body">
+                          <h2>Mode Layanan per Cabang</h2>
+                          <p>
+                            Sesuaikan konsep tiap cabang: khusus ambil sendiri di bar (tidak diantar), khusus
+                            diantar ke meja via QR, atau fleksibel keduanya.
+                          </p>
+                        </div>
+
+                        <div className="sm-inb-svc-grid">
+                          {[
+                            { slug: 'blok-m', name: 'Semampire Blok M', hint: 'Street Slow Bar · Coffee Trailer' },
+                            { slug: 'subud', name: 'Semampire Wisma Subud', hint: 'Indoor Lounge · Cilandak' },
+                          ].map((branch) => {
+                            const curMode = featuresDraft.branchServiceModes?.[branch.slug] || 'both';
+                            const busy = savingServiceMode === branch.slug;
+                            return (
+                              <div key={branch.slug} className="sm-inb-svc-row">
+                                <div className="sm-inb-svc-row__info">
+                                  <strong>{branch.name}</strong>
+                                  <small>{branch.hint}</small>
+                                </div>
+                                <div
+                                  className="sm-inb-svc-seg"
+                                  role="group"
+                                  aria-label={`Mode layanan ${branch.name}`}
+                                >
+                                  {[
+                                    { id: 'pickup_only', label: 'Ambil di Bar' },
+                                    { id: 'table_only', label: 'Antar Meja' },
+                                    { id: 'both', label: 'Keduanya' },
+                                  ].map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      disabled={busy}
+                                      className={`sm-inb-svc-seg__btn${curMode === opt.id ? ' is-active' : ''}`}
+                                      aria-pressed={curMode === opt.id}
+                                      onClick={() => handleChangeBranchServiceMode(branch.slug, opt.id)}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
                     </div>
                   )}

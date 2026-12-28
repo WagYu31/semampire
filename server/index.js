@@ -200,6 +200,15 @@ async function loadCmsSettingsMap() {
   return map;
 }
 
+function normalizeBranchServiceModes(raw) {
+  const allowed = new Set(['pickup_only', 'table_only', 'both']);
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    'blok-m': allowed.has(src['blok-m']) ? src['blok-m'] : 'both',
+    subud: allowed.has(src.subud) ? src.subud : 'both',
+  };
+}
+
 async function getFeatureFlags(clientOrPool = pool) {
   const { rows } = await clientOrPool.query(
     "SELECT value FROM site_settings WHERE key = 'features' LIMIT 1"
@@ -212,6 +221,7 @@ async function getFeatureFlags(clientOrPool = pool) {
     pointsRewardLabel: String(raw.pointsRewardLabel || '1 Minuman Gratis').trim().slice(0, 60) || '1 Minuman Gratis',
     qrisStaticBlokM: String(raw.qrisStaticBlokM || '').trim().slice(0, 600),
     qrisStaticSubud: String(raw.qrisStaticSubud || '').trim().slice(0, 600),
+    branchServiceModes: normalizeBranchServiceModes(raw.branchServiceModes),
   };
 }
 
@@ -1024,9 +1034,22 @@ async function createOrderTx(
         ? 'preparing'
         : 'new'
       : 'completed';
-  const cleanOrderType = orderType === 'takeaway' ? 'takeaway' : 'dine-in';
-  const finalTable =
+  let cleanOrderType = orderType === 'takeaway' ? 'takeaway' : 'dine-in';
+  let finalTable =
     cleanOrderType === 'takeaway' ? '' : source === 'table' ? cleanTable || '01' : cleanTable;
+  if (source === 'table') {
+    const branchFlags = await getFeatureFlags(client);
+    const branchMode = branchFlags.branchServiceModes?.[resolvedOutlet] || 'both';
+    if (branchMode === 'pickup_only') {
+      cleanOrderType = 'takeaway';
+      finalTable = '';
+    } else if (branchMode === 'table_only' && cleanOrderType === 'takeaway') {
+      throw Object.assign(
+        new Error('Cabang ini khusus layanan antar ke meja. Silakan scan QR meja Anda terlebih dahulu.'),
+        { status: 400 }
+      );
+    }
+  }
   const cleanCustomer = String(customerName || '').trim().slice(0, 60);
   if (source === 'table' && cleanOrderType === 'takeaway' && !cleanCustomer) {
     throw Object.assign(
@@ -2157,6 +2180,13 @@ export async function handleRequest(req, res) {
             : prevFeatures.pointsRewardLabel,
         qrisStaticBlokM: qrisBlokM,
         qrisStaticSubud: qrisSubud,
+        branchServiceModes:
+          body.value.branchServiceModes !== undefined
+            ? normalizeBranchServiceModes({
+                ...prevFeatures.branchServiceModes,
+                ...body.value.branchServiceModes,
+              })
+            : prevFeatures.branchServiceModes,
       };
     }
     await pool.query(
