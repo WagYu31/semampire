@@ -108,6 +108,13 @@ export const posApi = {
     request(`/api/public/orders/batch?ids=${encodeURIComponent((ids || []).join(','))}`),
   getGoogleReviews: (slug) => request(`/api/public/google-reviews/${encodeURIComponent(slug)}`),
 
+  // Midtrans Core API — Dynamic QRIS Auto-LUNAS
+  getMidtransStatus: () => request('/api/payments/midtrans/status'),
+  createMidtransQris: (payload) =>
+    request('/api/payments/midtrans/qris', { method: 'POST', body: payload }),
+  checkMidtransQrisStatus: (partnerRef) =>
+    request(`/api/payments/midtrans/qris/${encodeURIComponent(partnerRef)}`),
+
   // BCA Open API SNAP BI — Dynamic QRIS Auto-LUNAS
   getBcaSnapStatus: () => request('/api/payments/bca/status'),
   createBcaQris: (payload) => request('/api/payments/bca/qris', { method: 'POST', body: payload }),

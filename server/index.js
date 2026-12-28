@@ -21,6 +21,12 @@ import {
   queryBcaQrisStatus,
   verifyBcaNotifySignature,
 } from './bcaSnap.js';
+import {
+  createMidtransDynamicQris,
+  getMidtransPublicStatus,
+  queryMidtransQrisStatus,
+  verifyMidtransSignature,
+} from './midtrans.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UPLOADS_DIR = path.resolve(__dirname, '../public/uploads');
@@ -1435,6 +1441,7 @@ export async function handleRequest(req, res) {
       getFeatureFlags(pool),
     ]);
     const bcaSnap = getBcaSnapPublicStatus();
+    const midtrans = getMidtransPublicStatus();
     return sendJson(
       req,
       res,
@@ -1443,10 +1450,260 @@ export async function handleRequest(req, res) {
         products: menuRes.rows,
         tables: tablesRes.rows,
         features,
+        midtrans: { enabled: midtrans.enabled, mode: midtrans.mode },
         bcaSnap: { enabled: bcaSnap.enabled, mode: bcaSnap.mode },
       },
       { 'Cache-Control': 'no-store' }
     );
+  }
+
+  // --- MIDTRANS CORE API: DYNAMIC QRIS GENERATE, STATUS POLL & AUTO-LUNAS WEBHOOK ---
+  if (method === 'GET' && pathname === '/api/payments/midtrans/status') {
+    const st = getMidtransPublicStatus();
+    return sendJson(req, res, 200, { enabled: st.enabled, mode: st.mode }, { 'Cache-Control': 'no-store' });
+  }
+
+  if (method === 'POST' && pathname === '/api/payments/midtrans/qris') {
+    const st = getMidtransPublicStatus();
+    if (!st.enabled) {
+      return sendJson(req, res, 503, {
+        error: 'Midtrans belum dikonfigurasi di environment server (MIDTRANS_SERVER_KEY).',
+        code: 'MIDTRANS_NOT_CONFIGURED',
+      });
+    }
+    const body = await readBody(req);
+    const amount = Math.round(Number(body.amount) || 0);
+    const outletSlug = normalizeOutletSlug(body.outletSlug);
+    const customerName = String(body.customerName || 'Pelanggan Semampire').trim().slice(0, 50);
+    if (!Number.isFinite(amount) || amount < 100 || amount > 50000000) {
+      return sendJson(req, res, 400, { error: 'Nominal QRIS tidak valid.' });
+    }
+    const partnerRef = `SMQR-${Date.now().toString().slice(-8)}-${crypto.randomInt(1000, 9999)}`;
+    let qr;
+    try {
+      qr = await createMidtransDynamicQris({
+        orderId: partnerRef,
+        amount,
+        customerName,
+        outletSlug,
+        expiryMinutes: 10,
+      });
+    } catch (err) {
+      return sendJson(
+        req,
+        res,
+        err?.status || 502,
+        {
+          error: err?.midtransMessage || err?.message || 'Gagal menghubungi Midtrans Core API.',
+          code: 'MIDTRANS_UPSTREAM_ERROR',
+          midtransCode: err?.midtransCode || '',
+        },
+        { 'Cache-Control': 'no-store' }
+      );
+    }
+    await pool.query(
+      `INSERT INTO qris_payments (partner_ref, bca_ref, outlet_slug, amount, qr_content, provider, status, meta)
+       VALUES ($1, $2, $3, $4, $5, 'midtrans', 'pending', $6::jsonb)`,
+      [
+        qr.orderId,
+        qr.transactionId,
+        outletSlug,
+        amount,
+        qr.qrContent || qr.qrCodeUrl,
+        JSON.stringify({ mode: qr.mode, validUntil: qr.validUntil, qrCodeUrl: qr.qrCodeUrl }),
+      ]
+    );
+    return sendJson(
+      req,
+      res,
+      201,
+      {
+        provider: 'midtrans',
+        partnerRef: qr.orderId,
+        bcaRef: qr.transactionId,
+        transactionId: qr.transactionId,
+        qrContent: qr.qrContent,
+        qrCodeUrl: qr.qrCodeUrl,
+        amount,
+        validUntil: qr.validUntil,
+        mode: qr.mode,
+      },
+      { 'Cache-Control': 'no-store' }
+    );
+  }
+
+  const midtransQrisStatusMatch = pathname.match(/^\/api\/payments\/midtrans\/qris\/([A-Za-z0-9_-]{6,64})$/);
+  if (method === 'GET' && midtransQrisStatusMatch) {
+    const partnerRef = midtransQrisStatusMatch[1];
+    const { rows } = await pool.query('SELECT * FROM qris_payments WHERE partner_ref = $1', [partnerRef]);
+    const rec = rows[0];
+    if (!rec) return sendJson(req, res, 404, { error: 'Referensi QRIS Midtrans tidak ditemukan.' });
+    if (rec.status === 'paid') {
+      return sendJson(
+        req,
+        res,
+        200,
+        {
+          provider: 'midtrans',
+          partnerRef: rec.partner_ref,
+          bcaRef: rec.bca_ref,
+          status: 'paid',
+          paid: true,
+          expired: false,
+          paidAt: rec.paid_at,
+          amount: rec.amount,
+        },
+        { 'Cache-Control': 'no-store' }
+      );
+    }
+
+    // Active Midtrans GET /v2/{order_id}/status inquiry fallback (works even if webhook is delayed or on localhost)
+    if (getMidtransPublicStatus().enabled && rec.status === 'pending') {
+      try {
+        const q = await queryMidtransQrisStatus(rec.partner_ref);
+        if (q.paid) {
+          const { rows: updated } = await pool.query(
+            `UPDATE qris_payments
+             SET status = 'paid',
+                 paid_at = COALESCE(paid_at, NOW()),
+                 bca_ref = COALESCE(NULLIF($2, ''), bca_ref),
+                 meta = meta || $3::jsonb,
+                 updated_at = NOW()
+             WHERE partner_ref = $1
+             RETURNING *`,
+            [rec.partner_ref, q.transactionId || '', JSON.stringify({ queryResult: q.raw })]
+          );
+          if (updated[0]?.order_id) {
+            await pool.query(
+              `UPDATE orders
+               SET payment_paid = TRUE,
+                   status = CASE WHEN status = 'new' THEN 'preparing' ELSE status END,
+                   updated_at = NOW()
+               WHERE id = $1`,
+              [updated[0].order_id]
+            );
+          }
+          broadcastSse('payment-paid', {
+            provider: 'midtrans',
+            partnerRef: rec.partner_ref,
+            amount: rec.amount,
+          });
+          return sendJson(
+            req,
+            res,
+            200,
+            {
+              provider: 'midtrans',
+              partnerRef: rec.partner_ref,
+              bcaRef: updated[0]?.bca_ref || rec.bca_ref,
+              status: 'paid',
+              paid: true,
+              expired: false,
+              paidAt: updated[0]?.paid_at,
+              amount: rec.amount,
+            },
+            { 'Cache-Control': 'no-store' }
+          );
+        }
+        if (q.expired) {
+          await pool.query(
+            "UPDATE qris_payments SET status = 'expired', meta = meta || $2::jsonb, updated_at = NOW() WHERE partner_ref = $1",
+            [rec.partner_ref, JSON.stringify({ queryResult: q.raw })]
+          );
+          return sendJson(
+            req,
+            res,
+            200,
+            {
+              provider: 'midtrans',
+              partnerRef: rec.partner_ref,
+              bcaRef: rec.bca_ref,
+              status: 'expired',
+              paid: false,
+              expired: true,
+              amount: rec.amount,
+            },
+            { 'Cache-Control': 'no-store' }
+          );
+        }
+      } catch {
+        // Keep status pending on transient upstream hiccup
+      }
+    }
+
+    return sendJson(
+      req,
+      res,
+      200,
+      {
+        provider: 'midtrans',
+        partnerRef: rec.partner_ref,
+        bcaRef: rec.bca_ref,
+        status: rec.status,
+        paid: false,
+        expired: rec.status === 'expired' || rec.status === 'failed',
+        amount: rec.amount,
+      },
+      { 'Cache-Control': 'no-store' }
+    );
+  }
+
+  // Official Midtrans Payment Notification Webhook (SHA-512 signature verified)
+  if (method === 'POST' && pathname === '/api/payments/midtrans/notify') {
+    const body = await readBody(req);
+    const orderId = String(body.order_id || '').trim();
+    const statusCode = String(body.status_code || '').trim();
+    const grossAmount = String(body.gross_amount || '').trim();
+    const signatureKey = String(body.signature_key || '').trim();
+    const sigCheck = verifyMidtransSignature({ orderId, statusCode, grossAmount, signatureKey });
+    if (!sigCheck.valid) {
+      return sendJson(req, res, 403, { ok: false, error: sigCheck.reason });
+    }
+
+    const txStatus = String(body.transaction_status || '').toLowerCase();
+    const fraudStatus = String(body.fraud_status || '').toLowerCase();
+    const txId = String(body.transaction_id || '').trim();
+    const isPaid = txStatus === 'settlement' || (txStatus === 'capture' && fraudStatus !== 'deny');
+    const isExpired = ['expire', 'cancel', 'deny', 'failure'].includes(txStatus);
+
+    if (isPaid) {
+      const { rows } = await pool.query(
+        `UPDATE qris_payments
+         SET status = 'paid',
+             paid_at = COALESCE(paid_at, NOW()),
+             bca_ref = COALESCE(NULLIF($2, ''), bca_ref),
+             meta = meta || $3::jsonb,
+             updated_at = NOW()
+         WHERE partner_ref = $1
+         RETURNING *`,
+        [orderId, txId, JSON.stringify({ webhook: body, verifiedBy: 'midtrans_sha512' })]
+      );
+      if (rows[0]?.order_id) {
+        await pool.query(
+          `UPDATE orders
+           SET payment_paid = TRUE,
+               status = CASE WHEN status = 'new' THEN 'preparing' ELSE status END,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [rows[0].order_id]
+        );
+      }
+      broadcastSse('payment-paid', {
+        provider: 'midtrans',
+        partnerRef: orderId,
+        amount: rows[0]?.amount || Math.round(Number(grossAmount) || 0),
+      });
+    } else if (isExpired) {
+      await pool.query(
+        `UPDATE qris_payments
+         SET status = 'expired',
+             meta = meta || $2::jsonb,
+             updated_at = NOW()
+         WHERE partner_ref = $1 AND status = 'pending'`,
+        [orderId, JSON.stringify({ webhook: body })]
+      );
+    }
+    return sendJson(req, res, 200, { ok: true, orderId, transactionStatus: txStatus });
   }
 
   // --- BCA OPEN API SNAP BI: QRIS MPM GENERATE, QUERY & AUTO-LUNAS WEBHOOK ---
@@ -2107,6 +2364,9 @@ export async function handleRequest(req, res) {
       ingredients: ingRes.rows.map((i) => sanitizeIngredientRow(i, isOwner)),
       inquiries: inqRes.rows,
       emailDelivery: getMailerStatus(),
+      midtransStatus: isOwner
+        ? getMidtransPublicStatus()
+        : { enabled: getMidtransPublicStatus().enabled, mode: getMidtransPublicStatus().mode },
       bcaSnapStatus: isOwner ? getBcaSnapPublicStatus() : { enabled: getBcaSnapPublicStatus().enabled, mode: getBcaSnapPublicStatus().mode },
       stats: {
         ordersToday: revRes.rows[0]?.orders_today || 0,

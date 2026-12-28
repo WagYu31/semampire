@@ -370,6 +370,12 @@ export function AdminPage() {
     provider: null,
     sender: null,
   });
+  const [midtransStatus, setMidtransStatus] = useState({
+    enabled: false,
+    mode: 'sandbox',
+    missing: ['MIDTRANS_SERVER_KEY'],
+    webhookPath: '/api/payments/midtrans/notify',
+  });
   const [bcaSnapStatus, setBcaSnapStatus] = useState({
     enabled: false,
     mode: 'sandbox',
@@ -461,6 +467,7 @@ export function AdminPage() {
       setIngredientsList(Array.isArray(data.ingredients) ? data.ingredients : []);
       setInquiries(Array.isArray(data.inquiries) ? data.inquiries : []);
       setEmailDelivery(data.emailDelivery || { configured: false, provider: null, sender: null });
+      if (data.midtransStatus) setMidtransStatus(data.midtransStatus);
       if (data.bcaSnapStatus) setBcaSnapStatus(data.bcaSnapStatus);
       setOrders(Array.isArray(ordersRes.orders) ? ordersRes.orders : []);
       setPendingVoidOrderIds(
@@ -2024,10 +2031,16 @@ export function AdminPage() {
                       <div className={`sm-inb-ctrl-card${qrisPanelOpen ? ' is-expanded' : ''}`}>
                         <div className="sm-inb-ctrl-card__top">
                           <div className="sm-inb-ctrl-card__meta">
-                            <span className="sm-inb-ctrl-eyebrow">QRIS Merchant BCA</span>
-                            <span className={`sm-inb-dot-pill${savedQrisInfo?.valid ? ' is-on' : ''}`}>
+                            <span className="sm-inb-ctrl-eyebrow">QRIS Pembayaran Otomatis</span>
+                            <span
+                              className={`sm-inb-dot-pill${midtransStatus.enabled || savedQrisInfo?.valid ? ' is-on' : ''}`}
+                            >
                               <i aria-hidden="true" />
-                              {savedQrisInfo?.valid ? `Terhubung · ${savedQrisInfo.acquirer}` : 'Simulasi'}
+                              {midtransStatus.enabled
+                                ? `Midtrans ${midtransStatus.mode === 'production' ? 'Live' : 'Sandbox'}`
+                                : savedQrisInfo?.valid
+                                  ? `Terhubung · ${savedQrisInfo.acquirer}`
+                                  : 'Simulasi'}
                             </span>
                           </div>
                           <button
@@ -2036,28 +2049,40 @@ export function AdminPage() {
                             onClick={() => setQrisPanelOpen((v) => !v)}
                           >
                             <IconQrCode size={14} />
-                            <span>{qrisPanelOpen ? 'Tutup' : savedQrisInfo?.valid ? 'Ubah QRIS' : 'Atur QRIS'}</span>
+                            <span>
+                              {qrisPanelOpen
+                                ? 'Tutup'
+                                : midtransStatus.enabled || savedQrisInfo?.valid
+                                  ? 'Pengaturan QRIS'
+                                  : 'Atur QRIS'}
+                            </span>
                           </button>
                         </div>
 
                         <div className="sm-inb-ctrl-card__body">
                           <h2>
-                            {savedQrisInfo?.valid
-                              ? savedQrisInfo.merchantName
-                              : 'Hubungkan QRIS BCA'}
+                            {midtransStatus.enabled
+                              ? `QRIS Midtrans (${midtransStatus.mode === 'production' ? 'Live' : 'Sandbox'})`
+                              : savedQrisInfo?.valid
+                                ? savedQrisInfo.merchantName
+                                : 'Hubungkan QRIS Otomatis'}
                           </h2>
                           <p>
-                            {savedQrisInfo?.valid
-                              ? `Nominal otomatis terkunci di Kasir & QR Meja${savedQrisInfo.nmid ? ` · NMID ${savedQrisInfo.nmid}` : ''}.`
-                              : 'Upload foto stiker QRIS BCA untuk mengunci nominal tagihan otomatis.'}
+                            {midtransStatus.enabled
+                              ? 'Scan QR langsung otomatis LUNAS & masuk proses racik dalam 1–2 detik tanpa klik kasir.'
+                              : savedQrisInfo?.valid
+                                ? `Nominal otomatis terkunci di Kasir & QR Meja${savedQrisInfo.nmid ? ` · NMID ${savedQrisInfo.nmid}` : ''}.`
+                                : 'Pasang MIDTRANS_SERVER_KEY di Vercel untuk QRIS auto-lunas atau upload stiker QRIS BCA.'}
                           </p>
                         </div>
 
                         <div className="sm-inb-ctrl-card__foot">
                           <span className="sm-inb-ctrl-stat">
-                            {bcaSnapStatus.enabled
-                              ? `SNAP Auto-LUNAS (${bcaSnapStatus.mode === 'production' ? 'Live' : 'Sandbox'})`
-                              : 'EMVCo Dinamis · Langsung masuk rekening BCA'}
+                            {midtransStatus.enabled
+                              ? `Midtrans Auto-LUNAS · Semua Bank & e-Wallet (${midtransStatus.mode === 'production' ? 'Live' : 'Sandbox'})`
+                              : bcaSnapStatus.enabled
+                                ? `SNAP Auto-LUNAS (${bcaSnapStatus.mode === 'production' ? 'Live' : 'Sandbox'})`
+                                : 'EMVCo Dinamis · Langsung masuk rekening BCA'}
                           </span>
                         </div>
 
@@ -2184,7 +2209,31 @@ export function AdminPage() {
                               <div className="sm-adm-qris-slot__head">
                                 <div>
                                   <strong>
-                                    Auto-LUNAS Webhook (BCA Open API SNAP BI) ·{' '}
+                                    Auto-LUNAS Midtrans QRIS (Direkomendasikan) ·{' '}
+                                    {midtransStatus.enabled
+                                      ? `Aktif (${midtransStatus.mode === 'production' ? 'Production Live' : 'Sandbox'})`
+                                      : 'Menunggu Server Key'}
+                                  </strong>
+                                  <small>
+                                    {midtransStatus.enabled
+                                      ? 'Kasir & /order otomatis membuat QRIS dinamis Midtrans dan langsung LUNAS + masuk proses racik saat pelanggan bayar.'
+                                      : 'Pasang MIDTRANS_SERVER_KEY di Vercel Environment Variables (SB-Mid-server-... untuk Sandbox atau Mid-server-... untuk Live).'}
+                                  </small>
+                                </div>
+                              </div>
+                              <div style={{ fontSize: '0.74rem', color: '#6e6e73', lineHeight: 1.6 }}>
+                                Payment Notification URL (pasang di Midtrans Dashboard → Settings → Payment):{' '}
+                                <code style={{ background: '#ffffff', padding: '2px 7px', borderRadius: 6, color: '#1d1d1f' }}>
+                                  {`${typeof window !== 'undefined' ? window.location.origin : 'https://semampire.vercel.app'}${midtransStatus.webhookPath || '/api/payments/midtrans/notify'}`}
+                                </code>
+                              </div>
+                            </div>
+
+                            <div className="sm-adm-qris-slot">
+                              <div className="sm-adm-qris-slot__head">
+                                <div>
+                                  <strong>
+                                    Cadangan: Auto-LUNAS BCA Open API SNAP BI ·{' '}
                                     {bcaSnapStatus.enabled
                                       ? `Aktif (${bcaSnapStatus.mode === 'production' ? 'Production' : 'Sandbox'})`
                                       : 'Menunggu Env Variable'}

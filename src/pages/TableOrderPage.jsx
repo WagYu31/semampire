@@ -306,6 +306,7 @@ export function TableOrderPage() {
     const cached = readCachedCatalog();
     return cached?.features && typeof cached.features === 'object' ? cached.features : {};
   });
+  const [midtrans, setMidtrans] = useState({ enabled: false, mode: 'sandbox' });
   const [bcaSnap, setBcaSnap] = useState({ enabled: false, mode: 'sandbox' });
   const [bcaQrisSession, setBcaQrisSession] = useState(null);
   const [bcaQrisLoading, setBcaQrisLoading] = useState(false);
@@ -398,6 +399,9 @@ export function TableOrderPage() {
       if (res.features && typeof res.features === 'object') {
         setLoyaltyPointsEnabled(res.features.loyaltyPointsEnabled !== false);
         setSiteFeatures(res.features);
+      }
+      if (res.midtrans) {
+        setMidtrans(res.midtrans);
       }
       if (res.bcaSnap) {
         setBcaSnap(res.bcaSnap);
@@ -903,18 +907,22 @@ export function TableOrderPage() {
   }, [sheetStep, totals.total]);
 
   const qrisInfo = useMemo(() => {
-    if (bcaQrisSession?.qrContent) {
+    if (bcaQrisSession?.qrContent || bcaQrisSession?.qrCodeUrl) {
+      const isMidtrans = bcaQrisSession.provider === 'midtrans';
       return {
-        payload: bcaQrisSession.qrContent,
+        payload: bcaQrisSession.qrContent || '',
+        qrCodeUrl: bcaQrisSession.qrCodeUrl || '',
         isLive: true,
         isAutoSnap: true,
+        provider: isMidtrans ? 'midtrans' : 'bca_snap',
+        mode: bcaQrisSession.mode || (isMidtrans ? midtrans.mode : bcaSnap.mode),
         merchantName: 'SEMAMPIRE COFFEE',
-        acquirer: 'BCA SNAP',
+        acquirer: isMidtrans ? 'Midtrans' : 'BCA SNAP',
       };
     }
     const refOrderNumber = pendingQrisOrder?.orderNumber || pendingOrderNumber;
     if (!refOrderNumber || totals.total <= 0) {
-      return { payload: '', isLive: false, isAutoSnap: false, merchantName: 'SEMAMPIRE COFFEE', acquirer: 'Simulasi' };
+      return { payload: '', qrCodeUrl: '', isLive: false, isAutoSnap: false, provider: 'static', merchantName: 'SEMAMPIRE COFFEE', acquirer: 'Simulasi' };
     }
     return {
       ...buildQrisPayload({
@@ -922,9 +930,11 @@ export function TableOrderPage() {
         orderNumber: refOrderNumber,
         amount: totals.total,
       }),
+      qrCodeUrl: '',
       isAutoSnap: false,
+      provider: 'static',
     };
-  }, [bcaQrisSession, siteFeatures, activeOutletSlug, pendingQrisOrder, pendingOrderNumber, totals.total]);
+  }, [bcaQrisSession, midtrans.mode, bcaSnap.mode, siteFeatures, activeOutletSlug, pendingQrisOrder, pendingOrderNumber, totals.total]);
   const qrisPayload = qrisInfo.payload;
 
   const addItem = (product) => {
@@ -1167,7 +1177,29 @@ export function TableOrderPage() {
     bcaAutoPaidRef.current = '';
 
     try {
-      // 1. Try official BCA SNAP BI dynamic QRIS first when configured
+      // 1. Try Midtrans Core API dynamic QRIS first when configured (Auto-LUNAS 1-2s)
+      if (apiOnline && midtrans.enabled) {
+        try {
+          setBcaQrisLoading(true);
+          const mtRes = await posApi.createMidtransQris({
+            amount: totals.total,
+            outletSlug: activeOutletSlug,
+            customerName: trimmedName || (isPickupMode ? 'Ambil di Bar' : `Meja ${tableNumber}`),
+          });
+          if (mtRes?.qrContent || mtRes?.qrCodeUrl) {
+            setBcaQrisSession({ ...mtRes, provider: 'midtrans' });
+            setQrisCountdown(300);
+            setSheetStep('qris');
+            return;
+          }
+        } catch {
+          // Fall through cleanly to BCA SNAP or static-to-dynamic EMVCo QRIS
+        } finally {
+          setBcaQrisLoading(false);
+        }
+      }
+
+      // 2. Try official BCA SNAP BI dynamic QRIS when configured
       if (apiOnline && bcaSnap.enabled) {
         try {
           setBcaQrisLoading(true);
@@ -1176,7 +1208,7 @@ export function TableOrderPage() {
             outletSlug: activeOutletSlug,
           });
           if (snapRes?.qrContent) {
-            setBcaQrisSession(snapRes);
+            setBcaQrisSession({ ...snapRes, provider: 'bca_snap' });
             setQrisCountdown(300);
             setSheetStep('qris');
             return;
@@ -1188,7 +1220,7 @@ export function TableOrderPage() {
         }
       }
 
-      // 2. Live EMVCo QRIS: create unpaid pending QRIS order immediately & auto-detect payment without manual button
+      // 3. Live EMVCo QRIS: create unpaid pending QRIS order immediately & auto-detect payment without manual button
       if (apiOnline) {
         if (!checkoutIdemKeyRef.current) {
           checkoutIdemKeyRef.current = newIdempotencyKey();
@@ -1232,34 +1264,52 @@ export function TableOrderPage() {
     }
   };
 
-  // Auto-poll BCA SNAP status on customer /order QRIS sheet -> auto-complete on paid webhook
+  // Auto-poll Midtrans or BCA SNAP status on customer /order QRIS sheet -> auto-complete on paid webhook
   useEffect(() => {
     const partnerRef = bcaQrisSession?.partnerRef;
+    const provider = bcaQrisSession?.provider || 'bca_snap';
     if (sheetStep !== 'qris' || !partnerRef || submitting) return undefined;
     let stopped = false;
     const poll = async () => {
       if (stopped || bcaAutoPaidRef.current === partnerRef) return;
       try {
-        const res = await posApi.checkBcaQrisStatus(partnerRef);
+        const res =
+          provider === 'midtrans'
+            ? await posApi.checkMidtransQrisStatus(partnerRef)
+            : await posApi.checkBcaQrisStatus(partnerRef);
         if (!stopped && res?.paid && bcaAutoPaidRef.current !== partnerRef) {
           bcaAutoPaidRef.current = partnerRef;
           submitOrder({
             method: 'qris',
-            label: 'QRIS BCA Auto',
+            label: provider === 'midtrans' ? 'QRIS Midtrans' : 'QRIS BCA Auto',
             paid: true,
             refId: res.bcaRef || partnerRef,
             partnerRef,
             simulated: false,
           });
+          return;
+        }
+        if (!stopped && res?.expired) {
+          stopped = true;
+          setBcaQrisSession(null);
+          setSubmitError('Kode QRIS kedaluwarsa. Tap Bayar QRIS lagi untuk membuat QR baru.');
+          setSheetStep('review');
         }
       } catch {
         // retry next tick
       }
     };
     const timer = setInterval(poll, 2000);
+    const onResume = () => {
+      if (document.visibilityState !== 'hidden') poll();
+    };
+    window.addEventListener('focus', onResume);
+    document.addEventListener('visibilitychange', onResume);
     return () => {
       stopped = true;
       clearInterval(timer);
+      window.removeEventListener('focus', onResume);
+      document.removeEventListener('visibilitychange', onResume);
     };
   }, [sheetStep, bcaQrisSession, submitting]);
 
@@ -2456,23 +2506,33 @@ export function TableOrderPage() {
                 <div className="cw-to-qris__code">
                   {bcaQrisLoading ? (
                     <p style={{ padding: '72px 12px', fontSize: '0.84rem', color: '#6e6e73' }}>
-                      Menyiapkan QRIS BCA...
+                      Menyiapkan kode QRIS...
                     </p>
-                  ) : (
+                  ) : qrisPayload ? (
                     <QrCodeSvg
                       value={qrisPayload}
                       size={210}
                       darkColor="#09090b"
                       label={`QRIS ${qrisInfo.acquirer} sebesar ${formatIDR(totals.total)}`}
                     />
-                  )}
+                  ) : qrisInfo.qrCodeUrl ? (
+                    <img
+                      src={qrisInfo.qrCodeUrl}
+                      alt={`QRIS ${qrisInfo.acquirer} sebesar ${formatIDR(totals.total)}`}
+                      width={210}
+                      height={210}
+                      style={{ display: 'block', borderRadius: 8 }}
+                    />
+                  ) : null}
                 </div>
 
                 <div className="cw-to-qris__status-pill" role="status" aria-live="polite">
                   <span className="cw-to-qris__pulse" aria-hidden="true" />
                   <span>
                     {qrisInfo.isAutoSnap
-                      ? `Menunggu verifikasi otomatis BCA · ${formatCountdown(qrisCountdown)}`
+                      ? qrisInfo.provider === 'midtrans'
+                        ? `${qrisInfo.mode === 'sandbox' ? 'Sandbox · ' : ''}Menunggu pembayaran otomatis · ${formatCountdown(qrisCountdown)}`
+                        : `Menunggu verifikasi otomatis BCA · ${formatCountdown(qrisCountdown)}`
                       : `Menunggu konfirmasi pembayaran · ${formatCountdown(qrisCountdown)}`}
                   </span>
                 </div>
