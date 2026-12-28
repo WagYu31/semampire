@@ -3529,6 +3529,18 @@
   display: flex;
   flex-direction: column;
   gap: 18px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sm-bi-board > *,
+.cw-pos-stack-lg > *,
+.sm-bi-bento-7-5 > *,
+.sm-bi-bento-5-7 > *,
+.sm-bi-bento-3 > *,
+.sm-bi-grid-2 > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .sm-bi-banner {
@@ -3736,6 +3748,8 @@
   color: #52525b;
   font-size: 0.7rem;
   font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Asymmetric 12-Col Bento Grids */
@@ -3772,6 +3786,8 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .sm-bi-card__head {
@@ -6602,16 +6618,19 @@
     display: none;
   }
   .sm-appr-seg {
+    width: 100%;
     max-width: 100%;
-    overflow-x: auto;
-    scrollbar-width: none;
-    white-space: nowrap;
-  }
-  .sm-appr-seg::-webkit-scrollbar {
-    display: none;
+    display: flex;
+    gap: 2px;
   }
   .sm-appr-seg__btn {
-    flex-shrink: 0;
+    flex: 1 1 auto;
+    padding: 0 6px;
+    gap: 4px;
+    font-size: 0.72rem;
+    justify-content: center;
+    white-space: nowrap;
+    min-width: 0;
   }
   .sm-appr-search {
     width: 100%;
@@ -7278,16 +7297,89 @@
     border-radius: 16px;
   }
 
-  .sm-bi-filter-row,
-  .sm-bi-filter-row--facets {
+  .sm-bi-filter-row {
     flex-direction: column;
     align-items: stretch;
-    gap: 8px;
+    gap: 10px;
   }
 
   .sm-bi-filter-group {
     width: 100%;
-    flex-wrap: wrap;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .sm-bi-seg {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+    width: 100%;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .sm-bi-seg::-webkit-scrollbar {
+    display: none;
+  }
+
+  .sm-bi-seg button {
+    flex-shrink: 0;
+    padding: 6px 10px;
+    font-size: 0.75rem;
+  }
+
+  .sm-bi-date-range {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    width: 100%;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .sm-bi-date-field {
+    width: 100%;
+    min-width: 0;
+    padding: 5px 8px;
+  }
+
+  .sm-bi-date-field input {
+    min-width: 0;
+    width: 100%;
+    font-size: 0.74rem;
+  }
+
+  .sm-bi-filter-row--facets {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    padding-block-start: 10px;
+  }
+
+  .sm-bi-select-pill {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+    padding: 7px 10px;
+    min-width: 0;
+    width: 100%;
+  }
+
+  .sm-bi-select-pill span {
+    font-size: 0.63rem;
+  }
+
+  .sm-bi-select-pill select {
+    width: 100%;
+    min-width: 0;
+    padding: 2px 0;
+    font-size: 0.77rem;
+  }
+
+  .sm-bi-reset-btn {
+    grid-column: 1 / -1;
+    justify-content: center;
+    margin-inline-start: 0;
   }
 
   .sm-bi-tabs {
@@ -7305,13 +7397,6 @@
     flex-shrink: 0;
   }
 
-  .sm-bi-select,
-  .sm-bi-date-input {
-    width: 100%;
-    min-width: 0;
-    flex: 1 1 140px;
-  }
-
   .sm-bi-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
@@ -7320,23 +7405,57 @@
   .sm-bi-kpi {
     padding: 13px 13px;
     border-radius: 15px;
+    min-width: 0;
+    overflow: hidden;
   }
 
-  .sm-bi-kpi--profit {
-    grid-column: 1 / -1;
+  .sm-bi-kpi__head {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .sm-bi-kpi__title {
+    font-size: 0.72rem;
+    gap: 6px;
+  }
+
+  .sm-bi-kpi__body {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
   }
 
   .sm-bi-kpi strong {
-    font-size: 1.18rem;
+    font-size: 1.15rem;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  .sm-bi-kpi--profit strong {
-    font-size: 1.44rem;
+  .sm-bi-spark {
+    width: 100%;
+    max-width: 100%;
+    height: 24px;
+    overflow: hidden;
+  }
+
+  .sm-bi-bento-7-5,
+  .sm-bi-bento-5-7,
+  .sm-bi-bento-3,
+  .sm-bi-grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
   }
 
   .sm-bi-card {
     padding: 15px 14px;
     border-radius: 16px;
+  }
+
+  .sm-bi-float-tip {
+    min-inline-size: 168px;
+    max-inline-size: calc(100% - 16px);
+    font-size: 0.7rem;
   }
 
   .sm-bi-card__head {
@@ -7379,10 +7498,6 @@
   .sm-sh-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
-  }
-
-  .sm-sh-kpi-grid .sm-bi-kpi--profit {
-    grid-column: 1 / -1;
   }
 
   .sm-sh-live-bar {
@@ -7471,14 +7586,28 @@
     gap: 10px;
   }
 
-  .sm-inv-kpis > :first-child,
   .sm-inv-kpis--3 > :first-child {
     grid-column: 1 / -1;
   }
 
   .sm-inv-kpi {
-    padding: 14px;
+    padding: 13px 13px;
     border-radius: 15px;
+    min-width: 0;
+  }
+
+  .sm-inv-kpi strong {
+    font-size: 1.18rem;
+  }
+
+  .sm-inv-seg-bar {
+    width: 100%;
+    max-width: 100%;
+    scrollbar-width: none;
+  }
+
+  .sm-inv-seg-bar::-webkit-scrollbar {
+    display: none;
   }
 
   .sm-inv-toolbar {
@@ -7487,24 +7616,28 @@
     gap: 10px;
   }
 
-  .sm-inv-seg {
-    max-width: 100%;
-    overflow-x: auto;
-    scrollbar-width: none;
-    white-space: nowrap;
+  .sm-inv-search {
+    flex: 0 0 auto;
+    height: 40px;
+    width: 100%;
+    max-width: none;
+    min-width: 0;
   }
 
-  .sm-inv-seg::-webkit-scrollbar {
+  .sm-inv-chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    width: 100%;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+
+  .sm-inv-chips::-webkit-scrollbar {
     display: none;
   }
 
-  .sm-inv-seg button {
+  .sm-inv-chip {
     flex-shrink: 0;
-  }
-
-  .sm-inv-search {
-    width: 100%;
-    min-width: 0;
   }
 
   /* Convert Bahan Baku / Stok Porsi / Pengeluaran tables into native iOS cards on phone */
@@ -7567,7 +7700,7 @@
     height: 42px;
   }
 
-  /* 5. AKUN STAF & KASIR (PosUsersView) */
+  /* 5. AKUN STAF & KASIR (PosUsersView) — Native Mobile Staff Cards */
   .cw-pos-panel-card {
     padding: 15px 14px;
     border-radius: 16px;
@@ -7586,14 +7719,108 @@
     min-width: 0;
   }
 
+  .cw-pos-users-table-wrap {
+    border: 0;
+    background: transparent;
+    overflow: visible;
+  }
+
+  .cw-pos-users-table,
+  .cw-pos-users-table tbody {
+    display: block;
+    width: 100%;
+  }
+
+  .cw-pos-users-table thead {
+    display: none;
+  }
+
+  .cw-pos-users-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .cw-pos-users-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px 10px;
+    align-items: center;
+    padding: 13px 14px;
+    border-radius: 14px;
+    background: #fafafa;
+    border: 1px solid rgba(0, 0, 0, 0.07);
+  }
+
+  .cw-pos-users-table tbody td {
+    display: block;
+    padding: 0;
+    border: 0;
+    background: transparent !important;
+  }
+
+  .cw-pos-users-table tbody td:nth-child(1) {
+    grid-column: 1;
+    grid-row: 1;
+    font-size: 0.92rem;
+  }
+
+  .cw-pos-users-table tbody td:nth-child(3) {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+  }
+
+  .cw-pos-users-table tbody td:nth-child(2) {
+    grid-column: 1;
+    grid-row: 2;
+    font-size: 0.78rem;
+    color: #6e6e73;
+  }
+
+  .cw-pos-users-table tbody td:nth-child(2)::before {
+    content: '@';
+  }
+
+  .cw-pos-users-table tbody td:nth-child(5) {
+    grid-column: 2;
+    grid-row: 2;
+    justify-self: end;
+  }
+
+  .cw-pos-users-table tbody td:nth-child(4) {
+    grid-column: 1;
+    grid-row: 3;
+    padding-top: 8px;
+    border-top: 1px solid rgba(0, 0, 0, 0.06);
+  }
+
+  .cw-pos-users-table tbody td:nth-child(4) .cw-select {
+    width: 100%;
+    min-height: 34px;
+  }
+
+  .cw-pos-users-table tbody td:nth-child(6) {
+    grid-column: 2;
+    grid-row: 3;
+    padding-top: 8px;
+    border-top: 1px solid rgba(0, 0, 0, 0.06);
+    justify-self: end;
+  }
+
+  .cw-pos-users-table tbody td:nth-child(6) .cw-pos-table-btn {
+    min-height: 34px;
+    padding: 0 12px;
+  }
+
   /* Compact table touch scroll for remaining compact logs */
   .cw-pos-table-wrap {
     border-radius: 14px;
     -webkit-overflow-scrolling: touch;
   }
 
-  .cw-pos-table th,
-  .cw-pos-table td {
+  .cw-pos-table:not(.cw-pos-users-table) th,
+  .cw-pos-table:not(.cw-pos-users-table) td {
     padding: 10px 10px;
     font-size: 0.78rem;
   }

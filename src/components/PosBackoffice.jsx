@@ -2103,8 +2103,8 @@ export function PosUsersView({ currentUserId, embedded = false }) {
             </div>
           </form>
 
-          <div className="cw-pos-table-wrap">
-            <table className="cw-pos-table">
+          <div className="cw-pos-table-wrap cw-pos-users-table-wrap">
+            <table className="cw-pos-table cw-pos-users-table">
               <thead>
                 <tr>
                   <th scope="col">Nama</th>

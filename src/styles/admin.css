@@ -3855,20 +3855,17 @@
   }
 
   .sm-ord-kpi {
-    padding: 14px 14px;
+    padding: 13px 13px;
     border-radius: 15px;
-  }
-
-  .sm-ord-kpi--hero {
-    grid-column: 1 / -1;
+    min-width: 0;
   }
 
   .sm-ord-kpi strong {
-    font-size: 1.24rem;
+    font-size: 1.22rem;
   }
 
   .sm-ord-kpi--hero strong {
-    font-size: 1.5rem;
+    font-size: 1.26rem;
   }
 
   .sm-ord-pills {
@@ -4147,8 +4144,8 @@
 
   .sm-adm-photo-preview {
     width: 100%;
-    max-width: 240px;
-    height: 140px;
+    max-width: 100%;
+    height: 164px;
   }
 
   .sm-adm-upload-btn {
