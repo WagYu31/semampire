@@ -1705,6 +1705,98 @@
   color: #ff8c52;
 }
 
+/* 2-Step Intuitive Branch & Service Picker */
+.cw-to-loc-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.cw-to-loc-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cw-to-loc-step {
+  font-size: 0.72rem;
+  font-weight: 750;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #6e6e73;
+}
+
+.cw-to-branch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  inline-size: 100%;
+}
+
+.cw-to-loc-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 15px;
+  border-radius: 18px;
+  background: var(--to-bg);
+  border: 0.5px solid rgba(0, 0, 0, 0.07);
+}
+
+.cw-to-loc-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cw-to-loc-alt-btn {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  inline-size: 100%;
+  padding: 13px 14px;
+  border-radius: 16px;
+  border: 1px solid rgba(0, 0, 0, 0.09);
+  background: #ffffff;
+  color: var(--to-ink);
+  text-align: left;
+  transition: transform 0.12s ease, border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.cw-to-loc-alt-btn:active {
+  transform: scale(0.98);
+}
+
+.cw-to-loc-alt-btn__copy {
+  flex: 1;
+  min-inline-size: 0;
+}
+
+.cw-to-loc-alt-btn__copy strong {
+  display: block;
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--to-ink);
+}
+
+.cw-to-loc-alt-btn__copy small {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.74rem;
+  color: var(--to-muted);
+}
+
+.cw-to-loc-alt-btn__cta {
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--to-bg);
+  color: var(--to-ink);
+  font-size: 0.76rem;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
 /* ===========================
    8. LIVE ORDER TRACKER, RIWAYAT & MEMBER CLUB (Apple Grouped Inset Style)
    =========================== */

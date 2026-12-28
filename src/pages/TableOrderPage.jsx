@@ -338,30 +338,6 @@ export function TableOrderPage() {
         ? false
         : !tableNumber && modeParam === 'pickup';
   const hasOrderDestination = Boolean(tableNumber) || isPickupMode;
-  const anyTableBranch =
-    branchServiceModes['blok-m'] !== 'pickup_only' || branchServiceModes.subud !== 'pickup_only';
-  const pickupBranches = useMemo(
-    () =>
-      [
-        {
-          slug: 'blok-m',
-          name: 'Blok M',
-          sub:
-            branchServiceModes['blok-m'] === 'pickup_only'
-              ? 'Ambil di Slow Bar · Tidak Diantar'
-              : 'Ambil di Slow Bar',
-        },
-        {
-          slug: 'subud',
-          name: 'Wisma Subud',
-          sub:
-            branchServiceModes.subud === 'pickup_only'
-              ? 'Ambil di Bar · Tidak Diantar'
-              : 'Ambil di Bar',
-        },
-      ].filter((b) => branchServiceModes[b.slug] !== 'table_only'),
-    [branchServiceModes]
-  );
   usePageTitle(
     tableNumber ? `Pesan Meja ${tableNumber}` : isPickupMode ? 'Ambil di Bar' : 'Order Semampire'
   );
@@ -380,6 +356,7 @@ export function TableOrderPage() {
   const [qrisCountdown, setQrisCountdown] = useState(300);
 
   const [tableModalOpen, setTableModalOpen] = useState(false);
+  const [modalBranch, setModalBranch] = useState('blok-m');
   const [pendingReviewAfterTable, setPendingReviewAfterTable] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraStatus, setCameraStatus] = useState('');
@@ -676,12 +653,13 @@ export function TableOrderPage() {
     const dlg = tableDialogRef.current;
     if (!dlg) return;
     if (tableModalOpen && !dlg.open) {
+      setModalBranch(activeOutletSlug);
       dlg.showModal();
     } else if (!tableModalOpen && dlg.open) {
       stopCamera();
       dlg.close();
     }
-  }, [tableModalOpen, stopCamera]);
+  }, [tableModalOpen, stopCamera, activeOutletSlug]);
 
   const selectTableNumber = useCallback(
     (num, explicitBranch = '') => {
@@ -1359,10 +1337,28 @@ export function TableOrderPage() {
               className={`cw-to-table-btn${hasOrderDestination ? ' cw-to-table-btn--set' : ''}`}
               onClick={() => setTableModalOpen(true)}
             >
-              {isPickupMode ? <IconCoffee size={15} /> : <IconQrCode size={15} />}
+              {isPickupMode ? <IconCoffee size={14} /> : <IconQrCode size={14} />}
               <span>
-                {tableNumber ? `Meja ${tableNumber}` : isPickupMode ? 'Ambil di Bar' : 'Scan / Pick-Up'}
+                {tableNumber
+                  ? `${OUTLET_LABELS[activeOutletSlug] || 'Blok M'} · Meja ${tableNumber}`
+                  : isPickupMode
+                    ? `${OUTLET_LABELS[activeOutletSlug] || 'Blok M'} · Ambil di Bar`
+                    : 'Pilih Lokasi'}
               </span>
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+                style={{ opacity: 0.72, flexShrink: 0 }}
+              >
+                <path d="m6 9 6 6 6-6" />
+              </svg>
             </button>
           </div>
         </header>
@@ -2072,26 +2068,15 @@ export function TableOrderPage() {
             </button>
             <div className="cw-to-dialog__head">
               <div>
-                <p className="cw-to-dialog__eyebrow">Mode Pesanan</p>
+                <p className="cw-to-dialog__eyebrow">Lokasi &amp; Cara Pesan</p>
                 <h1 id="to-scan-title" className="cw-to-dialog__title">
-                  {anyTableBranch && pickupBranches.length > 0
-                    ? 'Scan QR atau Ambil di Bar'
-                    : anyTableBranch
-                      ? 'Scan QR Meja'
-                      : 'Pilih Cabang · Ambil di Bar'}
+                  Pilih Cabang Semampire
                 </h1>
-                <p>
-                  {anyTableBranch && pickupBranches.length > 0
-                    ? 'Scan QR untuk cabang layanan antar meja, atau pilih Ambil di Bar.'
-                    : anyTableBranch
-                      ? 'Scan stiker QR di meja Anda agar pesanan langsung diantar.'
-                      : 'Pesanan diambil sendiri di bar setelah nama Anda dipanggil barista.'}
-                </p>
               </div>
               <button
                 type="button"
                 className="cw-to-dialog__close"
-                aria-label="Tutup mode pesanan"
+                aria-label="Tutup pilihan cabang"
                 onClick={closeTableSheet}
               >
                 <IconClose size={16} />
@@ -2100,103 +2085,161 @@ export function TableOrderPage() {
           </div>
 
           <div className="cw-to-dialog__scroll">
-            {(tableNumber || isPickupMode) && (
-            <div className="cw-to-verified-pill" role="status">
-              <IconCheck size={14} />
-              <span>
-                {tableNumber ? (
-                  <>
-                    Terhubung ke <strong>Meja {tableNumber}</strong> ·{' '}
-                    {OUTLET_LABELS[activeOutletSlug] || 'Blok M'}
-                  </>
-                ) : (
-                  <>
-                    Mode <strong>Ambil di Bar</strong> ·{' '}
-                    {OUTLET_LABELS[activeOutletSlug] || 'Blok M'} (tanpa QR)
-                  </>
-                )}
-              </span>
-            </div>
-          )}
+            {(() => {
+              const selectedMode = branchServiceModes[modalBranch] || 'both';
+              const selectedName = OUTLET_LABELS[modalBranch] || 'Blok M';
+              const isSeatedHere = Boolean(tableNumber) && activeOutletSlug === modalBranch && selectedMode !== 'pickup_only';
+              const branchOptions = [
+                { slug: 'blok-m', name: 'Blok M', mode: branchServiceModes['blok-m'] || 'both' },
+                { slug: 'subud', name: 'Wisma Subud', mode: branchServiceModes.subud || 'both' },
+              ];
+              const modeSubtitle = (m) =>
+                m === 'pickup_only'
+                  ? 'Ambil sendiri di bar'
+                  : m === 'table_only'
+                    ? 'Diantar ke meja'
+                    : 'Meja / Ambil di bar';
 
-          {anyTableBranch && (
-            <div className="cw-to-scanner">
-              {cameraActive ? (
-                <div className="cw-to-scanner__active">
-                  <div className="cw-to-scanner__frame">
-                    <video ref={videoRef} playsInline muted className="cw-to-scanner__video" />
-                    <span className="cw-to-scanner__reticle" aria-hidden="true">
-                      <span className="cw-to-scanner__beam" />
-                    </span>
+              return (
+                <div className="cw-to-loc-flow">
+                  <div className="cw-to-loc-section">
+                    <span className="cw-to-loc-step">1. Cabang yang Anda kunjungi</span>
+                    <div className="cw-to-pickup-branches" role="group" aria-label="Pilih cabang">
+                      {branchOptions.map((b) => {
+                        const isSelected = modalBranch === b.slug;
+                        return (
+                          <button
+                            key={b.slug}
+                            type="button"
+                            className={`cw-to-pickup-branch${isSelected ? ' cw-to-pickup-branch--active' : ''}`}
+                            aria-pressed={isSelected}
+                            onClick={() => {
+                              stopCamera();
+                              setCameraStatus('');
+                              setModalBranch(b.slug);
+                            }}
+                          >
+                            <span className="cw-to-branch-head">
+                              <strong>{b.name}</strong>
+                              {isSelected && <IconCheck size={14} />}
+                            </span>
+                            <small>{modeSubtitle(b.mode)}</small>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                  <p className="cw-to-scanner__live-hint">
-                    Posisikan stiker QR meja tepat di dalam kotak pemindai...
-                  </p>
-                  <button
-                    type="button"
-                    className="cw-to-scanner__stop"
-                    onClick={stopCamera}
-                  >
-                    Tutup Kamera
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  className="cw-to-scanner__hero"
-                  autoFocus
-                  onClick={startQrCamera}
-                >
-                  <span className="cw-to-scanner__hero-icon" aria-hidden="true">
-                    <IconQrCode size={22} />
-                  </span>
-                  <span className="cw-to-scanner__hero-copy">
-                    <strong>{tableNumber ? 'Pindah / Scan Ulang Meja' : 'Duduk di Meja · Scan QR'}</strong>
-                    <small>Pesanan diantar langsung ke meja Anda</small>
-                  </span>
-                  <span className="cw-to-scanner__hero-cta">Scan</span>
-                </button>
-              )}
-              {cameraStatus && (
-                <p className="cw-to-scanner__status" role="status">
-                  {cameraStatus}
-                </p>
-              )}
-            </div>
-          )}
 
-          {anyTableBranch && pickupBranches.length > 0 && (
-            <div className="cw-to-sheet-divider" aria-hidden="true">
-              <span>atau ambil sendiri di bar</span>
-            </div>
-          )}
+                  <div className="cw-to-loc-section">
+                    <span className="cw-to-loc-step">2. Cara pesan di {selectedName}</span>
 
-          {pickupBranches.length > 0 && (
-            <div className="cw-to-pickup-box">
-              <div className="cw-to-pickup-box__head">
-                <span className="cw-to-pickup-box__icon" aria-hidden="true">
-                  <IconCoffee size={18} />
-                </span>
-                <div>
-                  <strong>Pesan Tanpa Scan QR · Ambil di Bar</strong>
-                  <p>Pilih cabang lokasi Anda — barista memanggil nama Anda saat minuman siap.</p>
+                    {selectedMode === 'pickup_only' ? (
+                      <div className="cw-to-loc-panel">
+                        <div className="cw-to-pickup-box__head">
+                          <span className="cw-to-pickup-box__icon" aria-hidden="true">
+                            <IconCoffee size={18} />
+                          </span>
+                          <div>
+                            <strong>Ambil Sendiri di Bar</strong>
+                            <p>
+                              Pesan langsung dari HP, lalu ambil di bar saat nama Anda dipanggil barista.
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="cw-to-btn-primary"
+                          onClick={() => selectPickupOutlet(modalBranch)}
+                        >
+                          Lanjut Pesan di {selectedName}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="cw-to-loc-actions">
+                        {isSeatedHere && (
+                          <div className="cw-to-verified-pill" role="status">
+                            <IconCheck size={14} />
+                            <span>
+                              Terhubung ke <strong>Meja {tableNumber}</strong> · {selectedName}
+                            </span>
+                          </div>
+                        )}
+
+                        <div className="cw-to-scanner">
+                          {cameraActive ? (
+                            <div className="cw-to-scanner__active">
+                              <div className="cw-to-scanner__frame">
+                                <video ref={videoRef} playsInline muted className="cw-to-scanner__video" />
+                                <span className="cw-to-scanner__reticle" aria-hidden="true">
+                                  <span className="cw-to-scanner__beam" />
+                                </span>
+                              </div>
+                              <p className="cw-to-scanner__live-hint">
+                                Arahkan kamera ke stiker QR di meja Anda...
+                              </p>
+                              <button
+                                type="button"
+                                className="cw-to-scanner__stop"
+                                onClick={stopCamera}
+                              >
+                                Tutup Kamera
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="cw-to-scanner__hero"
+                              onClick={startQrCamera}
+                            >
+                              <span className="cw-to-scanner__hero-icon" aria-hidden="true">
+                                <IconQrCode size={22} />
+                              </span>
+                              <span className="cw-to-scanner__hero-copy">
+                                <strong>{isSeatedHere ? 'Ganti Meja · Scan QR' : 'Scan QR di Meja'}</strong>
+                                <small>Pesanan diantar langsung ke meja Anda</small>
+                              </span>
+                              <span className="cw-to-scanner__hero-cta">Scan</span>
+                            </button>
+                          )}
+                          {cameraStatus && (
+                            <p className="cw-to-scanner__status" role="status">
+                              {cameraStatus}
+                            </p>
+                          )}
+                        </div>
+
+                        {selectedMode === 'both' && (
+                          <button
+                            type="button"
+                            className="cw-to-loc-alt-btn"
+                            onClick={() => selectPickupOutlet(modalBranch)}
+                          >
+                            <span className="cw-to-pickup-box__icon" aria-hidden="true">
+                              <IconCoffee size={17} />
+                            </span>
+                            <span className="cw-to-loc-alt-btn__copy">
+                              <strong>Ambil Sendiri di Bar</strong>
+                              <small>Tanpa scan QR — nama dipanggil saat siap</small>
+                            </span>
+                            <span className="cw-to-loc-alt-btn__cta">Pilih</span>
+                          </button>
+                        )}
+
+                        {isSeatedHere && (
+                          <button
+                            type="button"
+                            className="cw-btn cw-btn--subtle"
+                            onClick={closeTableSheet}
+                          >
+                            Lanjut Pesan (Meja {tableNumber})
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
-              <div className="cw-to-pickup-branches">
-                {pickupBranches.map((b) => (
-                  <button
-                    key={b.slug}
-                    type="button"
-                    className={`cw-to-pickup-branch${isPickupMode && activeOutletSlug === b.slug ? ' cw-to-pickup-branch--active' : ''}`}
-                    onClick={() => selectPickupOutlet(b.slug)}
-                  >
-                    <strong>{b.name}</strong>
-                    <small>{b.sub}</small>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
+              );
+            })()}
           </div>
         </div>
       </dialog>
