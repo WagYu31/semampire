@@ -208,6 +208,8 @@ async function getFeatureFlags(clientOrPool = pool) {
   return {
     loyaltyPointsEnabled: raw.loyaltyPointsEnabled !== false,
     pointsPerAmount: Math.max(1000, Math.round(Number(raw.pointsPerAmount) || 10000)),
+    pointsRewardTarget: Math.min(500, Math.max(1, Math.round(Number(raw.pointsRewardTarget) || 10))),
+    pointsRewardLabel: String(raw.pointsRewardLabel || '1 Minuman Gratis').trim().slice(0, 60) || '1 Minuman Gratis',
     qrisStaticBlokM: String(raw.qrisStaticBlokM || '').trim().slice(0, 600),
     qrisStaticSubud: String(raw.qrisStaticSubud || '').trim().slice(0, 600),
   };
@@ -2093,6 +2095,14 @@ export async function handleRequest(req, res) {
           body.value.pointsPerAmount !== undefined
             ? Math.max(1000, Math.round(Number(body.value.pointsPerAmount) || 10000))
             : prevFeatures.pointsPerAmount,
+        pointsRewardTarget:
+          body.value.pointsRewardTarget !== undefined
+            ? Math.min(500, Math.max(1, Math.round(Number(body.value.pointsRewardTarget) || 10)))
+            : prevFeatures.pointsRewardTarget,
+        pointsRewardLabel:
+          body.value.pointsRewardLabel !== undefined
+            ? String(body.value.pointsRewardLabel || '').trim().slice(0, 60) || '1 Minuman Gratis'
+            : prevFeatures.pointsRewardLabel,
         qrisStaticBlokM: qrisBlokM,
         qrisStaticSubud: qrisSubud,
       };
@@ -2105,6 +2115,65 @@ export async function handleRequest(req, res) {
     );
     broadcastSse('cms-updated', { key });
     return sendJson(req, res, 200, { ok: true, key, value: valueToSave });
+  }
+
+  // --- OWNER LOYALTY MEMBER & POINTS MANAGEMENT ---
+  if (method === 'GET' && pathname === '/api/admin/customers') {
+    if (!requireRole(user, ['owner'], req, res)) return;
+    const { rows } = await pool.query(
+      `SELECT c.id, c.name, c.phone, c.points, c.created_at,
+              COUNT(o.id) FILTER (WHERE o.payment_paid = TRUE AND o.status NOT IN ('voided', 'refunded'))::int AS order_count,
+              COALESCE(SUM(o.total) FILTER (WHERE o.payment_paid = TRUE AND o.status NOT IN ('voided', 'refunded')), 0)::int AS total_spent
+       FROM customers c
+       LEFT JOIN orders o ON o.customer_id = c.id
+       GROUP BY c.id
+       ORDER BY c.points DESC, c.created_at DESC
+       LIMIT 200`
+    );
+    const totalPoints = rows.reduce((s, r) => s + (Number(r.points) || 0), 0);
+    return sendJson(req, res, 200, {
+      summary: { totalMembers: rows.length, totalPoints },
+      customers: rows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        phone: r.phone,
+        points: Number(r.points) || 0,
+        orderCount: Number(r.order_count) || 0,
+        totalSpent: Number(r.total_spent) || 0,
+        createdAt: r.created_at,
+      })),
+    });
+  }
+
+  const custPointsMatch = pathname.match(/^\/api\/admin\/customers\/(\d+)\/points$/);
+  if (method === 'POST' && custPointsMatch) {
+    if (!requireRole(user, ['owner'], req, res)) return;
+    const custId = Number(custPointsMatch[1]);
+    const body = await readBody(req);
+    const delta = Math.round(Number(body.delta));
+    if (!Number.isFinite(delta) || delta === 0 || Math.abs(delta) > 10000) {
+      return sendJson(req, res, 400, { error: 'Jumlah perubahan poin tidak valid.' });
+    }
+    const { rows: exists } = await pool.query('SELECT id, name, phone, points FROM customers WHERE id = $1', [custId]);
+    if (!exists[0]) return sendJson(req, res, 404, { error: 'Member tidak ditemukan.' });
+    const { rows: updated } = await pool.query(
+      'UPDATE customers SET points = points + $1 WHERE id = $2 AND points + $1 >= 0 RETURNING id, name, phone, points',
+      [delta, custId]
+    );
+    if (!updated[0]) {
+      return sendJson(req, res, 400, {
+        error: `Saldo poin ${exists[0].name} (${exists[0].points} poin) tidak mencukupi.`,
+      });
+    }
+    return sendJson(req, res, 200, {
+      ok: true,
+      customer: {
+        id: updated[0].id,
+        name: updated[0].name,
+        phone: updated[0].phone,
+        points: Number(updated[0].points) || 0,
+      },
+    });
   }
 
   if (method === 'POST' && pathname === '/api/admin/products') {

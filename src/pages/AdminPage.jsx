@@ -305,10 +305,23 @@ export function AdminPage() {
   const [featuresDraft, setFeaturesDraft] = useState({
     loyaltyPointsEnabled: true,
     pointsPerAmount: 10000,
+    pointsRewardTarget: 10,
+    pointsRewardLabel: '1 Minuman Gratis',
     qrisStaticBlokM: '',
     qrisStaticSubud: '',
   });
   const [togglingLoyalty, setTogglingLoyalty] = useState(false);
+  const [loyaltyPanelOpen, setLoyaltyPanelOpen] = useState(false);
+  const [loyaltyRuleDraft, setLoyaltyRuleDraft] = useState({
+    pointsPerAmount: '10000',
+    pointsRewardTarget: '10',
+    pointsRewardLabel: '1 Minuman Gratis',
+  });
+  const [savingLoyaltyRules, setSavingLoyaltyRules] = useState(false);
+  const [loyaltyCustomers, setLoyaltyCustomers] = useState([]);
+  const [loyaltySummary, setLoyaltySummary] = useState({ totalMembers: 0, totalPoints: 0 });
+  const [loyaltyQuery, setLoyaltyQuery] = useState('');
+  const [adjustingCustId, setAdjustingCustId] = useState(null);
   const [qrisPanelOpen, setQrisPanelOpen] = useState(false);
   const [qrisDraftBlokM, setQrisDraftBlokM] = useState('');
   const [qrisDraftSubud, setQrisDraftSubud] = useState('');
@@ -395,11 +408,12 @@ export function AdminPage() {
     setLoading(true);
     setErrorMsg('');
     try {
-      const [data, ordersRes, tablesRes, shiftsRes] = await Promise.all([
+      const [data, ordersRes, tablesRes, shiftsRes, custRes] = await Promise.all([
         posApi.getAdminOverview(),
         posApi.getOrders('all'),
         posApi.publicTables(),
         posApi.getShifts('all'),
+        isOwner ? posApi.getAdminCustomers().catch(() => null) : Promise.resolve(null),
       ]);
       setStats(data.stats);
       setLandingDraft(data.landing);
@@ -408,14 +422,28 @@ export function AdminPage() {
       if (data.features && typeof data.features === 'object') {
         const qBlokM = String(data.features.qrisStaticBlokM || '');
         const qSubud = String(data.features.qrisStaticSubud || '');
+        const perAmt = Number(data.features.pointsPerAmount) || 10000;
+        const rewardTarget = Number(data.features.pointsRewardTarget) || 10;
+        const rewardLabel = String(data.features.pointsRewardLabel || '1 Minuman Gratis');
         setFeaturesDraft({
           loyaltyPointsEnabled: data.features.loyaltyPointsEnabled !== false,
-          pointsPerAmount: Number(data.features.pointsPerAmount) || 10000,
+          pointsPerAmount: perAmt,
+          pointsRewardTarget: rewardTarget,
+          pointsRewardLabel: rewardLabel,
           qrisStaticBlokM: qBlokM,
           qrisStaticSubud: qSubud,
         });
+        setLoyaltyRuleDraft({
+          pointsPerAmount: String(perAmt),
+          pointsRewardTarget: String(rewardTarget),
+          pointsRewardLabel: rewardLabel,
+        });
         setQrisDraftBlokM(qBlokM);
         setQrisDraftSubud(qSubud);
+      }
+      if (custRes) {
+        setLoyaltyCustomers(Array.isArray(custRes.customers) ? custRes.customers : []);
+        setLoyaltySummary(custRes.summary || { totalMembers: 0, totalPoints: 0 });
       }
       setProductsList(Array.isArray(data.products) ? data.products : []);
       setIngredientsList(Array.isArray(data.ingredients) ? data.ingredients : []);
@@ -437,7 +465,7 @@ export function AdminPage() {
     } finally {
       setLoading(false);
     }
-  }, [canAccessAdmin]);
+  }, [canAccessAdmin, isOwner]);
 
   useEffect(() => {
     if (canAccessAdmin) loadAdminData();
@@ -674,6 +702,75 @@ export function AdminPage() {
       setTogglingLoyalty(false);
     }
   };
+
+  const handleSaveLoyaltyRules = async (e) => {
+    e.preventDefault();
+    if (!isOwner || savingLoyaltyRules) return;
+    const perAmt = Math.max(1000, Math.round(Number(String(loyaltyRuleDraft.pointsPerAmount).replace(/\D/g, '')) || 10000));
+    const target = Math.min(500, Math.max(1, Math.round(Number(String(loyaltyRuleDraft.pointsRewardTarget).replace(/\D/g, '')) || 10)));
+    const label = String(loyaltyRuleDraft.pointsRewardLabel || '').trim() || '1 Minuman Gratis';
+    setSavingLoyaltyRules(true);
+    try {
+      const next = {
+        ...featuresDraft,
+        pointsPerAmount: perAmt,
+        pointsRewardTarget: target,
+        pointsRewardLabel: label,
+      };
+      const res = await posApi.saveAdminSetting('features', next);
+      if (res?.value) setFeaturesDraft(res.value);
+      await refreshCms();
+      showToast('Aturan Poin Diperbarui', `1 poin tiap ${formatIDR(perAmt)} · Tukar ${target} poin → ${label}`);
+    } catch (err) {
+      uiToast.error('Gagal menyimpan aturan poin', err.message);
+    } finally {
+      setSavingLoyaltyRules(false);
+    }
+  };
+
+  const handleAdjustCustomerPoints = async (cust, delta, actionLabel = '') => {
+    if (!isOwner || adjustingCustId) return;
+    if (delta < -1) {
+      const ok = await confirm({
+        title: `Tukar ${Math.abs(delta)} Poin ${cust.name}?`,
+        message: `Saldo poin akan berkurang dari ${cust.points} menjadi ${cust.points + delta} poin (${actionLabel || featuresDraft.pointsRewardLabel}).`,
+        detail: `${cust.name} · ${cust.phone}`,
+        confirmLabel: 'Konfirmasi Tukar',
+        tone: 'primary',
+      });
+      if (!ok) return;
+    }
+    setAdjustingCustId(cust.id);
+    try {
+      const res = await posApi.adjustCustomerPoints(cust.id, { delta, reason: actionLabel });
+      const nextPts = res?.customer?.points ?? Math.max(0, cust.points + delta);
+      setLoyaltyCustomers((prev) =>
+        prev.map((c) => (c.id === cust.id ? { ...c, points: nextPts } : c))
+      );
+      setLoyaltySummary((prev) => ({
+        ...prev,
+        totalPoints: Math.max(0, prev.totalPoints + delta),
+      }));
+      showToast(
+        delta < 0 ? 'Poin Ditukar' : 'Poin Ditambahkan',
+        `${cust.name}: ${delta > 0 ? `+${delta}` : delta} poin (saldo ${nextPts} poin)`
+      );
+    } catch (err) {
+      uiToast.error('Gagal memperbarui poin', err.message);
+    } finally {
+      setAdjustingCustId(null);
+    }
+  };
+
+  const filteredLoyaltyCustomers = useMemo(() => {
+    const q = loyaltyQuery.trim().toLowerCase();
+    if (!q) return loyaltyCustomers;
+    return loyaltyCustomers.filter(
+      (c) =>
+        String(c.name || '').toLowerCase().includes(q) ||
+        String(c.phone || '').toLowerCase().includes(q)
+    );
+  }, [loyaltyCustomers, loyaltyQuery]);
 
   const handleSaveOutlets = async (e) => {
     e.preventDefault();
@@ -1598,133 +1695,289 @@ export function AdminPage() {
                   </header>
 
                   {stats && (
-                    <div className="sm-adm-kpis">
-                      <div className="sm-adm-kpi sm-adm-kpi--accent">
-                        <div className="sm-adm-kpi__top">
+                    <div className="sm-ord-kpis">
+                      <div className="sm-ord-kpi sm-ord-kpi--hero">
+                        <div className="sm-ord-kpi__top">
                           <span>Pesan Baru</span>
-                          <span className="sm-adm-kpi__icon">
-                            <IconInbox size={16} />
+                          <span className="sm-ord-kpi__icon">
+                            <IconInbox size={15} />
                           </span>
                         </div>
-                        <strong>{newInqCount}</strong>
-                        <small>Menunggu tindak lanjut dari /kontak</small>
+                        <strong className="cw-pos-tabular">{newInqCount}</strong>
+                        <small>{newInqCount > 0 ? 'Menunggu tindak lanjut' : 'Semua pesan tertangani'}</small>
                       </div>
-                      <div className="sm-adm-kpi">
-                        <div className="sm-adm-kpi__top">
-                          <span>Katalog Menu Aktif</span>
-                          <span className="sm-adm-kpi__icon">
-                            <IconCoffee size={16} />
+                      <div className="sm-ord-kpi">
+                        <div className="sm-ord-kpi__top">
+                          <span>Katalog Menu</span>
+                          <span className="sm-ord-kpi__icon">
+                            <IconCoffee size={15} />
                           </span>
                         </div>
-                        <strong>
+                        <strong className="cw-pos-tabular">
                           {stats.activeProducts} / {stats.totalProducts}
                         </strong>
-                        <small>Live di website, QR meja &amp; kasir</small>
+                        <small>Aktif di web, QR meja &amp; kasir</small>
                       </div>
-                      <div className="sm-adm-kpi">
-                        <div className="sm-adm-kpi__top">
-                          <span>Lokasi &amp; Cerita</span>
-                          <span className="sm-adm-kpi__icon">
-                            <IconMapPin size={16} />
+                      <div className="sm-ord-kpi">
+                        <div className="sm-ord-kpi__top">
+                          <span>Outlet &amp; Cerita</span>
+                          <span className="sm-ord-kpi__icon">
+                            <IconMapPin size={15} />
                           </span>
                         </div>
-                        <strong>
+                        <strong className="cw-pos-tabular">
                           {stats.totalOutlets} Spot · {stats.totalJournal} Cerita
                         </strong>
-                        <small>Halaman profil &amp; editorial publik</small>
+                        <small>Profil publik &amp; journal</small>
                       </div>
                       {isOwner && stats.revenueToday !== null && (
-                        <div className="sm-adm-kpi">
-                          <div className="sm-adm-kpi__top">
-                            <span>Omzet Kasir Hari Ini</span>
-                            <span className="sm-adm-kpi__icon">
-                              <IconReceipt size={16} />
+                        <div className="sm-ord-kpi">
+                          <div className="sm-ord-kpi__top">
+                            <span>Omzet Hari Ini</span>
+                            <span className="sm-ord-kpi__icon">
+                              <IconReceipt size={15} />
                             </span>
                           </div>
-                          <strong>{formatIDR(stats.revenueToday)}</strong>
-                          <small>{stats.ordersToday} transaksi tercatat</small>
+                          <strong className="cw-pos-tabular">{formatIDR(stats.revenueToday)}</strong>
+                          <small>{stats.ordersToday} transaksi lunas</small>
                         </div>
                       )}
                     </div>
                   )}
 
                   {isOwner && (
-                    <div className="sm-adm-owner-controls">
-                      <div className="sm-adm-feature-card">
-                        <div className="sm-adm-feature-card__info">
-                          <div className="sm-adm-feature-card__head">
-                            <span className="sm-adm-feature-card__eyebrow">Khusus Owner · Aplikasi Pelanggan</span>
-                            <span
-                              className={`sm-adm-feature-pill${
-                                featuresDraft.loyaltyPointsEnabled
-                                  ? ' sm-adm-feature-pill--on'
-                                  : ' sm-adm-feature-pill--off'
-                              }`}
-                            >
+                    <div className="sm-inb-bento">
+                      {/* Card 1: Program Poin Member + Expandable Point Management */}
+                      <div className={`sm-inb-ctrl-card${loyaltyPanelOpen ? ' is-expanded' : ''}`}>
+                        <div className="sm-inb-ctrl-card__top">
+                          <div className="sm-inb-ctrl-card__meta">
+                            <span className="sm-inb-ctrl-eyebrow">Semampire Club</span>
+                            <span className={`sm-inb-dot-pill${featuresDraft.loyaltyPointsEnabled ? ' is-on' : ''}`}>
+                              <i aria-hidden="true" />
                               {featuresDraft.loyaltyPointsEnabled ? 'Aktif' : 'Nonaktif'}
                             </span>
                           </div>
-                          <h2>Program Poin Member (Semampire Club)</h2>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={featuresDraft.loyaltyPointsEnabled}
+                            aria-label="Aktifkan atau nonaktifkan Program Poin Member"
+                            className={`sm-adm-switch${
+                              featuresDraft.loyaltyPointsEnabled ? ' sm-adm-switch--on' : ''
+                            }`}
+                            disabled={togglingLoyalty}
+                            onClick={handleToggleLoyaltyPoints}
+                          >
+                            <span className="sm-adm-switch__thumb" />
+                          </button>
+                        </div>
+
+                        <div className="sm-inb-ctrl-card__body">
+                          <h2>Program Poin Member</h2>
                           <p>
-                            {featuresDraft.loyaltyPointsEnabled
-                              ? 'Pelanggan otomatis mendapat 1 poin tiap Rp 10.000 transaksi lunas dan saldo poin tampil di aplikasi /order.'
-                              : 'Fitur poin disembunyikan di aplikasi /order dan tidak menambah poin baru. Akun member, riwayat pesanan, & poin lama tetap aman tersimpan.'}
+                            1 poin tiap <strong>{formatIDR(featuresDraft.pointsPerAmount)}</strong> · Tukar{' '}
+                            <strong>{featuresDraft.pointsRewardTarget} poin</strong> → {featuresDraft.pointsRewardLabel}
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={featuresDraft.loyaltyPointsEnabled}
-                          aria-label="Aktifkan atau nonaktifkan Program Poin Member"
-                          className={`sm-adm-switch${
-                            featuresDraft.loyaltyPointsEnabled ? ' sm-adm-switch--on' : ''
-                          }`}
-                          disabled={togglingLoyalty}
-                          onClick={handleToggleLoyaltyPoints}
-                        >
-                          <span className="sm-adm-switch__thumb" />
-                        </button>
+
+                        <div className="sm-inb-ctrl-card__foot">
+                          <span className="sm-inb-ctrl-stat cw-pos-tabular">
+                            {loyaltySummary.totalMembers} member · {loyaltySummary.totalPoints} poin beredar
+                          </span>
+                          <button
+                            type="button"
+                            className="sm-ord-btn"
+                            onClick={() => setLoyaltyPanelOpen((v) => !v)}
+                          >
+                            {loyaltyPanelOpen ? 'Tutup' : 'Kelola Poin'}
+                          </button>
+                        </div>
+
+                        {loyaltyPanelOpen && (
+                          <div className="sm-inb-loyalty-drawer">
+                            <form className="sm-inb-loyalty-rules" onSubmit={handleSaveLoyaltyRules}>
+                              <label className="sm-inv-field">
+                                <span>Belanja per 1 Poin (Rp)</span>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  value={loyaltyRuleDraft.pointsPerAmount}
+                                  onChange={(e) =>
+                                    setLoyaltyRuleDraft((p) => ({
+                                      ...p,
+                                      pointsPerAmount: e.target.value.replace(/\D/g, ''),
+                                    }))
+                                  }
+                                />
+                              </label>
+                              <label className="sm-inv-field">
+                                <span>Target Tukar (Poin)</span>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  value={loyaltyRuleDraft.pointsRewardTarget}
+                                  onChange={(e) =>
+                                    setLoyaltyRuleDraft((p) => ({
+                                      ...p,
+                                      pointsRewardTarget: e.target.value.replace(/\D/g, ''),
+                                    }))
+                                  }
+                                />
+                              </label>
+                              <label className="sm-inv-field">
+                                <span>Hadiah Penukaran</span>
+                                <input
+                                  type="text"
+                                  value={loyaltyRuleDraft.pointsRewardLabel}
+                                  maxLength={60}
+                                  placeholder="1 Minuman Gratis"
+                                  onChange={(e) =>
+                                    setLoyaltyRuleDraft((p) => ({
+                                      ...p,
+                                      pointsRewardLabel: e.target.value,
+                                    }))
+                                  }
+                                />
+                              </label>
+                              <button
+                                type="submit"
+                                className="sm-ord-btn sm-ord-btn--primary"
+                                style={{ height: 38 }}
+                                disabled={savingLoyaltyRules}
+                              >
+                                <IconCheck size={14} /> {savingLoyaltyRules ? 'Menyimpan...' : 'Simpan Aturan'}
+                              </button>
+                            </form>
+
+                            <div className="sm-inb-loyalty-members">
+                              <div className="sm-inb-loyalty-members__head">
+                                <div>
+                                  <strong>Daftar Member &amp; Penukaran Poin</strong>
+                                  <small>
+                                    Poin masuk otomatis saat member login di /order &amp; transaksi lunas. Tukar atau sesuaikan poin langsung di sini.
+                                  </small>
+                                </div>
+                                {loyaltyCustomers.length > 0 && (
+                                  <label className="sm-appr-search" style={{ minWidth: 200 }}>
+                                    <IconSearch size={13} />
+                                    <input
+                                      type="search"
+                                      placeholder="Cari nama / HP..."
+                                      value={loyaltyQuery}
+                                      onChange={(e) => setLoyaltyQuery(e.target.value)}
+                                    />
+                                  </label>
+                                )}
+                              </div>
+
+                              {filteredLoyaltyCustomers.length === 0 ? (
+                                <p className="sm-inb-loyalty-empty">
+                                  {loyaltyCustomers.length === 0
+                                    ? 'Belum ada pelanggan yang mendaftar member Semampire Club di /order.'
+                                    : 'Member tidak ditemukan.'}
+                                </p>
+                              ) : (
+                                <div className="sm-inb-member-list">
+                                  {filteredLoyaltyCustomers.map((c) => {
+                                    const target = featuresDraft.pointsRewardTarget || 10;
+                                    const canRedeem = c.points >= target;
+                                    const busy = adjustingCustId === c.id;
+                                    return (
+                                      <div key={c.id} className="sm-inb-member-row">
+                                        <div className="sm-inb-member-info">
+                                          <strong>{c.name}</strong>
+                                          <small className="cw-pos-tabular">
+                                            {c.phone} · {c.orderCount}× order ({formatIDR(c.totalSpent)})
+                                          </small>
+                                        </div>
+                                        <div className="sm-inb-member-right">
+                                          <span className="sm-inb-pts-badge cw-pos-tabular">
+                                            {c.points} poin
+                                          </span>
+                                          <div className="sm-inb-member-actions">
+                                            <button
+                                              type="button"
+                                              className="sm-ord-btn"
+                                              disabled={busy}
+                                              title="Tambah 1 poin bonus"
+                                              onClick={() => handleAdjustCustomerPoints(c, 1, 'Bonus Owner')}
+                                            >
+                                              +1
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="sm-ord-btn"
+                                              disabled={busy || c.points < 1}
+                                              title="Kurangi 1 poin"
+                                              onClick={() => handleAdjustCustomerPoints(c, -1, 'Koreksi Owner')}
+                                            >
+                                              -1
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="sm-ord-btn sm-ord-btn--primary"
+                                              disabled={busy || !canRedeem}
+                                              onClick={() =>
+                                                handleAdjustCustomerPoints(
+                                                  c,
+                                                  -target,
+                                                  featuresDraft.pointsRewardLabel
+                                                )
+                                              }
+                                            >
+                                              Tukar {target} Poin
+                                            </button>
+                                          </div>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )}
                       </div>
 
-                      {/* QRIS BCA Static -> Dynamic Nominal Configuration */}
-                      <div className="sm-adm-qris-card">
-                        <div className="sm-adm-qris-card__top">
-                          <div className="sm-adm-feature-card__info">
-                            <div className="sm-adm-feature-card__head">
-                              <span className="sm-adm-feature-card__eyebrow">
-                                Khusus Owner · QRIS Merchant BCA (EMVCo Dinamis)
-                              </span>
-                              <span
-                                className={`sm-adm-feature-pill${
-                                  savedQrisInfo?.valid
-                                    ? ' sm-adm-feature-pill--on'
-                                    : ' sm-adm-feature-pill--off'
-                                }`}
-                              >
-                                {savedQrisInfo?.valid
-                                  ? `Terhubung · ${savedQrisInfo.acquirer}`
-                                  : 'Mode Simulasi'}
-                              </span>
-                            </div>
-                            <h2>
-                              {savedQrisInfo?.valid
-                                ? `QRIS Aktif: ${savedQrisInfo.merchantName}`
-                                : 'Hubungkan QRIS BCA Milik Cafe'}
-                            </h2>
-                            <p>
-                              {savedQrisInfo?.valid
-                                ? `Nominal tagihan otomatis terkunci di setiap transaksi Kasir & QR Meja (${savedQrisInfo.nmid ? `NMID ${savedQrisInfo.nmid}` : savedQrisInfo.merchantCity || 'EMVCo CRC-16 aktif'}). Uang langsung masuk ke rekening BCA Anda.`
-                                : 'Upload foto stiker QRIS BCA atau paste string EMVCo-nya. POS otomatis mengunci nominal tagihan tiap transaksi (bisa langsung jalan hari ini tanpa daftar API bank).'}
-                            </p>
+                      {/* Card 2: QRIS Merchant BCA */}
+                      <div className={`sm-inb-ctrl-card${qrisPanelOpen ? ' is-expanded' : ''}`}>
+                        <div className="sm-inb-ctrl-card__top">
+                          <div className="sm-inb-ctrl-card__meta">
+                            <span className="sm-inb-ctrl-eyebrow">QRIS Merchant BCA</span>
+                            <span className={`sm-inb-dot-pill${savedQrisInfo?.valid ? ' is-on' : ''}`}>
+                              <i aria-hidden="true" />
+                              {savedQrisInfo?.valid ? `Terhubung · ${savedQrisInfo.acquirer}` : 'Simulasi'}
+                            </span>
                           </div>
                           <button
                             type="button"
-                            className="sm-adm-btn-ghost"
+                            className="sm-ord-btn"
                             onClick={() => setQrisPanelOpen((v) => !v)}
                           >
-                            <IconQrCode size={15} />
-                            <span>{qrisPanelOpen ? 'Tutup' : savedQrisInfo?.valid ? 'Ubah QRIS' : 'Atur QRIS BCA'}</span>
+                            <IconQrCode size={14} />
+                            <span>{qrisPanelOpen ? 'Tutup' : savedQrisInfo?.valid ? 'Ubah QRIS' : 'Atur QRIS'}</span>
                           </button>
+                        </div>
+
+                        <div className="sm-inb-ctrl-card__body">
+                          <h2>
+                            {savedQrisInfo?.valid
+                              ? savedQrisInfo.merchantName
+                              : 'Hubungkan QRIS BCA'}
+                          </h2>
+                          <p>
+                            {savedQrisInfo?.valid
+                              ? `Nominal otomatis terkunci di Kasir & QR Meja${savedQrisInfo.nmid ? ` · NMID ${savedQrisInfo.nmid}` : ''}.`
+                              : 'Upload foto stiker QRIS BCA untuk mengunci nominal tagihan otomatis.'}
+                          </p>
+                        </div>
+
+                        <div className="sm-inb-ctrl-card__foot">
+                          <span className="sm-inb-ctrl-stat">
+                            {bcaSnapStatus.enabled
+                              ? `SNAP Auto-LUNAS (${bcaSnapStatus.mode === 'production' ? 'Live' : 'Sandbox'})`
+                              : 'EMVCo Dinamis · Langsung masuk rekening BCA'}
+                          </span>
                         </div>
 
                         {qrisPanelOpen && (
@@ -1882,12 +2135,13 @@ export function AdminPage() {
                                 </button>
                               ) : (
                                 <span className="sm-adm-qris-hint">
-                                  Tip: Coba scan QR <strong>Test Scan Rp 25.000</strong> di atas dengan BCA Mobile / GoPay untuk memastikan nominal otomatis terisi Rp 25.000.
+                                  Scan <strong>Test Scan Rp 25.000</strong> dengan BCA Mobile / GoPay untuk uji nominal otomatis.
                                 </span>
                               )}
                               <button
                                 type="submit"
-                                className="sm-adm-btn-primary"
+                                className="sm-ord-btn sm-ord-btn--primary"
+                                style={{ height: 38, padding: '0 16px' }}
                                 disabled={
                                   savingQris ||
                                   (Boolean(qrisDraftBlokM.trim()) && !qrisBlokMParsed?.valid) ||
@@ -1903,8 +2157,8 @@ export function AdminPage() {
                     </div>
                   )}
 
-                  <div className="sm-adm-inq-toolbar">
-                    <div className="sm-adm-filter-bar">
+                  <div className="sm-appr-toolbar">
+                    <div className="sm-appr-seg" role="group" aria-label="Filter status pesan">
                       {['all', 'new', 'in_progress', 'done'].map((st) => {
                         const cnt =
                           st === 'all'
@@ -1914,17 +2168,18 @@ export function AdminPage() {
                           <button
                             key={st}
                             type="button"
-                            className={`sm-adm-chip${inqFilter === st ? ' sm-adm-chip--active' : ''}`}
+                            className={`sm-appr-seg__btn${inqFilter === st ? ' is-active' : ''}`}
                             onClick={() => setInqFilter(st)}
                           >
-                            {st === 'all' ? 'Semua' : INQUIRY_STATUS_LABELS[st]} ({cnt})
+                            <span>{st === 'all' ? 'Semua' : INQUIRY_STATUS_LABELS[st]}</span>
+                            <span className="sm-appr-seg__cnt cw-pos-tabular">{cnt}</span>
                           </button>
                         );
                       })}
                     </div>
 
                     {inquiries.length > 0 && (
-                      <label className="sm-adm-inq-search">
+                      <label className="sm-appr-search">
                         <IconSearch size={14} />
                         <input
                           type="search"
@@ -1941,145 +2196,143 @@ export function AdminPage() {
                       <div className="sm-adm-empty__icon">
                         <IconInbox size={20} />
                       </div>
-                      <p>Belum ada pesan atau permintaan booking pada filter ini.</p>
-                      <span>Semua formulir yang dikirim pengunjung dari halaman /kontak otomatis masuk ke sini secara real-time.</span>
+                      <p>Belum ada pesan pada filter ini.</p>
+                      <span>Formulir pengunjung dari halaman /kontak otomatis masuk ke sini.</span>
                     </div>
                   ) : (
-                    <ul className="sm-adm-inq-list" role="list">
+                    <ul className="sm-inb-list" role="list">
                       {filteredInquiries.map((inq) => {
                         const initial = (inq.name || '?').trim().slice(0, 1).toUpperCase();
                         const reply = buildReplyTarget(inq);
                         const noteValue = inqNoteDrafts[inq.id] ?? inq.admin_note ?? '';
                         const noteDirty = noteValue.trim() !== (inq.admin_note || '').trim();
                         return (
-                          <li
-                            key={inq.id}
-                            className={`sm-adm-inq-card sm-adm-inq-card--${inq.status}`}
-                          >
-                            <div className="sm-adm-inq-card__top">
-                              <div className="sm-adm-inq-sender">
-                                <span className="sm-adm-inq-avatar" aria-hidden="true">
-                                  {initial}
-                                </span>
-                                <div className="sm-adm-inq-sender__info">
-                                  <div className="sm-adm-inq-sender__row">
-                                    <h3>{inq.name}</h3>
-                                    <span className="sm-adm-inq-ref">
-                                      #INQ-{String(inq.id).padStart(3, '0')}
-                                    </span>
+                          <li key={inq.id} className="sm-inb-card">
+                            <div className="sm-inb-card__body">
+                              <div className="sm-inb-card__top">
+                                <div className="sm-inb-sender">
+                                  <span className="sm-inb-avatar" aria-hidden="true">
+                                    {initial}
+                                  </span>
+                                  <div className="sm-inb-sender__info">
+                                    <div className="sm-inb-sender__row">
+                                      <h3>{inq.name}</h3>
+                                      <span className="sm-inb-ref cw-pos-tabular">
+                                        #INQ-{String(inq.id).padStart(3, '0')}
+                                      </span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      className="sm-inb-contact"
+                                      onClick={() => handleCopyContact(inq.contact)}
+                                      title="Klik untuk menyalin kontak"
+                                    >
+                                      {reply?.type === 'whatsapp' ? (
+                                        <IconWhatsApp size={12} />
+                                      ) : (
+                                        <IconEnvelope size={12} />
+                                      )}
+                                      <span>{inq.contact}</span>
+                                      <small>Salin</small>
+                                    </button>
                                   </div>
+                                </div>
+
+                                <div className="sm-inb-card__meta">
+                                  <span className={`sm-inb-status sm-inb-status--${inq.status}`}>
+                                    <i aria-hidden="true" />
+                                    {INQUIRY_STATUS_LABELS[inq.status] || inq.status}
+                                  </span>
+                                  <time className="sm-inb-time cw-pos-tabular">
+                                    {formatDateTime(inq.created_at)} WIB
+                                  </time>
                                   <button
                                     type="button"
-                                    className="sm-adm-inq-contact-btn"
-                                    onClick={() => handleCopyContact(inq.contact)}
-                                    title="Klik untuk menyalin kontak"
+                                    className="sm-inb-del-btn"
+                                    aria-label={`Hapus pesan ${inq.name}`}
+                                    onClick={() => handleDeleteInquiry(inq)}
                                   >
-                                    {reply?.type === 'whatsapp' ? (
-                                      <IconWhatsApp size={13} />
-                                    ) : (
-                                      <IconEnvelope size={13} />
-                                    )}
-                                    <span>{inq.contact}</span>
-                                    <small>Salin</small>
+                                    <IconTrash size={14} />
                                   </button>
                                 </div>
                               </div>
 
-                              <div className="sm-adm-inq-card__right">
-                                <span className={`sm-adm-status sm-adm-status--${inq.status}`}>
-                                  {INQUIRY_STATUS_LABELS[inq.status] || inq.status}
-                                </span>
-                                <time className="sm-adm-inq-time">
-                                  <IconClock size={12} />
-                                  <span>{formatDateTime(inq.created_at)} WIB</span>
-                                </time>
-                                <button
-                                  type="button"
-                                  className="sm-adm-icon-del"
-                                  aria-label={`Hapus pesan ${inq.name}`}
-                                  onClick={() => handleDeleteInquiry(inq)}
-                                >
-                                  <IconTrash size={15} />
-                                </button>
-                              </div>
-                            </div>
-
-                            <div className="sm-adm-inq-facts">
-                              <div className="sm-adm-inq-fact">
-                                <span>Kategori</span>
-                                <strong>{inq.topic_label || 'Pertanyaan Umum'}</strong>
-                              </div>
-                              {inq.event_date && (
-                                <div className="sm-adm-inq-fact">
-                                  <span>Tanggal Acara</span>
-                                  <strong>{formatEventDate(inq.event_date)}</strong>
+                              <div className="sm-inb-facts">
+                                <div>
+                                  <span>Kategori</span>
+                                  <strong>{inq.topic_label || 'Pertanyaan Umum'}</strong>
                                 </div>
-                              )}
-                              {inq.guests && (
-                                <div className="sm-adm-inq-fact">
-                                  <span>Estimasi Tamu</span>
-                                  <strong>{formatGuestsLabel(inq.guests)}</strong>
-                                </div>
-                              )}
-                            </div>
-
-                            <div className="sm-adm-inq-body">
-                              <div className="sm-adm-inq-col">
-                                <span className="sm-adm-inq-col__label">Pesan Pengunjung</span>
-                                <p className="sm-adm-inq-msg">
-                                  {inq.message || 'Tidak ada catatan tambahan.'}
-                                </p>
+                                {inq.event_date && (
+                                  <div>
+                                    <span>Tanggal Acara</span>
+                                    <strong>{formatEventDate(inq.event_date)}</strong>
+                                  </div>
+                                )}
+                                {inq.guests && (
+                                  <div>
+                                    <span>Estimasi Tamu</span>
+                                    <strong>{formatGuestsLabel(inq.guests)}</strong>
+                                  </div>
+                                )}
                               </div>
 
-                              <div className="sm-adm-inq-col">
-                                <label
-                                  htmlFor={`inq-note-${inq.id}`}
-                                  className="sm-adm-inq-col__label"
-                                >
-                                  Catatan Internal Tim
-                                </label>
-                                <div className="sm-adm-inq-note-wrap">
-                                  <input
-                                    id={`inq-note-${inq.id}`}
-                                    type="text"
-                                    className="sm-adm-inq-note-input"
-                                    placeholder="Tulis progres follow-up, penawaran, atau DP..."
-                                    value={noteValue}
-                                    onChange={(e) =>
-                                      setInqNoteDrafts((prev) => ({
-                                        ...prev,
-                                        [inq.id]: e.target.value,
-                                      }))
-                                    }
-                                    onKeyDown={(e) => {
-                                      if (e.key === 'Enter' && noteDirty) {
-                                        e.preventDefault();
-                                        handleSaveInquiryNote(inq);
+                              <div className="sm-inb-grid">
+                                <div className="sm-inb-col">
+                                  <span className="sm-inb-col__label">Pesan Pengunjung</span>
+                                  <p className="sm-inb-msg">
+                                    {inq.message || 'Tidak ada catatan tambahan.'}
+                                  </p>
+                                </div>
+
+                                <div className="sm-inb-col">
+                                  <label htmlFor={`inq-note-${inq.id}`} className="sm-inb-col__label">
+                                    Catatan Internal
+                                  </label>
+                                  <div className="sm-inb-note-row">
+                                    <input
+                                      id={`inq-note-${inq.id}`}
+                                      type="text"
+                                      className="sm-inb-note-input"
+                                      placeholder="Tulis progres follow-up, penawaran, atau DP..."
+                                      value={noteValue}
+                                      onChange={(e) =>
+                                        setInqNoteDrafts((prev) => ({
+                                          ...prev,
+                                          [inq.id]: e.target.value,
+                                        }))
                                       }
-                                    }}
-                                    maxLength={500}
-                                  />
-                                  <button
-                                    type="button"
-                                    className="sm-adm-inq-note-save"
-                                    disabled={!noteDirty || savingNoteId === inq.id}
-                                    onClick={() => handleSaveInquiryNote(inq)}
-                                  >
-                                    {savingNoteId === inq.id ? '...' : 'Simpan'}
-                                  </button>
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' && noteDirty) {
+                                          e.preventDefault();
+                                          handleSaveInquiryNote(inq);
+                                        }
+                                      }}
+                                      maxLength={500}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="sm-ord-btn sm-ord-btn--primary"
+                                      style={{ height: 36 }}
+                                      disabled={!noteDirty || savingNoteId === inq.id}
+                                      onClick={() => handleSaveInquiryNote(inq)}
+                                    >
+                                      {savingNoteId === inq.id ? '...' : 'Simpan'}
+                                    </button>
+                                  </div>
                                 </div>
                               </div>
                             </div>
 
-                            <div className="sm-adm-inq-foot">
-                              <div className="sm-adm-inq-reply-group">
+                            <footer className="sm-inb-card__foot">
+                              <div className="sm-inb-foot-left">
                                 {reply && reply.type === 'email' && (
                                   <button
                                     type="button"
-                                    className="sm-adm-reply-btn sm-adm-reply-btn--email"
+                                    className="sm-ord-btn"
+                                    style={{ height: 34, gap: 6, padding: '0 13px' }}
                                     onClick={() => openReplyModal(inq, reply)}
                                   >
-                                    <IconEnvelope size={14} />
+                                    <IconEnvelope size={13} />
                                     <span>{reply.label}</span>
                                   </button>
                                 )}
@@ -2088,19 +2341,21 @@ export function AdminPage() {
                                     href={reply.href}
                                     target="_blank"
                                     rel="noopener noreferrer"
-                                    className="sm-adm-reply-btn sm-adm-reply-btn--whatsapp"
+                                    className="sm-ord-btn"
+                                    style={{ height: 34, gap: 6, padding: '0 13px', textDecoration: 'none' }}
                                   >
-                                    <IconWhatsApp size={14} />
+                                    <IconWhatsApp size={13} />
                                     <span>{reply.label}</span>
                                   </a>
                                 )}
                               </div>
 
-                              <div className="sm-adm-inq-actions">
+                              <div className="sm-inb-foot-right">
                                 {inq.status === 'done' && (
                                   <button
                                     type="button"
-                                    className="sm-adm-btn-ghost"
+                                    className="sm-ord-btn"
+                                    style={{ height: 34, padding: '0 13px' }}
                                     onClick={() => handleInquiryStatus(inq, 'in_progress')}
                                   >
                                     Buka Kembali
@@ -2109,7 +2364,8 @@ export function AdminPage() {
                                 {inq.status === 'new' && (
                                   <button
                                     type="button"
-                                    className="sm-adm-btn-ghost"
+                                    className="sm-ord-btn"
+                                    style={{ height: 34, padding: '0 13px' }}
                                     onClick={() => handleInquiryStatus(inq, 'in_progress')}
                                   >
                                     Tandai Diproses
@@ -2118,14 +2374,15 @@ export function AdminPage() {
                                 {inq.status !== 'done' && (
                                   <button
                                     type="button"
-                                    className="sm-adm-btn-primary"
+                                    className="sm-ord-btn sm-ord-btn--primary"
+                                    style={{ height: 34, gap: 6, padding: '0 14px' }}
                                     onClick={() => handleInquiryStatus(inq, 'done')}
                                   >
-                                    <IconCheck size={14} /> Tandai Selesai
+                                    <IconCheck size={13} /> Tandai Selesai
                                   </button>
                                 )}
                               </div>
-                            </div>
+                            </footer>
                           </li>
                         );
                       })}

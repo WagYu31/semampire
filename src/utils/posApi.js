@@ -122,6 +122,9 @@ export const posApi = {
 
   // Admin CMS (Manager + Owner)
   getAdminOverview: () => request('/api/admin/overview'),
+  getAdminCustomers: () => request('/api/admin/customers'),
+  adjustCustomerPoints: (id, payload) =>
+    request(`/api/admin/customers/${id}/points`, { method: 'POST', body: payload }),
   saveAdminSetting: (key, value) =>
     request(`/api/admin/settings/${encodeURIComponent(key)}`, { method: 'PUT', body: { value } }),
   createAdminProduct: (payload) => request('/api/admin/products', { method: 'POST', body: payload }),
