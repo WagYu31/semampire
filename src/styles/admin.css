@@ -4017,3 +4017,191 @@
     justify-content: space-between;
   }
 }
+
+/* QR Meja Add Form (Desktop + Mobile responsive) */
+.sm-adm-table-add-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: end;
+}
+
+/* Additional Owner Menus Mobile Polish (<= 640px):
+   Menu & Resep, QR Meja, Konten Landing, Lokasi, Journal & Modals */
+@media (max-width: 640px) {
+  /* 7. MENU, RESEP & FOTO — Horizontal Mobile Product Cards */
+  .sm-adm-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 12px;
+    border-radius: 16px;
+  }
+
+  .sm-adm-search {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .sm-adm-filter-bar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+
+  .sm-adm-filter-bar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .sm-adm-chip {
+    flex-shrink: 0;
+  }
+
+  .sm-adm-menu-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  .sm-adm-menu-card {
+    display: grid;
+    grid-template-columns: 92px minmax(0, 1fr);
+    align-items: stretch;
+    border-radius: 16px;
+  }
+
+  .sm-adm-menu-card__media {
+    aspect-ratio: auto;
+    height: 100%;
+    min-height: 104px;
+  }
+
+  .sm-adm-menu-card__body {
+    padding: 12px 13px;
+    gap: 4px;
+  }
+
+  .sm-adm-menu-card__body h3 {
+    font-size: 0.94rem;
+  }
+
+  .sm-adm-menu-card__desc {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .sm-adm-menu-card__actions {
+    margin-top: 6px;
+  }
+
+  /* 9. QR MEJA — Stacked Form + Crisp 2-Col QR Grid */
+  .sm-adm-table-add-form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .sm-adm-table-add-btn {
+    grid-column: 1 / -1;
+    width: 100%;
+    justify-content: center;
+  }
+
+  .cw-pos-qr-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .cw-pos-qr-card {
+    padding: 12px 10px;
+    border-radius: 16px;
+  }
+
+  .cw-pos-qr-card__code svg {
+    width: 120px;
+    height: 120px;
+  }
+
+  .cw-pos-qr-card__actions {
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 5px;
+  }
+
+  /* 11 & 12. KONTEN LANDING, LOKASI & JOURNAL CARDS */
+  .sm-adm-card {
+    padding: 16px 14px;
+    border-radius: 16px;
+  }
+
+  .sm-adm-card__header {
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .sm-adm-photo-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+
+  .sm-adm-photo-preview {
+    width: 100%;
+    max-width: 240px;
+    height: 140px;
+  }
+
+  .sm-adm-upload-btn {
+    width: 100%;
+    justify-content: center;
+  }
+
+  /* QRIS Drawer Mobile Polish */
+  .sm-adm-qris-slot__head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .sm-adm-qris-valid {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .sm-adm-qris-foot {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .sm-adm-qris-foot > button {
+    width: 100%;
+    justify-content: center;
+  }
+
+  /* Product & Email Modals -> iOS Bottom Sheet */
+  .sm-adm-modal,
+  .sm-adm-menu-sheet {
+    margin-top: auto;
+    margin-bottom: 0;
+    max-inline-size: 100dvw;
+    width: 100%;
+    max-block-size: 92dvh;
+    border-radius: 22px 22px 0 0;
+  }
+
+  .sm-adm-menu-sheet__foot,
+  .sm-adm-modal__foot {
+    padding-bottom: calc(14px + env(safe-area-inset-bottom));
+  }
+
+  .sm-adm-recipe-foot {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .sm-adm-recipe-foot__sum {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+}

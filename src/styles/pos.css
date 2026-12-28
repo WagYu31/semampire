@@ -7237,6 +7237,394 @@
   }
 }
 
+/* ============================================================================
+   COMPREHENSIVE OWNER MOBILE EXCELLENCE (<= 640px · iPhone 375–430px)
+   Covers: Grafik BI & Laba Rugi, Shift & Kas Laci, Kasbon Karyawan,
+   Stok Bahan & Porsi, Akun Staf & Kasir, and all Bottom-Sheet Dialogs
+   ============================================================================ */
+@media (max-width: 640px) {
+  /* Embedded backoffice wrappers: prevent horizontal bleed */
+  .cw-pos-subpage--embedded {
+    padding: 0;
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
+  .cw-pos-subpage--embedded .cw-pos-subpage__inner {
+    padding: 0;
+  }
+
+  /* 1. GRAFIK BI & LABA RUGI */
+  .sm-bi-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+
+  .sm-bi-header__actions {
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .sm-bi-header__actions > * {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .sm-bi-filter-dock {
+    padding: 12px;
+    border-radius: 16px;
+  }
+
+  .sm-bi-filter-row,
+  .sm-bi-filter-row--facets {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .sm-bi-filter-group {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .sm-bi-tabs {
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+    white-space: nowrap;
+  }
+
+  .sm-bi-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .sm-bi-tab {
+    flex-shrink: 0;
+  }
+
+  .sm-bi-select,
+  .sm-bi-date-input {
+    width: 100%;
+    min-width: 0;
+    flex: 1 1 140px;
+  }
+
+  .sm-bi-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .sm-bi-kpi {
+    padding: 13px 13px;
+    border-radius: 15px;
+  }
+
+  .sm-bi-kpi--profit {
+    grid-column: 1 / -1;
+  }
+
+  .sm-bi-kpi strong {
+    font-size: 1.18rem;
+  }
+
+  .sm-bi-kpi--profit strong {
+    font-size: 1.44rem;
+  }
+
+  .sm-bi-card {
+    padding: 15px 14px;
+    border-radius: 16px;
+  }
+
+  .sm-bi-card__head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .sm-bi-donut-stack {
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .sm-bi-donut-legend {
+    width: 100%;
+  }
+
+  .sm-bi-menu-controls {
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .sm-bi-mini-search {
+    width: 100%;
+  }
+
+  .sm-bi-mini-search input {
+    width: 100%;
+  }
+
+  .sm-bi-top-table th,
+  .sm-bi-top-table td {
+    padding: 9px 8px;
+    font-size: 0.76rem;
+  }
+
+  /* 2. SHIFT KASIR & KAS LACI */
+  .sm-sh-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .sm-sh-kpi-grid .sm-bi-kpi--profit {
+    grid-column: 1 / -1;
+  }
+
+  .sm-sh-live-bar {
+    padding: 13px 14px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .sm-sh-live-bar__left {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .sm-sh-money-input input {
+    font-size: 1.15rem;
+  }
+
+  .sm-sh-reconcile {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  /* 3. KASBON KARYAWAN — EXPANDED ORDERS AS CLEAN MOBILE CARDS */
+  .sm-stab-orders {
+    padding: 10px;
+  }
+
+  .sm-stab-orders .cw-pos-table,
+  .sm-stab-orders .cw-pos-table tbody {
+    display: block;
+    width: 100%;
+  }
+
+  .sm-stab-orders .cw-pos-table thead {
+    display: none;
+  }
+
+  .sm-stab-orders .cw-pos-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .sm-stab-orders .cw-pos-table tr {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px 13px;
+    border-radius: 12px;
+    background: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 0.07);
+  }
+
+  .sm-stab-orders .cw-pos-table td {
+    display: block;
+    padding: 0;
+    border: 0;
+  }
+
+  .sm-stab-orders .cw-pos-table td:last-child button {
+    width: 100%;
+    min-height: 36px;
+  }
+
+  /* 4. STOK BAHAN BAKU, PORSI MENU & PENGELUARAN */
+  .sm-inv-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .sm-inv-head__actions {
+    width: 100%;
+  }
+
+  .sm-inv-head__actions > * {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .sm-inv-kpis,
+  .sm-inv-kpis--3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .sm-inv-kpis > :first-child,
+  .sm-inv-kpis--3 > :first-child {
+    grid-column: 1 / -1;
+  }
+
+  .sm-inv-kpi {
+    padding: 14px;
+    border-radius: 15px;
+  }
+
+  .sm-inv-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .sm-inv-seg {
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+    white-space: nowrap;
+  }
+
+  .sm-inv-seg::-webkit-scrollbar {
+    display: none;
+  }
+
+  .sm-inv-seg button {
+    flex-shrink: 0;
+  }
+
+  .sm-inv-search {
+    width: 100%;
+    min-width: 0;
+  }
+
+  /* Convert Bahan Baku / Stok Porsi / Pengeluaran tables into native iOS cards on phone */
+  .sm-inv-table:not(.sm-inv-table--compact),
+  .sm-inv-table:not(.sm-inv-table--compact) tbody {
+    display: block;
+    width: 100%;
+  }
+
+  .sm-inv-table:not(.sm-inv-table--compact) thead {
+    display: none;
+  }
+
+  .sm-inv-table:not(.sm-inv-table--compact) tbody tr {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px;
+    border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  }
+
+  .sm-inv-table:not(.sm-inv-table--compact) tbody tr:last-child {
+    border-bottom: 0;
+  }
+
+  .sm-inv-table:not(.sm-inv-table--compact) tbody td {
+    display: block;
+    padding: 0;
+    border: 0;
+    text-align: left !important;
+  }
+
+  .sm-inv-stock-cell {
+    max-width: none;
+    width: 100%;
+  }
+
+  .sm-inv-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .sm-inv-act-btn {
+    flex: 1;
+    height: 36px;
+    justify-content: center;
+  }
+
+  .sm-inv-toggle-wrap {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .sm-inv-exp-form {
+    padding: 15px 14px;
+  }
+
+  .sm-inv-exp-grid .sm-inv-primary-btn {
+    width: 100%;
+    height: 42px;
+  }
+
+  /* 5. AKUN STAF & KASIR (PosUsersView) */
+  .cw-pos-panel-card {
+    padding: 15px 14px;
+    border-radius: 16px;
+  }
+
+  .cw-pos-form-row {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  .cw-pos-form-row .cw-input,
+  .cw-pos-form-row .cw-select,
+  .cw-pos-form-row .cw-btn {
+    width: 100%;
+    min-width: 0;
+  }
+
+  /* Compact table touch scroll for remaining compact logs */
+  .cw-pos-table-wrap {
+    border-radius: 14px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .cw-pos-table th,
+  .cw-pos-table td {
+    padding: 10px 10px;
+    font-size: 0.78rem;
+  }
+
+  /* 6. NATIVE iOS BOTTOM SHEET STYLE FOR ALL DIALOGS ON PHONE */
+  .sm-inv-sheet,
+  .cw-pos-dialog {
+    margin-top: auto;
+    margin-bottom: 0;
+    max-inline-size: 100dvw;
+    width: 100%;
+    border-radius: 22px 22px 0 0;
+    max-block-size: 92dvh;
+  }
+
+  .sm-inv-sheet__head,
+  .sm-inv-sheet__body,
+  .sm-inv-sheet__foot {
+    padding-inline: 16px;
+  }
+
+  .sm-inv-sheet__foot {
+    padding-bottom: calc(14px + env(safe-area-inset-bottom));
+  }
+
+  .sm-inv-sheet__foot > * {
+    flex: 1;
+    justify-content: center;
+  }
+}
+
 
 
 

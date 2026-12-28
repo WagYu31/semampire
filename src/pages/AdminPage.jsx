@@ -2816,8 +2816,8 @@ export function AdminPage() {
                         />
                       </label>
 
-                      <form onSubmit={handleAddTable} style={{ display: 'flex', gap: 10, alignItems: 'flex-end' }}>
-                        <label className="sm-adm-field" style={{ flex: 1 }}>
+                      <form onSubmit={handleAddTable} className="sm-adm-table-add-form">
+                        <label className="sm-adm-field">
                           <span>Nomor Meja Baru</span>
                           <input
                             type="text"
@@ -2827,7 +2827,7 @@ export function AdminPage() {
                             onChange={(e) => setNewTableNo(e.target.value)}
                           />
                         </label>
-                        <label className="sm-adm-field" style={{ flex: 1 }}>
+                        <label className="sm-adm-field">
                           <span>Area</span>
                           <select
                             value={newTableArea}
@@ -2840,7 +2840,7 @@ export function AdminPage() {
                             <option value="Subud Outdoor">Subud Outdoor</option>
                           </select>
                         </label>
-                        <button type="submit" className="sm-adm-btn-primary">
+                        <button type="submit" className="sm-adm-btn-primary sm-adm-table-add-btn">
                           <IconPlus size={15} /> Tambah
                         </button>
                       </form>
