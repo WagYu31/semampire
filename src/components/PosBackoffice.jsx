@@ -3690,13 +3690,12 @@ export function PosStaffTabsView({ isOwner = false, onChanged }) {
     <section className="sm-adm-section sm-stab-wrap">
       <header className="sm-adm-head">
         <div>
-          <p className="sm-adm-eyebrow">Staff Tab &amp; Potong Gaji</p>
+          <p className="sm-adm-eyebrow">Piutang Karyawan</p>
           <h1>Kasbon Karyawan</h1>
           <p className="sm-adm-head__desc">
-            Catat minuman/makanan staf di Kasir tanpa mengganggu kas laci shift, sementara stok bahan baku tetap terpotong akurat.{' '}
             {isOwner
-              ? 'Lunasi kasbon saat gajian per transaksi atau sekaligus per karyawan.'
-              : 'Mode pantau Kepala Cafe — hanya Owner yang berhak melunasi / memotong gaji kasbon.'}
+              ? 'Rekap piutang karyawan dan pelunasan potong gaji.'
+              : 'Rekap piutang karyawan. Pelunasan hanya dapat diproses oleh Owner.'}
           </p>
         </div>
         <div className="sm-adm-head__actions">
@@ -3706,24 +3705,24 @@ export function PosStaffTabsView({ isOwner = false, onChanged }) {
             disabled={employees.length === 0}
             onClick={handleExportPayrollCsv}
           >
-            <IconDownload size={14} /> Export CSV Slip Gaji
+            <IconDownload size={14} /> Export CSV
           </button>
         </div>
       </header>
 
       <div className="sm-stab-kpis">
         <div className="sm-stab-kpi sm-stab-kpi--unpaid">
-          <span>Piutang Belum Lunas</span>
+          <span>Piutang Aktif</span>
           <strong className="cw-pos-tabular">{formatIDR(summary.unpaidTotal)}</strong>
-          <small>{summary.unpaidCount} transaksi siap potong gaji</small>
+          <small>{summary.unpaidCount} transaksi belum lunas</small>
         </div>
         <div className="sm-stab-kpi">
-          <span>Karyawan Berkasbon Aktif</span>
+          <span>Karyawan</span>
           <strong className="cw-pos-tabular">{summary.employeeCount} Orang</strong>
-          <small>Terekap otomatis per nama staf</small>
+          <small>Memiliki kasbon aktif</small>
         </div>
         <div className="sm-stab-kpi sm-stab-kpi--paid">
-          <span>Sudah Lunas / Potong Gaji</span>
+          <span>Telah Dilunasi</span>
           <strong className="cw-pos-tabular">{formatIDR(summary.paidTotal)}</strong>
           <small>{summary.paidCount} transaksi selesai</small>
         </div>
@@ -3773,13 +3772,10 @@ export function PosStaffTabsView({ isOwner = false, onChanged }) {
           </div>
           <p>
             {statusFilter === 'unpaid'
-              ? 'Tidak ada kasbon karyawan yang belum lunas.'
-              : 'Belum ada data kasbon karyawan pada filter ini.'}
+              ? 'Belum ada piutang karyawan aktif.'
+              : 'Belum ada data kasbon pada filter ini.'}
           </p>
-          <span>
-            Untuk mencatat kopi staf, buka layar <strong>/kasir</strong> → pilih menu → <strong>Bayar</strong> → tab{' '}
-            <strong>Kasbon Staf</strong>.
-          </span>
+          <span>Catat transaksi melalui menu Kasir → Pembayaran → Kasbon.</span>
         </div>
       ) : (
         <div className="sm-stab-list">

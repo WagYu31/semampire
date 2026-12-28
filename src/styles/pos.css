@@ -6425,9 +6425,16 @@
   border-radius: 10px;
   border: 1px solid rgba(0, 0, 0, 0.12);
   background: #ffffff;
+  color: #1d1d1f;
   font-size: 0.78rem;
   font-weight: 700;
   cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.cw-pos-split-people__btn:hover:not(.is-active) {
+  background: #f5f5f7;
+  border-color: rgba(0, 0, 0, 0.22);
 }
 
 .cw-pos-split-people__btn.is-active {
@@ -6483,88 +6490,162 @@
    ============================================================================ */
 .cw-pos-pay-tabs--5 {
   grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.cw-pos-pay-tabs--5 .cw-pos-pay-tab {
+  flex-direction: column;
+  gap: 5px;
+  min-block-size: 58px;
+  padding: 9px 4px;
+  font-size: 0.75rem;
+  line-height: 1.1;
+  white-space: nowrap;
 }
 
 .cw-pos-badge--staff {
-  background: #f5f3ff;
-  color: #6d28d9;
-  border: 1px solid rgba(109, 40, 217, 0.25);
+  background: #eef2ff;
+  color: #3730a3;
+  border: 1px solid rgba(55, 48, 163, 0.2);
 }
 
 .cw-pos-badge--staff-paid {
   background: #ecfdf5;
   color: #047857;
-  border: 1px solid rgba(4, 120, 87, 0.25);
+  border: 1px solid rgba(4, 120, 87, 0.22);
 }
 
 .cw-pos-receipt__stamp--staff {
-  background: #f5f3ff;
-  color: #6d28d9;
-  border-color: rgba(109, 40, 217, 0.45);
+  background: #eef2ff;
+  color: #3730a3;
+  border-color: rgba(55, 48, 163, 0.4);
 }
 
 .cw-pos-staff-panel {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-}
-
-.cw-pos-staff-notice {
-  padding: 11px 13px;
-  border-radius: 12px;
-  background: #f5f3ff;
-  border: 1px solid rgba(109, 40, 217, 0.2);
-}
-
-.cw-pos-staff-notice strong {
-  display: block;
-  font-size: 0.84rem;
-  color: #5b21b6;
-  margin-bottom: 2px;
-}
-
-.cw-pos-staff-notice p {
-  margin: 0;
-  font-size: 0.77rem;
-  line-height: 1.45;
-  color: #4c1d95;
+  gap: 14px;
 }
 
 .cw-pos-staff-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  margin-top: 6px;
 }
 
 .cw-pos-staff-chip {
-  padding: 6px 11px;
+  padding: 5px 11px;
   border-radius: 999px;
-  border: 1px solid rgba(0, 0, 0, 0.12);
+  border: 1px solid rgba(17, 17, 20, 0.14);
   background: #ffffff;
   color: #1d1d1f;
-  font-size: 0.78rem;
-  font-weight: 650;
+  font-size: 0.76rem;
+  font-weight: 600;
   cursor: pointer;
   transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .cw-pos-staff-chip:hover {
-  border-color: #7c3aed;
-  color: #6d28d9;
+  border-color: #111114;
+  background: #f5f5f7;
 }
 
 .cw-pos-staff-chip.is-active {
-  background: #6d28d9;
-  border-color: #6d28d9;
+  background: #111114;
+  border-color: #111114;
   color: #ffffff;
 }
 
+.cw-pos-staff-disc {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: #f1f1f4;
+  border: 1px solid rgba(17, 17, 20, 0.06);
+}
+
+.cw-pos-staff-disc__btn {
+  min-block-size: 36px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  border: 0;
+  background: transparent;
+  color: #3a3a3c;
+  font-size: 0.82rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.cw-pos-staff-disc__btn:hover:not(.is-active) {
+  color: #111114;
+  background: rgba(255, 255, 255, 0.65);
+}
+
+.cw-pos-staff-disc__btn.is-active {
+  background: #111114;
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(17, 17, 20, 0.16);
+}
+
+.cw-pos-staff-summary {
+  padding: 13px 15px;
+  border-radius: 13px;
+  background: #f6f6f8;
+  border: 1px solid rgba(17, 17, 20, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cw-pos-staff-summary__row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.82rem;
+  color: #6e6e73;
+}
+
+.cw-pos-staff-summary__total {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.cw-pos-staff-summary__total > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cw-pos-staff-summary__total span {
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: #1d1d1f;
+}
+
+.cw-pos-staff-summary__total small {
+  font-size: 0.72rem;
+  color: #6e6e73;
+}
+
+.cw-pos-staff-summary__total strong {
+  font-size: 1.15rem;
+  font-weight: 800;
+  color: #111114;
+}
+
 .cw-pos-btn-staff {
-  background: #6d28d9;
+  background: #111114;
+  color: #ffffff;
 }
 
 .cw-pos-btn-staff:hover:not(:disabled) {
-  background: #5b21b6;
+  background: #27272a;
 }
 
 /* Admin Studio: PosStaffTabsView */
@@ -6603,12 +6684,12 @@
 }
 
 .sm-stab-kpi--unpaid {
-  background: linear-gradient(135deg, #f5f3ff 0%, #ffffff 72%);
-  border-color: rgba(109, 40, 217, 0.22);
+  background: linear-gradient(135deg, #f8f9fc 0%, #ffffff 72%);
+  border-color: rgba(17, 17, 20, 0.14);
 }
 
 .sm-stab-kpi--unpaid strong {
-  color: #6d28d9;
+  color: #111114;
 }
 
 .sm-stab-kpi--paid strong {
@@ -6630,7 +6711,7 @@
 }
 
 .sm-stab-card.is-unpaid {
-  border-color: rgba(109, 40, 217, 0.22);
+  border-color: rgba(17, 17, 20, 0.14);
 }
 
 .sm-stab-card__top {
@@ -6653,8 +6734,8 @@
   width: 42px;
   height: 42px;
   border-radius: 12px;
-  background: #f5f3ff;
-  color: #6d28d9;
+  background: #111114;
+  color: #ffffff;
   font-size: 1rem;
   font-weight: 800;
   display: inline-flex;
@@ -6712,7 +6793,7 @@
 }
 
 .sm-stab-card.is-unpaid .sm-stab-card__amount strong {
-  color: #6d28d9;
+  color: #111114;
 }
 
 .sm-stab-card__btns {
@@ -6729,15 +6810,16 @@
   padding: 8px 14px;
   border-radius: 10px;
   border: 0;
-  background: #6d28d9;
+  background: #111114;
   color: #ffffff;
   font-size: 0.81rem;
   font-weight: 700;
   cursor: pointer;
+  transition: background-color 0.14s ease;
 }
 
 .sm-stab-settle-btn:hover:not(:disabled) {
-  background: #5b21b6;
+  background: #27272a;
 }
 
 .sm-stab-settle-btn:disabled {

@@ -3370,7 +3370,7 @@ export function KasirPage() {
               onClick={() => setPayTab('staff_tab')}
             >
               <IconUsersOutline size={18} />
-              <span>Kasbon Staf</span>
+              <span>Kasbon</span>
             </button>
           </div>
 
@@ -3941,17 +3941,25 @@ export function KasirPage() {
 
           {payTab === 'staff_tab' && (
             <form className="cw-pos-pay-panel cw-pos-staff-panel" onSubmit={handleConfirmStaffTab}>
-              <div className="cw-pos-staff-notice">
-                <strong>Kasbon Karyawan (Potong Gaji)</strong>
-                <p>
-                  Stok bahan baku tetap terpotong otomatis. Nominal <strong>tidak masuk kas laci shift</strong> dan tercatat sebagai piutang karyawan di Admin Studio Owner.
-                </p>
-              </div>
-
-              {staffNames.length > 0 && (
-                <div className="cw-field">
-                  <span className="cw-field__label">Pilih Cepat Nama Staf / Barista</span>
-                  <div className="cw-pos-staff-chips" role="group" aria-label="Pilih cepat karyawan">
+              <div className="cw-field">
+                <label className="cw-field__label" htmlFor="pos-staff-tab-name">
+                  Nama Karyawan
+                </label>
+                <input
+                  id="pos-staff-tab-name"
+                  type="text"
+                  className="cw-input"
+                  placeholder="Masukkan nama karyawan"
+                  value={staffTabName}
+                  onChange={(e) => {
+                    setStaffTabName(e.target.value);
+                    if (checkoutError) setCheckoutError('');
+                  }}
+                  maxLength={50}
+                  required
+                />
+                {staffNames.length > 0 && (
+                  <div className="cw-pos-staff-chips" role="group" aria-label="Karyawan terakhir">
                     {staffNames.map((name) => (
                       <button
                         key={name}
@@ -3966,39 +3974,23 @@ export function KasirPage() {
                       </button>
                     ))}
                   </div>
-                </div>
-              )}
-
-              <label className="cw-field">
-                <span className="cw-field__label">Nama Karyawan / Barista *</span>
-                <input
-                  type="text"
-                  className="cw-input"
-                  placeholder="mis. Raka · Barista Blok M"
-                  value={staffTabName}
-                  onChange={(e) => {
-                    setStaffTabName(e.target.value);
-                    if (checkoutError) setCheckoutError('');
-                  }}
-                  maxLength={50}
-                  required
-                />
-              </label>
+                )}
+              </div>
 
               {!settlingOrder && (
                 <div className="cw-field">
-                  <span className="cw-field__label">Harga / Diskon Staf (Opsional)</span>
-                  <div className="cw-pos-split-people" role="group" aria-label="Diskon staf">
+                  <span className="cw-field__label">Diskon Karyawan</span>
+                  <div className="cw-pos-staff-disc" role="group" aria-label="Diskon karyawan">
                     {[
                       { pct: 0, label: 'Normal' },
-                      { pct: 20, label: '-20%' },
-                      { pct: 30, label: '-30%' },
-                      { pct: 50, label: '-50%' },
+                      { pct: 20, label: '20%' },
+                      { pct: 30, label: '30%' },
+                      { pct: 50, label: '50%' },
                     ].map((opt) => (
                       <button
                         key={opt.pct}
                         type="button"
-                        className={`cw-pos-split-people__btn${staffTabDiscountPct === opt.pct ? ' is-active' : ''}`}
+                        className={`cw-pos-staff-disc__btn${staffTabDiscountPct === opt.pct ? ' is-active' : ''}`}
                         onClick={() => setStaffTabDiscountPct(opt.pct)}
                       >
                         {opt.label}
@@ -4009,26 +4001,29 @@ export function KasirPage() {
               )}
 
               <label className="cw-field">
-                <span className="cw-field__label">Catatan (Opsional)</span>
+                <span className="cw-field__label">Catatan</span>
                 <input
                   type="text"
                   className="cw-input"
-                  placeholder="mis. Shift sore · bayar gajian tanggal 25"
+                  placeholder="Opsional, mis. shift sore"
                   value={staffTabNote}
                   onChange={(e) => setStaffTabNote(e.target.value)}
                   maxLength={120}
                 />
               </label>
 
-              <div className="cw-pos-split-summary cw-pos-tabular">
+              <div className="cw-pos-staff-summary cw-pos-tabular">
                 {staffTabPreview.discount > 0 && (
-                  <div>
-                    <span>Diskon{staffTabDiscountPct > 0 ? ` Staf (${staffTabDiscountPct}%)` : ''}</span>
+                  <div className="cw-pos-staff-summary__row">
+                    <span>Diskon{staffTabDiscountPct > 0 ? ` Karyawan (${staffTabDiscountPct}%)` : ''}</span>
                     <span>-{formatIDR(staffTabPreview.discount)}</span>
                   </div>
                 )}
-                <div>
-                  <span>Total Dicatat ke Kasbon</span>
+                <div className="cw-pos-staff-summary__total">
+                  <div>
+                    <span>Total Piutang</span>
+                    <small>Potong gaji · tidak masuk kas laci</small>
+                  </div>
                   <strong>{formatIDR(staffTabPreview.total)}</strong>
                 </div>
               </div>
@@ -4041,8 +4036,8 @@ export function KasirPage() {
                 <IconCheck size={17} />
                 <span>
                   {submittingOrder
-                    ? 'Menyimpan Kasbon...'
-                    : `Catat Kasbon Staf · ${formatIDR(staffTabPreview.total)}`}
+                    ? 'Menyimpan...'
+                    : `Simpan Kasbon · ${formatIDR(staffTabPreview.total)}`}
                 </span>
               </button>
             </form>

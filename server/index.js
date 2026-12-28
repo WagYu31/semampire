@@ -3563,7 +3563,13 @@ export async function handleRequest(req, res) {
     let unpaidCount = 0;
     let paidTotal = 0;
     let paidCount = 0;
-    const staffNameSet = new Set(userRows.map((u) => String(u.display_name || u.username || '').trim()).filter(Boolean));
+    const SYSTEM_DEFAULT_USERNAMES = new Set(['kasir_blokm', 'kasir_subud', 'kepala', 'owner']);
+    const staffNameSet = new Set(
+      userRows
+        .filter((u) => !SYSTEM_DEFAULT_USERNAMES.has(String(u.username || '').toLowerCase()))
+        .map((u) => String(u.display_name || u.username || '').trim())
+        .filter(Boolean)
+    );
 
     for (const o of formattedOrders) {
       const rawName = String(o.payment?.employeeName || o.customerName || 'Karyawan').trim();

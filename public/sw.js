@@ -1,4 +1,4 @@
-const CACHE_NAME = 'semampire-pos-v44';
+const CACHE_NAME = 'semampire-pos-v45';
 const APP_SHELL = [
   '/kasir',
   '/manifest.webmanifest',
