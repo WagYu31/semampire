@@ -17,6 +17,7 @@ import {
   IconLayout,
   IconLogOut,
   IconMapPin,
+  IconMenu,
   IconPackage,
   IconPlus,
   IconQrCode,
@@ -292,6 +293,7 @@ export function AdminPage() {
   const [dbError, setDbError] = useState('');
 
   const [activeTab, setActiveTab] = useState('inbox');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
@@ -1360,14 +1362,41 @@ export function AdminPage() {
   const userInitial = (currentUser.displayName || currentUser.username || 'A').slice(0, 1).toUpperCase();
   const activeTabInfo = TAB_META[activeTab] || TAB_META.inbox;
 
+  const selectTab = (tab) => {
+    setActiveTab(tab);
+    setMobileNavOpen(false);
+    if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   return (
     <div className="sm-adm">
-      {/* Executive Obsidian Sidebar */}
-      <aside className="sm-adm-sidebar" aria-label="Sidebar Admin CMS">
+      {mobileNavOpen && (
+        <div
+          className="sm-adm-backdrop"
+          aria-hidden="true"
+          onClick={() => setMobileNavOpen(false)}
+        />
+      )}
+
+      {/* Executive Obsidian Sidebar (Desktop fixed rail · Mobile iOS slide-over drawer) */}
+      <aside
+        className={`sm-adm-sidebar${mobileNavOpen ? ' is-open' : ''}`}
+        aria-label="Sidebar Admin CMS"
+      >
         <div className="sm-adm-sidebar__brand">
           <div className="sm-adm-brand-row">
             <img src={siteConfig.logoWide} alt="Semampire" width="132" height="34" />
-            <span className="sm-adm-studio-tag">CMS</span>
+            <div className="sm-adm-brand-row__right">
+              <span className="sm-adm-studio-tag">CMS</span>
+              <button
+                type="button"
+                className="sm-adm-sidebar-close"
+                aria-label="Tutup menu"
+                onClick={() => setMobileNavOpen(false)}
+              >
+                <IconClose size={16} />
+              </button>
+            </div>
           </div>
           <div className="sm-adm-brand-meta">
             <span className="sm-adm-live-dot">PostgreSQL Live</span>
@@ -1382,7 +1411,7 @@ export function AdminPage() {
               type="button"
               aria-current={activeTab === 'inbox' ? 'page' : undefined}
               className={`sm-adm-nav__btn${activeTab === 'inbox' ? ' sm-adm-nav__btn--active' : ''}`}
-              onClick={() => setActiveTab('inbox')}
+              onClick={() => selectTab('inbox')}
             >
               <span className="sm-adm-nav__left">
                 <span className="sm-adm-nav__icon">
@@ -1404,7 +1433,7 @@ export function AdminPage() {
               type="button"
               aria-current={activeTab === 'approvals' ? 'page' : undefined}
               className={`sm-adm-nav__btn${activeTab === 'approvals' ? ' sm-adm-nav__btn--active' : ''}`}
-              onClick={() => setActiveTab('approvals')}
+              onClick={() => selectTab('approvals')}
             >
               <span className="sm-adm-nav__left">
                 <span className="sm-adm-nav__icon">
@@ -1423,7 +1452,7 @@ export function AdminPage() {
               type="button"
               aria-current={activeTab === 'orders' ? 'page' : undefined}
               className={`sm-adm-nav__btn${activeTab === 'orders' ? ' sm-adm-nav__btn--active' : ''}`}
-              onClick={() => setActiveTab('orders')}
+              onClick={() => selectTab('orders')}
             >
               <span className="sm-adm-nav__left">
                 <span className="sm-adm-nav__icon">
@@ -1442,7 +1471,7 @@ export function AdminPage() {
               type="button"
               aria-current={activeTab === 'shifts' ? 'page' : undefined}
               className={`sm-adm-nav__btn${activeTab === 'shifts' ? ' sm-adm-nav__btn--active' : ''}`}
-              onClick={() => setActiveTab('shifts')}
+              onClick={() => selectTab('shifts')}
             >
               <span className="sm-adm-nav__left">
                 <span className="sm-adm-nav__icon">
@@ -1457,7 +1486,7 @@ export function AdminPage() {
               type="button"
               aria-current={activeTab === 'staffTabs' ? 'page' : undefined}
               className={`sm-adm-nav__btn${activeTab === 'staffTabs' ? ' sm-adm-nav__btn--active' : ''}`}
-              onClick={() => setActiveTab('staffTabs')}
+              onClick={() => selectTab('staffTabs')}
             >
               <span className="sm-adm-nav__left">
                 <span className="sm-adm-nav__icon">
@@ -1473,7 +1502,7 @@ export function AdminPage() {
                 type="button"
                 aria-current={activeTab === 'profit' ? 'page' : undefined}
                 className={`sm-adm-nav__btn${activeTab === 'profit' ? ' sm-adm-nav__btn--active' : ''}`}
-                onClick={() => setActiveTab('profit')}
+                onClick={() => selectTab('profit')}
               >
                 <span className="sm-adm-nav__left">
                   <span className="sm-adm-nav__icon">
@@ -1488,7 +1517,7 @@ export function AdminPage() {
               type="button"
               aria-current={activeTab === 'menu' ? 'page' : undefined}
               className={`sm-adm-nav__btn${activeTab === 'menu' ? ' sm-adm-nav__btn--active' : ''}`}
-              onClick={() => setActiveTab('menu')}
+              onClick={() => selectTab('menu')}
             >
               <span className="sm-adm-nav__left">
                 <span className="sm-adm-nav__icon">
@@ -1503,7 +1532,7 @@ export function AdminPage() {
               type="button"
               aria-current={activeTab === 'inventory' ? 'page' : undefined}
               className={`sm-adm-nav__btn${activeTab === 'inventory' ? ' sm-adm-nav__btn--active' : ''}`}
-              onClick={() => setActiveTab('inventory')}
+              onClick={() => selectTab('inventory')}
             >
               <span className="sm-adm-nav__left">
                 <span className="sm-adm-nav__icon">
@@ -1517,7 +1546,7 @@ export function AdminPage() {
               type="button"
               aria-current={activeTab === 'tables' ? 'page' : undefined}
               className={`sm-adm-nav__btn${activeTab === 'tables' ? ' sm-adm-nav__btn--active' : ''}`}
-              onClick={() => setActiveTab('tables')}
+              onClick={() => selectTab('tables')}
             >
               <span className="sm-adm-nav__left">
                 <span className="sm-adm-nav__icon">
@@ -1533,7 +1562,7 @@ export function AdminPage() {
                 type="button"
                 aria-current={activeTab === 'staff' ? 'page' : undefined}
                 className={`sm-adm-nav__btn${activeTab === 'staff' ? ' sm-adm-nav__btn--active' : ''}`}
-                onClick={() => setActiveTab('staff')}
+                onClick={() => selectTab('staff')}
               >
                 <span className="sm-adm-nav__left">
                   <span className="sm-adm-nav__icon">
@@ -1551,7 +1580,7 @@ export function AdminPage() {
               type="button"
               aria-current={activeTab === 'landing' ? 'page' : undefined}
               className={`sm-adm-nav__btn${activeTab === 'landing' ? ' sm-adm-nav__btn--active' : ''}`}
-              onClick={() => setActiveTab('landing')}
+              onClick={() => selectTab('landing')}
             >
               <span className="sm-adm-nav__left">
                 <span className="sm-adm-nav__icon">
@@ -1565,7 +1594,7 @@ export function AdminPage() {
               type="button"
               aria-current={activeTab === 'outlets' ? 'page' : undefined}
               className={`sm-adm-nav__btn${activeTab === 'outlets' ? ' sm-adm-nav__btn--active' : ''}`}
-              onClick={() => setActiveTab('outlets')}
+              onClick={() => selectTab('outlets')}
             >
               <span className="sm-adm-nav__left">
                 <span className="sm-adm-nav__icon">
@@ -1580,7 +1609,7 @@ export function AdminPage() {
               type="button"
               aria-current={activeTab === 'journal' ? 'page' : undefined}
               className={`sm-adm-nav__btn${activeTab === 'journal' ? ' sm-adm-nav__btn--active' : ''}`}
-              onClick={() => setActiveTab('journal')}
+              onClick={() => selectTab('journal')}
             >
               <span className="sm-adm-nav__left">
                 <span className="sm-adm-nav__icon">
@@ -1628,12 +1657,24 @@ export function AdminPage() {
       {/* Right Workspace Column */}
       <div className="sm-adm-shell">
         <header className="sm-adm-topbar">
-          <div className="sm-adm-crumb">
-            <span>Semampire Studio</span>
-            <span aria-hidden="true">/</span>
-            <span>{activeTabInfo.group}</span>
-            <span aria-hidden="true">/</span>
-            <strong>{activeTabInfo.label}</strong>
+          <div className="sm-adm-topbar__left">
+            <button
+              type="button"
+              className="sm-adm-mobile-menu-btn"
+              aria-label="Buka menu navigasi"
+              aria-expanded={mobileNavOpen}
+              onClick={() => setMobileNavOpen(true)}
+            >
+              <IconMenu size={19} />
+            </button>
+            <strong className="sm-adm-mobile-title">{activeTabInfo.label}</strong>
+            <div className="sm-adm-crumb">
+              <span>Semampire Studio</span>
+              <span aria-hidden="true">/</span>
+              <span>{activeTabInfo.group}</span>
+              <span aria-hidden="true">/</span>
+              <strong>{activeTabInfo.label}</strong>
+            </div>
           </div>
           <div className="sm-adm-topbar__actions">
             <span className="sm-adm-sync-pill">Sinkron ke Web &amp; POS</span>
@@ -1646,7 +1687,12 @@ export function AdminPage() {
               <IconRefresh size={14} />
               <span>Refresh</span>
             </button>
-            <a href="/" target="_blank" rel="noopener noreferrer" className="sm-adm-icon-btn">
+            <a
+              href="/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="sm-adm-icon-btn sm-adm-icon-btn--web"
+            >
               <span>Lihat Web</span>
               <IconExternalLink size={13} />
             </a>
@@ -4170,6 +4216,88 @@ export function AdminPage() {
           );
         })()}
       </dialog>
+
+      {/* Mobile Native iOS Bottom Tab Bar (visible <= 960px for Owner on phone) */}
+      <nav className="sm-adm-tabbar" aria-label="Navigasi cepat mobile">
+        <button
+          type="button"
+          className={`sm-adm-tabbar__btn${activeTab === 'inbox' ? ' is-active' : ''}`}
+          onClick={() => selectTab('inbox')}
+        >
+          <span className="sm-adm-tabbar__icon">
+            <IconInbox size={20} />
+            {newInqCount > 0 && <em className="sm-adm-tabbar__badge">{newInqCount}</em>}
+          </span>
+          <span>Ringkasan</span>
+        </button>
+
+        <button
+          type="button"
+          className={`sm-adm-tabbar__btn${activeTab === 'approvals' ? ' is-active' : ''}`}
+          onClick={() => selectTab('approvals')}
+        >
+          <span className="sm-adm-tabbar__icon">
+            <IconClock size={20} />
+            {pendingApprovalsCount > 0 && (
+              <em className="sm-adm-tabbar__badge">{pendingApprovalsCount}</em>
+            )}
+          </span>
+          <span>Setujui</span>
+        </button>
+
+        <button
+          type="button"
+          className={`sm-adm-tabbar__btn${activeTab === 'orders' ? ' is-active' : ''}`}
+          onClick={() => selectTab('orders')}
+        >
+          <span className="sm-adm-tabbar__icon">
+            <IconReceipt size={20} />
+            {activeOrdersCount > 0 && <em className="sm-adm-tabbar__badge">{activeOrdersCount}</em>}
+          </span>
+          <span>Transaksi</span>
+        </button>
+
+        {isOwner ? (
+          <button
+            type="button"
+            className={`sm-adm-tabbar__btn${activeTab === 'profit' ? ' is-active' : ''}`}
+            onClick={() => selectTab('profit')}
+          >
+            <span className="sm-adm-tabbar__icon">
+              <IconTrendingUp size={20} />
+            </span>
+            <span>Laba BI</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={`sm-adm-tabbar__btn${activeTab === 'staffTabs' ? ' is-active' : ''}`}
+            onClick={() => selectTab('staffTabs')}
+          >
+            <span className="sm-adm-tabbar__icon">
+              <IconUsersOutline size={20} />
+              {unpaidStaffTabCount > 0 && (
+                <em className="sm-adm-tabbar__badge">{unpaidStaffTabCount}</em>
+              )}
+            </span>
+            <span>Kasbon</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          className={`sm-adm-tabbar__btn${mobileNavOpen ? ' is-active' : ''}`}
+          onClick={() => setMobileNavOpen((v) => !v)}
+        >
+          <span className="sm-adm-tabbar__icon">
+            <IconMenu size={20} />
+            {(unpaidStaffTabCount > 0 || openShiftsCount > 0) && (
+              <em className="sm-adm-tabbar__dot" aria-hidden="true" />
+            )}
+          </span>
+          <span>Menu</span>
+        </button>
+      </nav>
     </div>
   );
 }
