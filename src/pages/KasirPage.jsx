@@ -1772,9 +1772,14 @@ export function KasirPage() {
     );
   };
 
+  const getEffectiveTableStatus = (order) => {
+    const raw = order.status || 'new';
+    return raw === 'new' && order.payment?.paid !== false ? 'preparing' : raw;
+  };
+
   const filteredTableOrders = useMemo(() => {
     if (tableQueueFilter === 'active') return tableOrders.filter((o) => o.status !== 'completed');
-    return tableOrders.filter((o) => (o.status || 'new') === tableQueueFilter);
+    return tableOrders.filter((o) => getEffectiveTableStatus(o) === tableQueueFilter);
   }, [tableOrders, tableQueueFilter]);
 
   const handleAdvanceTableOrder = async (orderId, nextStatus) => {
@@ -1791,10 +1796,10 @@ export function KasirPage() {
     try {
       await posApi.markOrderPaid(orderId);
       toast.success(
-        isQris ? 'QRIS Dikonfirmasi LUNAS' : 'Pembayaran ditandai LUNAS',
+        isQris ? 'QRIS LUNAS · Langsung Diracik' : 'Pembayaran LUNAS · Langsung Diracik',
         isQris
-          ? 'Layar pelanggan otomatis terupdate ke status Lunas.'
-          : 'Kas laci shift otomatis terupdate.'
+          ? 'Layar pelanggan otomatis masuk status Sedang Diracik.'
+          : 'Kas laci shift terupdate & pesanan langsung masuk proses racik.'
       );
       loadWorkspaceData();
     } catch (err) {
@@ -2701,7 +2706,7 @@ export function KasirPage() {
             <div className="cw-pos-history-filters" role="group" aria-label="Filter status pesanan meja">
               {[
                 { id: 'active', label: `Aktif (${activeTableOrdersCount})` },
-                { id: 'new', label: 'Baru' },
+                { id: 'new', label: 'Belum Lunas' },
                 { id: 'preparing', label: 'Diracik' },
                 { id: 'ready', label: 'Siap Antar' },
                 { id: 'completed', label: 'Selesai' },
@@ -2733,8 +2738,8 @@ export function KasirPage() {
             ) : (
               <ul className="cw-pos-queue-grid" role="list">
                 {filteredTableOrders.map((order) => {
-                  const status = order.status || 'new';
                   const isUnpaid = order.payment?.paid === false;
+                  const status = getEffectiveTableStatus(order);
                   return (
                     <li key={order.id} className="cw-pos-queue-card">
                       <div className="cw-pos-queue-card__head">
@@ -2748,7 +2753,9 @@ export function KasirPage() {
                           </div>
                         </div>
                         <span className={`cw-pos-status-pill cw-pos-status-pill--${status}`}>
-                          {ORDER_STATUS_META[status]?.label || status}
+                          {status === 'new' && isUnpaid
+                            ? 'Menunggu Bayar'
+                            : ORDER_STATUS_META[status]?.label || status}
                         </span>
                       </div>
 
@@ -2800,22 +2807,13 @@ export function KasirPage() {
                               {order.payment?.method === 'qris' ? 'Konfirmasi QRIS' : 'Tandai Lunas'}
                             </button>
                           )}
-                          {status === 'new' && (
-                            <button
-                              type="button"
-                              className="cw-pos-queue-btn cw-pos-queue-btn--primary"
-                              onClick={() => handleAdvanceTableOrder(order.id, 'preparing')}
-                            >
-                              Terima &amp; Racik
-                            </button>
-                          )}
                           {status === 'preparing' && (
                             <button
                               type="button"
                               className="cw-pos-queue-btn cw-pos-queue-btn--primary"
                               onClick={() => handleAdvanceTableOrder(order.id, 'ready')}
                             >
-                              Siap Diantar
+                              {order.tableNumber ? 'Siap Diantar' : 'Siap Diambil'}
                             </button>
                           )}
                           {status === 'ready' && (
@@ -2824,7 +2822,7 @@ export function KasirPage() {
                               className="cw-pos-queue-btn cw-pos-queue-btn--done"
                               onClick={() => handleAdvanceTableOrder(order.id, 'completed')}
                             >
-                              Selesai Diantar
+                              {order.tableNumber ? 'Selesai Diantar' : 'Selesai Diambil'}
                             </button>
                           )}
                           <button

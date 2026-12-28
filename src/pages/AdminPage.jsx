@@ -2604,9 +2604,14 @@ export function AdminPage() {
                         </thead>
                         <tbody>
                           {filteredOrders.map((order) => {
-                            const statusMeta = ORDER_STATUS_META[order.status] || { label: order.status };
                             const isPaid = order.payment?.paid !== false;
                             const isVoided = order.status === 'voided' || order.status === 'refunded';
+                            const effectiveStatus =
+                              order.status === 'new' && isPaid && !isVoided ? 'preparing' : order.status;
+                            const statusMeta =
+                              effectiveStatus === 'new' && !isPaid
+                                ? { label: 'Menunggu Bayar' }
+                                : ORDER_STATUS_META[effectiveStatus] || { label: effectiveStatus };
                             const isStaffTab = order.payment?.method === 'staff_tab';
                             const payTone = isVoided
                               ? 'void'
@@ -2702,16 +2707,7 @@ export function AdminPage() {
                                         {order.payment?.method === 'qris' ? 'Konfirmasi QRIS' : 'Tandai Lunas'}
                                       </button>
                                     )}
-                                    {order.status === 'new' && (
-                                      <button
-                                        type="button"
-                                        className="sm-ord-btn"
-                                        onClick={() => handleOrderStatus(order, 'preparing')}
-                                      >
-                                        Racik
-                                      </button>
-                                    )}
-                                    {order.status === 'preparing' && (
+                                    {effectiveStatus === 'preparing' && (
                                       <button
                                         type="button"
                                         className="sm-ord-btn"
@@ -2720,7 +2716,7 @@ export function AdminPage() {
                                         Siap
                                       </button>
                                     )}
-                                    {order.status === 'ready' && (
+                                    {effectiveStatus === 'ready' && (
                                       <button
                                         type="button"
                                         className="sm-ord-btn sm-ord-btn--primary"

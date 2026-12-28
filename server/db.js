@@ -308,6 +308,10 @@ export async function ensureSchemaAndSeed() {
   await pool.query(
     "ALTER TABLE orders ADD CONSTRAINT orders_payment_method_check CHECK (payment_method IN ('qris', 'edc_bca', 'cash', 'split', 'staff_tab'))"
   );
+  // Promote any existing paid table/pickup orders from 'new' straight into 'preparing' (Sedang Diracik)
+  await pool.query(
+    "UPDATE orders SET status = 'preparing', updated_at = NOW() WHERE source = 'table' AND payment_paid = TRUE AND status = 'new'"
+  );
 
   // Upgrade users table with branch assignment (outlet_slug)
   await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS outlet_slug TEXT NOT NULL DEFAULT 'all'");

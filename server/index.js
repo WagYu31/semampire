@@ -1015,7 +1015,13 @@ async function createOrderTx(
   const orderNumber = await generateNextOrderNumberTx(client, effectiveNow);
   const orderId = crypto.randomUUID();
 
-  const status = isOpenBill ? 'open_bill' : source === 'table' ? 'new' : 'completed';
+  const status = isOpenBill
+    ? 'open_bill'
+    : source === 'table'
+      ? payPaid
+        ? 'preparing'
+        : 'new'
+      : 'completed';
   const cleanOrderType = orderType === 'takeaway' ? 'takeaway' : 'dine-in';
   const finalTable =
     cleanOrderType === 'takeaway' ? '' : source === 'table' ? cleanTable || '01' : cleanTable;
@@ -3284,6 +3290,7 @@ export async function handleRequest(req, res) {
        SET payment_paid = TRUE,
            payment_method = $3,
            payment_label = $4,
+           status = CASE WHEN status = 'new' THEN 'preparing' ELSE status END,
            shift_id = COALESCE($2, shift_id),
            updated_at = NOW()
        WHERE id = $1`,
@@ -3304,8 +3311,8 @@ export async function handleRequest(req, res) {
         ]);
       }
     }
-    broadcastSse('order-status-updated', { orderId, paid: true });
-    return sendJson(req, res, 200, { ok: true });
+    broadcastSse('order-status-updated', { orderId, paid: true, status: 'preparing' });
+    return sendJson(req, res, 200, { ok: true, status: 'preparing' });
   }
 
   // --- TABLES (Manager + Owner) ---
