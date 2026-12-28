@@ -480,20 +480,33 @@ export function TableOrderPage() {
     return () => clearInterval(id);
   }, [appTab, loadCustomerAndHistory]);
 
-  // Poll order status live from PostgreSQL API (every 3s while tracking) or BroadcastChannel when offline
+  // Poll order status live from PostgreSQL API (immediately + every 2.5s + on resume/focus)
   useEffect(() => {
     if (!trackedOrderId) return undefined;
     if (apiOnline) {
+      let stopped = false;
       const poll = async () => {
+        if (stopped) return;
         try {
           const { order } = await posApi.getPublicOrder(trackedOrderId);
-          if (order) setTrackedOrder(order);
+          if (!stopped && order) setTrackedOrder(order);
         } catch {
           // ignore transient poll errors
         }
       };
-      const id = setInterval(poll, 3000);
-      return () => clearInterval(id);
+      poll();
+      const id = setInterval(poll, 2500);
+      const onResume = () => {
+        if (document.visibilityState !== 'hidden') poll();
+      };
+      window.addEventListener('focus', onResume);
+      document.addEventListener('visibilitychange', onResume);
+      return () => {
+        stopped = true;
+        clearInterval(id);
+        window.removeEventListener('focus', onResume);
+        document.removeEventListener('visibilitychange', onResume);
+      };
     }
     return subscribePosSync(() => {
       const latest = loadOrders().find((o) => o.id === trackedOrderId);
@@ -1258,14 +1271,26 @@ export function TableOrderPage() {
       }
     };
     const timer = setInterval(poll, 2000);
+    const onResume = () => {
+      if (document.visibilityState !== 'hidden') poll();
+    };
+    window.addEventListener('focus', onResume);
+    document.addEventListener('visibilitychange', onResume);
     return () => {
       stopped = true;
       clearInterval(timer);
+      window.removeEventListener('focus', onResume);
+      document.removeEventListener('visibilitychange', onResume);
     };
   }, [sheetStep, pendingQrisOrder, finalizePaidQrisOrder]);
 
+  const trackedStatus = trackedOrder
+    ? (trackedOrder.status || 'new') === 'new' && trackedOrder.payment?.paid !== false
+      ? 'preparing'
+      : trackedOrder.status || 'new'
+    : 'new';
   const currentStepIdx = trackedOrder
-    ? Math.max(0, STATUS_STEPS.indexOf(trackedOrder.status || 'new'))
+    ? Math.max(0, STATUS_STEPS.indexOf(trackedStatus))
     : 0;
 
   return (
@@ -1335,16 +1360,16 @@ export function TableOrderPage() {
                 · {trackedOrder.orderNumber}
               </span>
               <h1 className="cw-to-tracker__title">
-                {trackedOrder.status === 'ready' && !trackedOrder.tableNumber
+                {trackedStatus === 'ready' && !trackedOrder.tableNumber
                   ? 'Siap Diambil di Bar'
-                  : ORDER_STATUS_META[trackedOrder.status || 'new']?.label}
+                  : ORDER_STATUS_META[trackedStatus]?.label}
               </h1>
               <p className="cw-to-tracker__desc" role="status" aria-live="polite">
-                {trackedOrder.status === 'ready' && !trackedOrder.tableNumber
+                {trackedStatus === 'ready' && !trackedOrder.tableNumber
                   ? `Pesanan atas nama ${trackedOrder.customerName || 'Anda'} sudah siap di bar Semampire.`
-                  : trackedOrder.status === 'completed' && !trackedOrder.tableNumber
+                  : trackedStatus === 'completed' && !trackedOrder.tableNumber
                     ? 'Pesanan telah diambil di bar. Selamat menikmati!'
-                    : ORDER_STATUS_META[trackedOrder.status || 'new']?.customerText}
+                    : ORDER_STATUS_META[trackedStatus]?.customerText}
               </p>
 
               <ol className="cw-to-steps">
@@ -1476,11 +1501,15 @@ export function TableOrderPage() {
             ) : (
               <ul className="cw-to-history-list" role="list">
                 {orderHistory.map((ord) => {
-                  const statusMeta = ORDER_STATUS_META[ord.status || 'new'] || ORDER_STATUS_META.new;
+                  const ordStatus =
+                    (ord.status || 'new') === 'new' && ord.payment?.paid !== false
+                      ? 'preparing'
+                      : ord.status || 'new';
+                  const statusMeta = ORDER_STATUS_META[ordStatus] || ORDER_STATUS_META.new;
                   const chipTone =
-                    ord.status === 'void'
+                    ordStatus === 'voided' || ordStatus === 'refunded'
                       ? 'void'
-                      : ord.status === 'completed'
+                      : ordStatus === 'completed'
                         ? 'done'
                         : 'live';
                   return (

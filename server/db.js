@@ -257,7 +257,12 @@ export function ensureSchemaReady() {
           const { rows: counts } = await pool.query(
             'SELECT (SELECT COUNT(*)::int FROM users) AS u, (SELECT COUNT(*)::int FROM product_catalog) AS p'
           );
-          if (counts[0]?.u > 0 && counts[0]?.p > 0) return true;
+          if (counts[0]?.u > 0 && counts[0]?.p > 0) {
+            await pool.query(
+              "UPDATE orders SET status = 'preparing', updated_at = NOW() WHERE source = 'table' AND payment_paid = TRUE AND status = 'new'"
+            );
+            return true;
+          }
         }
         await ensureSchemaAndSeed();
         return true;

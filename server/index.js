@@ -291,6 +291,8 @@ function normalizeOutletFilter(raw) {
 }
 
 function formatOrderRow(row, items, includeHpp) {
+  const effectiveStatus =
+    row.source === 'table' && row.payment_paid && row.status === 'new' ? 'preparing' : row.status;
   const base = {
     id: row.id,
     orderNumber: row.order_number,
@@ -300,7 +302,7 @@ function formatOrderRow(row, items, includeHpp) {
     tableNumber: row.table_number,
     orderType: row.order_type,
     customerName: row.customer_name,
-    status: row.status,
+    status: effectiveStatus,
     subtotal: row.subtotal,
     discount: row.discount,
     tax: row.tax,
