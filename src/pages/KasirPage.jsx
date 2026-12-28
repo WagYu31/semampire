@@ -119,7 +119,11 @@ function PaymentBadge({ payment, status }) {
     );
   }
   if (payment?.paid === false) {
-    return <span className="cw-pos-badge cw-pos-badge--unpaid">Bayar di Kasir</span>;
+    return (
+      <span className="cw-pos-badge cw-pos-badge--unpaid">
+        {method === 'qris' ? 'Menunggu QRIS' : 'Bayar di Kasir'}
+      </span>
+    );
   }
   if (method === 'split') {
     return <span className="cw-pos-badge cw-pos-badge--edc">{payment.label || 'Split Bill'}</span>;
@@ -1783,10 +1787,15 @@ export function KasirPage() {
     }
   };
 
-  const handleMarkTableOrderPaid = async (orderId) => {
+  const handleMarkTableOrderPaid = async (orderId, isQris = false) => {
     try {
       await posApi.markOrderPaid(orderId);
-      toast.success('Pembayaran ditandai LUNAS', 'Kas laci shift otomatis terupdate.');
+      toast.success(
+        isQris ? 'QRIS Dikonfirmasi LUNAS' : 'Pembayaran ditandai LUNAS',
+        isQris
+          ? 'Layar pelanggan otomatis terupdate ke status Lunas.'
+          : 'Kas laci shift otomatis terupdate.'
+      );
       loadWorkspaceData();
     } catch (err) {
       toast.error('Gagal menandai lunas', err.message);
@@ -2752,7 +2761,9 @@ export function KasirPage() {
                           className={`cw-pos-badge ${isUnpaid ? 'cw-pos-badge--unpaid' : 'cw-pos-badge--qris'}`}
                         >
                           {isUnpaid
-                            ? 'Bayar di Kasir'
+                            ? order.payment?.method === 'qris'
+                              ? 'Menunggu QRIS'
+                              : 'Bayar di Kasir'
                             : order.tableNumber
                               ? 'LUNAS · QRIS Meja'
                               : 'LUNAS · QRIS Pick-Up'}
@@ -2782,9 +2793,11 @@ export function KasirPage() {
                             <button
                               type="button"
                               className="cw-pos-queue-btn cw-pos-queue-btn--pay"
-                              onClick={() => handleMarkTableOrderPaid(order.id)}
+                              onClick={() =>
+                                handleMarkTableOrderPaid(order.id, order.payment?.method === 'qris')
+                              }
                             >
-                              Tandai Lunas
+                              {order.payment?.method === 'qris' ? 'Konfirmasi QRIS' : 'Tandai Lunas'}
                             </button>
                           )}
                           {status === 'new' && (

@@ -2699,7 +2699,7 @@ export function AdminPage() {
                                         className="sm-ord-btn sm-ord-btn--primary"
                                         onClick={() => handleMarkPaid(order)}
                                       >
-                                        Tandai Lunas
+                                        {order.payment?.method === 'qris' ? 'Konfirmasi QRIS' : 'Tandai Lunas'}
                                       </button>
                                     )}
                                     {order.status === 'new' && (

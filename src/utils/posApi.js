@@ -102,6 +102,8 @@ export const posApi = {
   publicOrderCatalog: () => request('/api/public/order-catalog'),
   createPublicOrder: (payload) => request('/api/public/orders', { method: 'POST', body: payload }),
   getPublicOrder: (id) => request(`/api/public/orders/${encodeURIComponent(id)}`),
+  cancelPendingPublicOrder: (id) =>
+    request(`/api/public/orders/${encodeURIComponent(id)}/cancel-pending`, { method: 'POST' }),
   getPublicOrdersBatch: (ids) =>
     request(`/api/public/orders/batch?ids=${encodeURIComponent((ids || []).join(','))}`),
   getGoogleReviews: (slug) => request(`/api/public/google-reviews/${encodeURIComponent(slug)}`),

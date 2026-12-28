@@ -309,6 +309,8 @@ export function TableOrderPage() {
   const [bcaSnap, setBcaSnap] = useState({ enabled: false, mode: 'sandbox' });
   const [bcaQrisSession, setBcaQrisSession] = useState(null);
   const [bcaQrisLoading, setBcaQrisLoading] = useState(false);
+  const [pendingQrisOrder, setPendingQrisOrder] = useState(null);
+  const pendingQrisOrderRef = useRef(null);
   const bcaAutoPaidRef = useRef('');
   const [priceOverrides, setPriceOverrides] = useState(() => loadPriceOverrides());
 
@@ -552,9 +554,58 @@ export function TableOrderPage() {
     setTableModalOpen(false);
   }, [stopCamera]);
 
+  const finalizePaidQrisOrder = useCallback(
+    (order) => {
+      pendingQrisOrderRef.current = null;
+      setPendingQrisOrder(null);
+      setBcaQrisSession(null);
+      checkoutIdemKeyRef.current = '';
+      rememberGuestOrderId(order.id);
+      setTrackedOrderId(order.id);
+      setTrackedOrder(order);
+      setAppTab('menu');
+      setCart([]);
+      setEditingNoteId(null);
+      setSheetStep('closed');
+      loadRemoteCatalog();
+      loadCustomerAndHistory();
+    },
+    [loadRemoteCatalog, loadCustomerAndHistory]
+  );
+
+  const cancelPendingQris = useCallback(
+    async (nextStep = 'closed', errMsg = '') => {
+      const pending = pendingQrisOrderRef.current;
+      pendingQrisOrderRef.current = null;
+      setPendingQrisOrder(null);
+      setBcaQrisSession(null);
+      checkoutIdemKeyRef.current = '';
+      if (pending?.id && apiOnline) {
+        try {
+          const res = await posApi.cancelPendingPublicOrder(pending.id);
+          if (res?.alreadyPaid && res.order) {
+            finalizePaidQrisOrder(res.order);
+            return;
+          }
+          loadRemoteCatalog();
+        } catch {
+          // ignore network hiccup on cancel
+        }
+      }
+      if (errMsg) setSubmitError(errMsg);
+      setSheetStep(nextStep);
+    },
+    [apiOnline, finalizePaidQrisOrder, loadRemoteCatalog]
+  );
+
   const closeCheckoutSheet = useCallback(() => {
-    if (!submitting) setSheetStep('closed');
-  }, [submitting]);
+    if (submitting) return;
+    if (sheetStep === 'qris' && pendingQrisOrderRef.current) {
+      cancelPendingQris('closed');
+      return;
+    }
+    setSheetStep('closed');
+  }, [submitting, sheetStep, cancelPendingQris]);
 
   const tableSwipe = useSheetSwipeDismiss({
     boxRef: tableBoxRef,
@@ -730,6 +781,12 @@ export function TableOrderPage() {
     return () => clearInterval(id);
   }, [sheetStep]);
 
+  useEffect(() => {
+    if (sheetStep === 'qris' && qrisCountdown === 0) {
+      cancelPendingQris('review', 'Kode QRIS kedaluwarsa. Tap Bayar QRIS lagi untuk membuat QR baru.');
+    }
+  }, [sheetStep, qrisCountdown, cancelPendingQris]);
+
   const pricedProducts = useMemo(() => {
     const staticById = Object.fromEntries(products.map((p) => [p.id, p]));
     const remoteRows = dbCatalog ? Object.values(dbCatalog) : [];
@@ -802,32 +859,14 @@ export function TableOrderPage() {
   const totalItems = useMemo(() => liveCart.reduce((s, i) => s + i.qty, 0), [liveCart]);
   const totals = useMemo(() => computeTotals(liveCart, { taxEnabled: true }), [liveCart]);
 
-  // Auto-generate official BCA SNAP dynamic QRIS for customer /order when configured
+  // Reset BCA QRIS session when leaving QRIS sheet
   useEffect(() => {
     if (sheetStep !== 'qris' || totals.total <= 0) {
       setBcaQrisSession(null);
       setBcaQrisLoading(false);
       bcaAutoPaidRef.current = '';
-      return undefined;
     }
-    if (!bcaSnap.enabled) return undefined;
-    let cancelled = false;
-    setBcaQrisLoading(true);
-    posApi
-      .createBcaQris({ amount: totals.total, outletSlug: activeOutletSlug })
-      .then((res) => {
-        if (!cancelled) setBcaQrisSession(res);
-      })
-      .catch(() => {
-        // Fallback seamlessly to configured static-to-dynamic EMVCo QRIS
-      })
-      .finally(() => {
-        if (!cancelled) setBcaQrisLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [sheetStep, totals.total, bcaSnap.enabled, activeOutletSlug]);
+  }, [sheetStep, totals.total]);
 
   const qrisInfo = useMemo(() => {
     if (bcaQrisSession?.qrContent) {
@@ -839,18 +878,19 @@ export function TableOrderPage() {
         acquirer: 'BCA SNAP',
       };
     }
-    if (!pendingOrderNumber || totals.total <= 0) {
+    const refOrderNumber = pendingQrisOrder?.orderNumber || pendingOrderNumber;
+    if (!refOrderNumber || totals.total <= 0) {
       return { payload: '', isLive: false, isAutoSnap: false, merchantName: 'SEMAMPIRE COFFEE', acquirer: 'Simulasi' };
     }
     return {
       ...buildQrisPayload({
         staticQris: resolveBranchQrisStatic(siteFeatures, activeOutletSlug),
-        orderNumber: pendingOrderNumber,
+        orderNumber: refOrderNumber,
         amount: totals.total,
       }),
       isAutoSnap: false,
     };
-  }, [bcaQrisSession, siteFeatures, activeOutletSlug, pendingOrderNumber, totals.total]);
+  }, [bcaQrisSession, siteFeatures, activeOutletSlug, pendingQrisOrder, pendingOrderNumber, totals.total]);
   const qrisPayload = qrisInfo.payload;
 
   const addItem = (product) => {
@@ -1065,39 +1105,97 @@ export function TableOrderPage() {
     [orderHistory]
   );
 
-  const handleProceedPayment = () => {
+  const handleProceedPayment = async () => {
+    if (submitting) return;
     setSubmitError('');
-    if (isPickupMode && !customerName.trim()) {
+    const trimmedName = customerName.trim();
+    if (isPickupMode && !trimmedName) {
       setSubmitError('Masukkan nama Anda agar barista bisa memanggil saat pesanan siap di bar.');
       return;
     }
     const orderNum = generateOrderNumber(loadOrders());
     setPendingOrderNumber(orderNum);
-    if (payMethod === 'qris') {
-      setQrisCountdown(300);
-      setSheetStep('qris');
-    } else {
+
+    if (payMethod !== 'qris') {
       submitOrder({
         method: 'cash',
         label: 'Bayar di Kasir',
         paid: false,
         simulated: false,
       });
+      return;
     }
-  };
 
-  const handleSimulateQrisPaid = () => {
-    submitOrder({
-      method: 'qris',
-      label: qrisInfo.isAutoSnap
-        ? 'QRIS BCA Auto'
-        : qrisInfo.isLive
-          ? `QRIS ${qrisInfo.acquirer}`
-          : 'QRIS Meja',
-      paid: true,
-      refId: bcaQrisSession?.bcaRef || bcaQrisSession?.partnerRef || `QRM${Date.now().toString().slice(-7)}`,
-      simulated: !qrisInfo.isLive,
-    });
+    setSubmitting(true);
+    setBcaQrisSession(null);
+    pendingQrisOrderRef.current = null;
+    setPendingQrisOrder(null);
+    bcaAutoPaidRef.current = '';
+
+    try {
+      // 1. Try official BCA SNAP BI dynamic QRIS first when configured
+      if (apiOnline && bcaSnap.enabled) {
+        try {
+          setBcaQrisLoading(true);
+          const snapRes = await posApi.createBcaQris({
+            amount: totals.total,
+            outletSlug: activeOutletSlug,
+          });
+          if (snapRes?.qrContent) {
+            setBcaQrisSession(snapRes);
+            setQrisCountdown(300);
+            setSheetStep('qris');
+            return;
+          }
+        } catch {
+          // Seamlessly fall back to live EMVCo QRIS + automatic order status polling
+        } finally {
+          setBcaQrisLoading(false);
+        }
+      }
+
+      // 2. Live EMVCo QRIS: create unpaid pending QRIS order immediately & auto-detect payment without manual button
+      if (apiOnline) {
+        if (!checkoutIdemKeyRef.current) {
+          checkoutIdemKeyRef.current = newIdempotencyKey();
+        }
+        const staticQris = resolveBranchQrisStatic(siteFeatures, activeOutletSlug);
+        const parsedPreview = buildQrisPayload({
+          staticQris,
+          orderNumber: orderNum,
+          amount: totals.total,
+        });
+        const { order } = await posApi.createPublicOrder({
+          outletSlug: activeOutletSlug,
+          orderType: isPickupMode ? 'takeaway' : 'dine-in',
+          tableNumber: isPickupMode ? '' : tableNumber,
+          customerName: trimmedName || (isPickupMode ? 'Ambil di Bar' : `Meja ${tableNumber}`),
+          idempotencyKey: checkoutIdemKeyRef.current,
+          items: liveCart.map(({ id, qty, note }) => ({ id, qty, note })),
+          payment: {
+            method: 'qris',
+            label: parsedPreview.isLive
+              ? `QRIS ${parsedPreview.acquirer} (Menunggu Bayar)`
+              : 'QRIS Meja (Menunggu Bayar)',
+            paid: false,
+            refId: `QRM${Date.now().toString().slice(-7)}`,
+            simulated: !parsedPreview.isLive,
+          },
+        });
+        pendingQrisOrderRef.current = order;
+        setPendingQrisOrder(order);
+        setPendingOrderNumber(order.orderNumber || orderNum);
+        setQrisCountdown(300);
+        setSheetStep('qris');
+        loadRemoteCatalog();
+      } else {
+        setSubmitError('Koneksi ke kasir sedang offline. Pilih Bayar di Kasir atau coba lagi sebentar.');
+      }
+    } catch (err) {
+      setSubmitError(err.message || 'Gagal menyiapkan kode QRIS. Silakan coba lagi.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   // Auto-poll BCA SNAP status on customer /order QRIS sheet -> auto-complete on paid webhook
@@ -1124,12 +1222,47 @@ export function TableOrderPage() {
         // retry next tick
       }
     };
-    const timer = setInterval(poll, 2500);
+    const timer = setInterval(poll, 2000);
     return () => {
       stopped = true;
       clearInterval(timer);
     };
   }, [sheetStep, bcaQrisSession, submitting]);
+
+  // Auto-poll pending QRIS order status -> automatically advances to live tracker once paid
+  useEffect(() => {
+    const orderId = pendingQrisOrder?.id;
+    if (sheetStep !== 'qris' || !orderId) return undefined;
+    let stopped = false;
+    const poll = async () => {
+      if (stopped) return;
+      try {
+        const res = await posApi.getPublicOrder(orderId);
+        const latest = res?.order;
+        if (!latest || stopped) return;
+        if (latest.payment?.paid) {
+          stopped = true;
+          finalizePaidQrisOrder(latest);
+          return;
+        }
+        if (latest.status === 'voided' || latest.status === 'refunded') {
+          stopped = true;
+          pendingQrisOrderRef.current = null;
+          setPendingQrisOrder(null);
+          checkoutIdemKeyRef.current = '';
+          setSubmitError('Pembayaran QRIS dibatalkan. Silakan buat ulang pesanan jika masih ingin memesan.');
+          setSheetStep('review');
+        }
+      } catch {
+        // retry next tick
+      }
+    };
+    const timer = setInterval(poll, 2000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [sheetStep, pendingQrisOrder, finalizePaidQrisOrder]);
 
   const currentStepIdx = trackedOrder
     ? Math.max(0, STATUS_STEPS.indexOf(trackedOrder.status || 'new'))
@@ -2209,38 +2342,28 @@ export function TableOrderPage() {
                   )}
                 </div>
 
-                <p className="cw-to-qris__timer" role="status" aria-live="polite">
-                  {qrisInfo.isAutoSnap
-                    ? `Menunggu verifikasi otomatis BCA · Berlaku ${formatCountdown(qrisCountdown)}`
-                    : qrisInfo.isLive
-                      ? `QRIS ${qrisInfo.acquirer} · Nominal otomatis terkunci · Berlaku ${formatCountdown(qrisCountdown)}`
-                      : `Berlaku ${formatCountdown(qrisCountdown)} · Nominal otomatis terkunci`}
+                <div className="cw-to-qris__status-pill" role="status" aria-live="polite">
+                  <span className="cw-to-qris__pulse" aria-hidden="true" />
+                  <span>
+                    {qrisInfo.isAutoSnap
+                      ? `Menunggu verifikasi otomatis BCA · ${formatCountdown(qrisCountdown)}`
+                      : `Menunggu konfirmasi pembayaran · ${formatCountdown(qrisCountdown)}`}
+                  </span>
+                </div>
+
+                <p className="cw-to-qris__hint">
+                  Scan QR dari m-Banking atau e-Wallet. Nominal {formatIDR(totals.total)} sudah terkunci
+                  dan halaman otomatis lanjut setelah pembayaran diterima.
                 </p>
               </div>
 
               <button
                 type="button"
-                className="cw-to-btn-primary"
-                disabled={submitting}
-                onClick={handleSimulateQrisPaid}
-              >
-                <IconCheck size={17} />
-                <span>
-                  {submitting
-                    ? 'Memproses...'
-                    : qrisInfo.isLive
-                      ? 'Saya Sudah Bayar QRIS'
-                      : 'Simulasi Bayar QRIS Berhasil'}
-                </span>
-              </button>
-
-              <button
-                type="button"
                 className="cw-btn cw-btn--subtle"
                 disabled={submitting}
-                onClick={() => setSheetStep('review')}
+                onClick={() => cancelPendingQris('review')}
               >
-                Kembali ke Pesanan
+                Batalkan &amp; Ubah Pesanan
               </button>
             </div>
           )}

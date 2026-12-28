@@ -1897,6 +1897,50 @@ export async function handleRequest(req, res) {
     }
   }
 
+  const publicOrderCancelMatch = pathname.match(/^\/api\/public\/orders\/([^/]+)\/cancel-pending$/);
+  if (method === 'POST' && publicOrderCancelMatch) {
+    const orderId = decodeURIComponent(publicOrderCancelMatch[1]);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: oRows } = await client.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
+      const cur = oRows[0];
+      if (!cur) {
+        await client.query('ROLLBACK');
+        return sendJson(req, res, 404, { error: 'Pesanan tidak ditemukan.' });
+      }
+      if (cur.payment_paid) {
+        const { rows: iRows } = await client.query(
+          'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id ASC',
+          [orderId]
+        );
+        await client.query('ROLLBACK');
+        return sendJson(req, res, 200, {
+          ok: false,
+          alreadyPaid: true,
+          order: formatOrderRow(cur, iRows, false),
+        });
+      }
+      if (cur.source !== 'table' || cur.payment_method !== 'qris' || cur.status !== 'new') {
+        await client.query('ROLLBACK');
+        return sendJson(req, res, 409, { error: 'Pesanan tidak dapat dibatalkan otomatis.' });
+      }
+      await applyOrderVoidTx(client, orderId, {
+        nextStatus: 'voided',
+        reason: 'Dibatalkan pelanggan sebelum pembayaran QRIS selesai',
+        approverId: null,
+      });
+      await client.query('COMMIT');
+      broadcastSse('orders-updated', { orderId, status: 'voided' });
+      return sendJson(req, res, 200, { ok: true, cancelled: true });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
   const publicOrderMatch = pathname.match(/^\/api\/public\/orders\/([^/]+)$/);
   if (method === 'GET' && publicOrderMatch) {
     const orderId = decodeURIComponent(publicOrderMatch[1]);
@@ -3234,15 +3278,21 @@ export async function handleRequest(req, res) {
       [found[0].outlet_slug || 'blok-m']
     );
     const activeShiftId = activeShiftRows[0]?.id || null;
+    const isQrisOrder = found[0].payment_method === 'qris';
     await pool.query(
       `UPDATE orders
        SET payment_paid = TRUE,
-           payment_method = 'cash',
-           payment_label = 'Tunai (Lunas di Kasir)',
+           payment_method = $3,
+           payment_label = $4,
            shift_id = COALESCE($2, shift_id),
            updated_at = NOW()
        WHERE id = $1`,
-      [orderId, activeShiftId]
+      [
+        orderId,
+        activeShiftId,
+        isQrisOrder ? 'qris' : 'cash',
+        isQrisOrder ? 'QRIS BCA (Lunas)' : 'Tunai (Lunas di Kasir)',
+      ]
     );
     if (!found[0].payment_paid && found[0].customer_id && Number(found[0].total) > 0) {
       const flags = await getFeatureFlags(pool);
