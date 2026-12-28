@@ -119,6 +119,7 @@ export function createOfflineQueueEntry({
   const offlineOrderNumber = `OFF-${hh}${mm}-${seq}`;
   const createdAt = now.toISOString();
 
+  const isStaffTab = paymentInfo?.method === 'staff_tab';
   const payload = {
     idempotencyKey,
     clientCreatedAt: createdAt,
@@ -126,7 +127,7 @@ export function createOfflineQueueEntry({
     outletSlug,
     orderType,
     tableNumber,
-    customerName,
+    customerName: isStaffTab ? paymentInfo.employeeName || customerName : customerName,
     items: liveCart.map(({ id, qty, note, modifiers }) => ({
       id,
       qty,
@@ -135,7 +136,7 @@ export function createOfflineQueueEntry({
     })),
     discount: totals.discount,
     taxEnabled,
-    payment: { ...paymentInfo, paid: true },
+    payment: { ...paymentInfo, paid: !isStaffTab },
   };
 
   const localOrder = {
@@ -145,7 +146,7 @@ export function createOfflineQueueEntry({
     source: 'kasir',
     tableNumber: orderType === 'takeaway' ? '' : tableNumber,
     orderType,
-    customerName,
+    customerName: payload.customerName,
     status: 'completed',
     subtotal: totals.subtotal,
     discount: totals.discount,
@@ -153,12 +154,21 @@ export function createOfflineQueueEntry({
     total: totals.total,
     payment: {
       method: paymentInfo.method || 'cash',
-      label: paymentInfo.label || (paymentInfo.method === 'qris' ? 'QRIS BCA' : 'Tunai'),
-      paid: true,
+      label:
+        paymentInfo.label ||
+        (isStaffTab
+          ? 'Kasbon Staf (Belum Lunas)'
+          : paymentInfo.method === 'qris'
+            ? 'QRIS BCA'
+            : 'Tunai'),
+      paid: !isStaffTab,
       cashReceived: paymentInfo.cashReceived,
       change: paymentInfo.change,
       splits: paymentInfo.splits,
       approvalCode: paymentInfo.approvalCode,
+      employeeName: isStaffTab ? paymentInfo.employeeName : undefined,
+      staffDiscountPct: isStaffTab ? paymentInfo.staffDiscountPct : undefined,
+      tabNote: isStaffTab ? paymentInfo.tabNote : undefined,
       offlinePending: true,
     },
     items: liveCart.map((it) => ({

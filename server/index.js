@@ -329,14 +329,28 @@ function formatOrderRow(row, items, includeHpp) {
 }
 
 function validateAndFormatPayment(payment, total, source) {
-  const payMethod = ['qris', 'edc_bca', 'cash', 'split'].includes(payment?.method)
+  const payMethod = ['qris', 'edc_bca', 'cash', 'split', 'staff_tab'].includes(payment?.method)
     ? payment.method
     : 'qris';
-  const payPaid = payment?.paid !== false;
+  let payPaid = payment?.paid !== false;
   const payMeta = {};
   let payLabel = String(payment?.label || '').trim().slice(0, 48);
 
-  if (payMethod === 'split' && payPaid) {
+  if (payMethod === 'staff_tab') {
+    const employeeName = String(payment?.employeeName || '').trim().slice(0, 60);
+    if (employeeName.length < 2) {
+      throw Object.assign(new Error('Nama karyawan wajib diisi untuk Kasbon Staf.'), { status: 400 });
+    }
+    payPaid = false;
+    payMeta.staffTab = true;
+    payMeta.employeeName = employeeName;
+    if (payment?.employeeUserId) payMeta.employeeUserId = Number(payment.employeeUserId) || null;
+    if (payment?.staffDiscountPct) {
+      payMeta.staffDiscountPct = Math.min(100, Math.max(0, Math.round(Number(payment.staffDiscountPct) || 0)));
+    }
+    if (payment?.tabNote) payMeta.tabNote = String(payment.tabNote).trim().slice(0, 120);
+    if (!payLabel) payLabel = 'Kasbon Staf (Belum Lunas)';
+  } else if (payMethod === 'split' && payPaid) {
     const rawSplits = Array.isArray(payment?.splits) ? payment.splits : [];
     const cleanSplits = rawSplits
       .slice(0, 12)
@@ -438,6 +452,11 @@ async function computeShiftSummary(shiftRow) {
   );
   const voidCount = orderRes.rows.filter((o) => ['voided', 'refunded'].includes(o.status)).length;
   const openBillCount = orderRes.rows.filter((o) => o.status === 'open_bill').length;
+  const staffTabOrders = orderRes.rows.filter(
+    (o) => o.payment_method === 'staff_tab' && !o.payment_paid && !['voided', 'refunded', 'open_bill'].includes(o.status)
+  );
+  const staffTabCount = staffTabOrders.length;
+  const staffTabTotal = staffTabOrders.reduce((acc, o) => acc + Number(o.total || 0), 0);
   const breakdown = accumulatePaymentBreakdown(orderRes.rows);
 
   const cashIn = eventRes.rows
@@ -462,6 +481,8 @@ async function computeShiftSummary(shiftRow) {
     totalOrders: paidOrders.length,
     voidCount,
     openBillCount,
+    staffTabCount,
+    staffTabTotal,
     cashIn,
     cashOut,
     expectedCash: shiftRow.status === 'closed' && shiftRow.expected_cash !== null ? Number(shiftRow.expected_cash) : expectedCash,
@@ -1977,7 +1998,7 @@ export async function handleRequest(req, res) {
   if (method === 'GET' && pathname === '/api/admin/overview') {
     if (!requireRole(user, ['manager', 'owner'], req, res)) return;
     const isOwner = user.role === 'owner';
-    const [settings, prodRes, inqRes, revRes, ingRes, apprCountRes] = await Promise.all([
+    const [settings, prodRes, inqRes, revRes, ingRes, apprCountRes, staffTabRes] = await Promise.all([
       loadCmsSettingsMap(),
       pool.query(
         isOwner
@@ -1995,6 +2016,9 @@ export async function handleRequest(req, res) {
             "SELECT COUNT(*)::int AS cnt FROM approval_requests WHERE status = 'pending' AND requested_by = $1",
             [user.id]
           ),
+      pool.query(
+        "SELECT COUNT(*)::int AS cnt, COALESCE(SUM(total), 0)::int AS total FROM orders WHERE payment_method = 'staff_tab' AND payment_paid = FALSE AND status NOT IN ('voided', 'refunded', 'open_bill')"
+      ),
     ]);
     const enrichedProducts = await attachRecipeSummaries(prodRes.rows, isOwner);
     return sendJson(req, res, 200, {
@@ -2012,6 +2036,8 @@ export async function handleRequest(req, res) {
         revenueToday: isOwner ? revRes.rows[0]?.revenue_today || 0 : null,
         newInquiries: inqRes.rows.filter((i) => i.status === 'new').length,
         pendingApprovals: apprCountRes.rows[0]?.cnt || 0,
+        unpaidStaffTabCount: staffTabRes.rows[0]?.cnt || 0,
+        unpaidStaffTabTotal: staffTabRes.rows[0]?.total || 0,
         activeProducts: prodRes.rows.filter((p) => p.is_available).length,
         totalProducts: prodRes.rows.length,
         totalOutlets: Array.isArray(settings.outlets) ? settings.outlets.length : 0,
@@ -2516,7 +2542,9 @@ export async function handleRequest(req, res) {
   if (method === 'POST' && pathname === '/api/orders') {
     if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
     const body = await readBody(req);
-    const cleanCust = String(body.customerName || '').trim();
+    const staffEmpName =
+      body.payment?.method === 'staff_tab' ? String(body.payment?.employeeName || '').trim() : '';
+    const cleanCust = String(body.customerName || staffEmpName || '').trim();
     const cleanTable = String(body.tableNumber || '').trim();
     if (!cleanCust && !cleanTable) {
       return sendJson(req, res, 400, {
@@ -2568,8 +2596,8 @@ export async function handleRequest(req, res) {
     if (['voided', 'refunded'].includes(cur.status)) {
       return sendJson(req, res, 409, { error: 'Pesanan yang sudah di-void tidak bisa dibayar.' });
     }
-    const { payMethod, payMeta, payLabel } = validateAndFormatPayment(
-      { ...(body.payment || {}), paid: true },
+    const { payMethod, payPaid, payMeta, payLabel } = validateAndFormatPayment(
+      { ...(body.payment || {}), paid: body.payment?.method === 'staff_tab' ? false : true },
       cur.total,
       cur.source
     );
@@ -2578,18 +2606,23 @@ export async function handleRequest(req, res) {
       [cur.outlet_slug || 'blok-m']
     );
     const activeShiftId = sRows[0]?.id || cur.shift_id || null;
+    const nextCustomerName =
+      payMethod === 'staff_tab' && payMeta.employeeName && !cur.customer_name
+        ? payMeta.employeeName
+        : cur.customer_name;
     const { rows: updated } = await pool.query(
       `UPDATE orders
        SET status = 'completed',
+           customer_name = $6,
            payment_method = $1,
            payment_label = $2,
-           payment_paid = TRUE,
+           payment_paid = $7,
            payment_meta = $3::jsonb,
            shift_id = COALESCE($4, shift_id),
            updated_at = NOW()
        WHERE id = $5
        RETURNING *`,
-      [payMethod, payLabel, JSON.stringify(payMeta), activeShiftId, orderId]
+      [payMethod, payLabel, JSON.stringify(payMeta), activeShiftId, orderId, nextCustomerName, payPaid]
     );
     const { rows: iRows } = await pool.query(
       'SELECT * FROM order_items WHERE order_id = $1 ORDER BY id ASC',
@@ -3117,10 +3150,15 @@ export async function handleRequest(req, res) {
     if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
     const orderId = decodeURIComponent(orderPayMatch[1]);
     const { rows: found } = await pool.query(
-      'SELECT outlet_slug, payment_paid, customer_id, total FROM orders WHERE id = $1',
+      'SELECT outlet_slug, payment_method, payment_paid, customer_id, total FROM orders WHERE id = $1',
       [orderId]
     );
     if (!found[0]) return sendJson(req, res, 404, { error: 'Pesanan tidak ditemukan.' });
+    if (found[0].payment_method === 'staff_tab') {
+      return sendJson(req, res, 403, {
+        error: 'Pelunasan Kasbon Karyawan hanya boleh dilakukan Owner melalui menu Kasbon Karyawan.',
+      });
+    }
     if (!requireBranchMatch(user, found[0].outlet_slug || 'blok-m', req, res)) return;
     const { rows: activeShiftRows } = await pool.query(
       "SELECT id FROM shifts WHERE outlet_slug = $1 AND status = 'open' ORDER BY opened_at DESC LIMIT 1",
@@ -3477,6 +3515,189 @@ export async function handleRequest(req, res) {
     }
     broadcastSse('approvals-updated', { approvalId: id, status: 'rejected' });
     return sendJson(req, res, 200, { ok: true, approval: formatApprovalRow(rows[0], true) });
+  }
+
+  // --- KASBON KARYAWAN / STAFF TAB (Piutang Staf & Pelunasan Potong Gaji) ---
+  if (method === 'GET' && pathname === '/api/staff-tabs') {
+    if (!requireRole(user, ['kasir', 'manager', 'owner'], req, res)) return;
+    const outletFilter = resolveUserOutlet(user, searchParams.get('outlet'), true);
+    const statusParam = String(searchParams.get('status') || 'all').toLowerCase();
+    const conditions = [
+      "payment_method = 'staff_tab'",
+      "status NOT IN ('voided', 'refunded', 'open_bill')",
+    ];
+    const params = [];
+    if (outletFilter !== 'all') {
+      params.push(outletFilter);
+      conditions.push(`outlet_slug = $${params.length}`);
+    }
+    if (statusParam === 'unpaid') conditions.push('payment_paid = FALSE');
+    else if (statusParam === 'paid') conditions.push('payment_paid = TRUE');
+
+    const [{ rows: oRows }, { rows: userRows }] = await Promise.all([
+      pool.query(
+        `SELECT * FROM orders WHERE ${conditions.join(' AND ')} ORDER BY payment_paid ASC, created_at DESC LIMIT 300`,
+        params
+      ),
+      pool.query('SELECT id, display_name, username, role, outlet_slug FROM users WHERE active = TRUE ORDER BY display_name ASC'),
+    ]);
+
+    const orderIds = oRows.map((o) => o.id);
+    const itemsByOrder = new Map();
+    if (orderIds.length > 0) {
+      const { rows: iRows } = await pool.query(
+        'SELECT * FROM order_items WHERE order_id = ANY($1::text[]) ORDER BY id ASC',
+        [orderIds]
+      );
+      for (const it of iRows) {
+        if (!itemsByOrder.has(it.order_id)) itemsByOrder.set(it.order_id, []);
+        itemsByOrder.get(it.order_id).push(it);
+      }
+    }
+
+    const includeHpp = user.role === 'owner';
+    const formattedOrders = oRows.map((o) => formatOrderRow(o, itemsByOrder.get(o.id) || [], includeHpp));
+
+    const byEmployee = new Map();
+    let unpaidTotal = 0;
+    let unpaidCount = 0;
+    let paidTotal = 0;
+    let paidCount = 0;
+    const staffNameSet = new Set(userRows.map((u) => String(u.display_name || u.username || '').trim()).filter(Boolean));
+
+    for (const o of formattedOrders) {
+      const rawName = String(o.payment?.employeeName || o.customerName || 'Karyawan').trim();
+      if (rawName) staffNameSet.add(rawName);
+      const key = rawName.toLowerCase();
+      if (!byEmployee.has(key)) {
+        byEmployee.set(key, {
+          key,
+          employeeName: rawName,
+          outlets: new Set(),
+          unpaidCount: 0,
+          unpaidTotal: 0,
+          paidCount: 0,
+          paidTotal: 0,
+          lastOrderAt: o.createdAt,
+          unpaidOrderIds: [],
+          orders: [],
+        });
+      }
+      const g = byEmployee.get(key);
+      g.outlets.add(o.outletSlug || 'blok-m');
+      if (new Date(o.createdAt) > new Date(g.lastOrderAt)) g.lastOrderAt = o.createdAt;
+      if (o.payment?.paid) {
+        g.paidCount += 1;
+        g.paidTotal += Number(o.total) || 0;
+        paidCount += 1;
+        paidTotal += Number(o.total) || 0;
+      } else {
+        g.unpaidCount += 1;
+        g.unpaidTotal += Number(o.total) || 0;
+        g.unpaidOrderIds.push(o.id);
+        unpaidCount += 1;
+        unpaidTotal += Number(o.total) || 0;
+      }
+      g.orders.push(o);
+    }
+
+    const employees = Array.from(byEmployee.values())
+      .map((g) => ({
+        ...g,
+        outlets: Array.from(g.outlets),
+      }))
+      .sort((a, b) => b.unpaidTotal - a.unpaidTotal || b.paidTotal - a.paidTotal);
+
+    return sendJson(req, res, 200, {
+      summary: {
+        unpaidTotal,
+        unpaidCount,
+        paidTotal,
+        paidCount,
+        employeeCount: employees.filter((e) => e.unpaidCount > 0).length,
+      },
+      employees,
+      orders: formattedOrders,
+      staffNames: Array.from(staffNameSet).sort((a, b) => a.localeCompare(b)),
+    });
+  }
+
+  if (method === 'POST' && pathname === '/api/staff-tabs/settle') {
+    if (!requireRole(user, ['owner'], req, res)) return;
+    const body = await readBody(req);
+    const settlementMethod = ['payroll_deduction', 'cash', 'transfer'].includes(body.settlementMethod)
+      ? body.settlementMethod
+      : 'payroll_deduction';
+    const note = String(body.note || '').trim().slice(0, 160);
+    const labelMap = {
+      payroll_deduction: 'Kasbon Staf · Potong Gaji',
+      cash: 'Kasbon Staf · Lunas Tunai',
+      transfer: 'Kasbon Staf · Lunas Transfer',
+    };
+    const nextLabel = labelMap[settlementMethod];
+    const orderIds = Array.isArray(body.orderIds)
+      ? body.orderIds.map((s) => String(s).trim()).filter(Boolean)
+      : [];
+    const employeeName = String(body.employeeName || '').trim();
+    if (orderIds.length === 0 && !employeeName) {
+      return sendJson(req, res, 400, { error: 'Pilih transaksi atau nama karyawan yang akan dilunasi.' });
+    }
+
+    const settlementPatch = {
+      settledAt: new Date().toISOString(),
+      settledBy: user.id,
+      settledByName: user.display_name || user.username,
+      settlementMethod,
+      settlementNote: note || (settlementMethod === 'payroll_deduction' ? 'Dipotong saat gajian' : 'Pelunasan kasbon'),
+    };
+
+    let updatedRows;
+    if (orderIds.length > 0) {
+      const resDb = await pool.query(
+        `UPDATE orders
+         SET payment_paid = TRUE,
+             payment_label = $1,
+             payment_meta = payment_meta || $2::jsonb,
+             updated_at = NOW()
+         WHERE id = ANY($3::text[])
+           AND payment_method = 'staff_tab'
+           AND payment_paid = FALSE
+           AND status NOT IN ('voided', 'refunded', 'open_bill')
+         RETURNING id, total`,
+        [nextLabel, JSON.stringify(settlementPatch), orderIds]
+      );
+      updatedRows = resDb.rows;
+    } else {
+      const outletFilter = normalizeOutletFilter(body.outletSlug);
+      const resDb = await pool.query(
+        `UPDATE orders
+         SET payment_paid = TRUE,
+             payment_label = $1,
+             payment_meta = payment_meta || $2::jsonb,
+             updated_at = NOW()
+         WHERE payment_method = 'staff_tab'
+           AND payment_paid = FALSE
+           AND status NOT IN ('voided', 'refunded', 'open_bill')
+           AND LOWER(TRIM(COALESCE(payment_meta->>'employeeName', customer_name, ''))) = LOWER($3)
+           AND ($4 = 'all' OR outlet_slug = $4)
+         RETURNING id, total`,
+        [nextLabel, JSON.stringify(settlementPatch), employeeName, outletFilter]
+      );
+      updatedRows = resDb.rows;
+    }
+
+    if (updatedRows.length === 0) {
+      return sendJson(req, res, 404, { error: 'Tidak ada kasbon belum lunas yang cocok untuk dilunasi.' });
+    }
+    const settledTotal = updatedRows.reduce((acc, r) => acc + Number(r.total || 0), 0);
+    broadcastSse('orders-updated', { staffTabSettled: updatedRows.length });
+    return sendJson(req, res, 200, {
+      ok: true,
+      settledCount: updatedRows.length,
+      settledTotal,
+      settlementMethod,
+      label: nextLabel,
+    });
   }
 
   const ingAdjustMatch = pathname.match(/^\/api\/ingredients\/(\d+)\/adjust$/);

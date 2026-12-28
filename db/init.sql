@@ -120,7 +120,7 @@ CREATE TABLE IF NOT EXISTS orders (
   tax INTEGER NOT NULL DEFAULT 0 CHECK (tax >= 0),
   total INTEGER NOT NULL CHECK (total >= 0),
   total_hpp INTEGER NOT NULL DEFAULT 0 CHECK (total_hpp >= 0),
-  payment_method TEXT NOT NULL CHECK (payment_method IN ('qris', 'edc_bca', 'cash', 'split')),
+  payment_method TEXT NOT NULL CHECK (payment_method IN ('qris', 'edc_bca', 'cash', 'split', 'staff_tab')),
   payment_label TEXT NOT NULL,
   payment_paid BOOLEAN NOT NULL DEFAULT TRUE,
   payment_meta JSONB NOT NULL DEFAULT '{}'::jsonb,

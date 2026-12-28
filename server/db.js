@@ -239,6 +239,11 @@ export function ensureSchemaReady() {
             to_regclass('public.qris_payments') IS NOT NULL AS has_qris_payments,
             to_regclass('public.approval_requests') IS NOT NULL AS has_approvals,
             EXISTS (
+              SELECT 1 FROM pg_constraint
+              WHERE conname = 'orders_payment_method_check'
+                AND pg_get_constraintdef(oid) LIKE '%staff_tab%'
+            ) AS has_staff_tab,
+            EXISTS (
               SELECT 1 FROM information_schema.columns
               WHERE table_schema = 'public' AND table_name = 'orders' AND column_name = 'idempotency_key'
             ) AS has_idem,
@@ -248,7 +253,7 @@ export function ensureSchemaReady() {
             ) AS has_hpp_mode
         `);
         const r = rows[0];
-        if (r?.has_assets && r?.has_customers && r?.has_recipes && r?.has_qris_payments && r?.has_approvals && r?.has_idem && r?.has_hpp_mode) {
+        if (r?.has_assets && r?.has_customers && r?.has_recipes && r?.has_qris_payments && r?.has_approvals && r?.has_staff_tab && r?.has_idem && r?.has_hpp_mode) {
           const { rows: counts } = await pool.query(
             'SELECT (SELECT COUNT(*)::int FROM users) AS u, (SELECT COUNT(*)::int FROM product_catalog) AS p'
           );
@@ -301,7 +306,7 @@ export async function ensureSchemaAndSeed() {
   );
   await pool.query('ALTER TABLE orders DROP CONSTRAINT IF EXISTS orders_payment_method_check');
   await pool.query(
-    "ALTER TABLE orders ADD CONSTRAINT orders_payment_method_check CHECK (payment_method IN ('qris', 'edc_bca', 'cash', 'split'))"
+    "ALTER TABLE orders ADD CONSTRAINT orders_payment_method_check CHECK (payment_method IN ('qris', 'edc_bca', 'cash', 'split', 'staff_tab'))"
   );
 
   // Upgrade users table with branch assignment (outlet_slug)

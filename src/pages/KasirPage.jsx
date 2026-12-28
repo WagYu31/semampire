@@ -17,6 +17,7 @@ import {
   IconSearch,
   IconTag,
   IconTrash,
+  IconUsersOutline,
 } from '../components/Icons';
 import { usePageTitle } from '../components/Layout';
 import {
@@ -106,10 +107,20 @@ function PaymentBadge({ payment, status }) {
   if (status === 'open_bill') {
     return <span className="cw-pos-badge cw-pos-badge--unpaid">Open Bill</span>;
   }
+  const method = payment?.method;
+  if (method === 'staff_tab') {
+    if (payment?.paid === false) {
+      return <span className="cw-pos-badge cw-pos-badge--staff">Kasbon Staf</span>;
+    }
+    return (
+      <span className="cw-pos-badge cw-pos-badge--staff-paid">
+        {payment?.label || 'Kasbon · Lunas'}
+      </span>
+    );
+  }
   if (payment?.paid === false) {
     return <span className="cw-pos-badge cw-pos-badge--unpaid">Bayar di Kasir</span>;
   }
-  const method = payment?.method;
   if (method === 'split') {
     return <span className="cw-pos-badge cw-pos-badge--edc">{payment.label || 'Split Bill'}</span>;
   }
@@ -145,6 +156,7 @@ function ReceiptView({ order, cashierName = '' }) {
   const queueNo = String(order.orderNumber || '').split('-').pop() || '001';
   const totalQty = (order.items || []).reduce((acc, it) => acc + (Number(it.qty) || 1), 0);
   const isVoid = order.status === 'voided' || order.status === 'refunded';
+  const isStaffTab = order.payment?.method === 'staff_tab';
   const isPaid = order.payment?.paid !== false && !isVoid;
   const modeBadge = order.tableNumber
     ? `MEJA ${order.tableNumber}`
@@ -181,10 +193,12 @@ function ReceiptView({ order, cashierName = '' }) {
               ? ' cw-pos-receipt__stamp--void'
               : isPaid
                 ? ' cw-pos-receipt__stamp--paid'
-                : ' cw-pos-receipt__stamp--unpaid'
+                : isStaffTab
+                  ? ' cw-pos-receipt__stamp--staff'
+                  : ' cw-pos-receipt__stamp--unpaid'
           }`}
         >
-          {isVoid ? 'DIBATALKAN' : isPaid ? 'LUNAS' : 'BELUM LUNAS'}
+          {isVoid ? 'DIBATALKAN' : isPaid ? 'LUNAS' : isStaffTab ? 'KASBON STAF' : 'BELUM LUNAS'}
         </span>
       </div>
 
@@ -311,6 +325,34 @@ function ReceiptView({ order, cashierName = '' }) {
             </dd>
           </div>
         )}
+        {isStaffTab && (
+          <>
+            {order.payment?.employeeName && (
+              <div>
+                <dt>Karyawan</dt>
+                <dd>{order.payment.employeeName}</dd>
+              </div>
+            )}
+            {Number(order.payment?.staffDiscountPct) > 0 && (
+              <div>
+                <dt>Diskon Staf</dt>
+                <dd>{order.payment.staffDiscountPct}%</dd>
+              </div>
+            )}
+            {order.payment?.tabNote && (
+              <div>
+                <dt>Catatan Kasbon</dt>
+                <dd>{order.payment.tabNote}</dd>
+              </div>
+            )}
+            {order.payment?.settledAt && (
+              <div>
+                <dt>Pelunasan</dt>
+                <dd>{order.payment.settlementNote || 'Potong Gaji'}</dd>
+              </div>
+            )}
+          </>
+        )}
         {order.payment?.refId && (
           <div>
             <dt>No. Referensi</dt>
@@ -391,6 +433,10 @@ export function KasirPage() {
   const [splitMethod1, setSplitMethod1] = useState('cash');
   const [splitMethod2, setSplitMethod2] = useState('qris');
   const [splitAmount1, setSplitAmount1] = useState('');
+  const [staffNames, setStaffNames] = useState([]);
+  const [staffTabName, setStaffTabName] = useState('');
+  const [staffTabDiscountPct, setStaffTabDiscountPct] = useState(0);
+  const [staffTabNote, setStaffTabNote] = useState('');
   const [savingOpenBill, setSavingOpenBill] = useState(false);
 
   // Table QR & incoming queue state
@@ -507,12 +553,13 @@ export function KasirPage() {
   const loadWorkspaceData = useCallback(async () => {
     if (!currentUser) return;
     try {
-      const [prodRes, ordersRes, tablesRes, shiftRes, publicCatRes] = await Promise.all([
+      const [prodRes, ordersRes, tablesRes, shiftRes, publicCatRes, staffTabsRes] = await Promise.all([
         posApi.getProducts(),
         posApi.getOrders(effectiveOutlet),
         posApi.publicTables(),
         posApi.getCurrentShift(effectiveOutlet),
         posApi.publicOrderCatalog().catch(() => null),
+        posApi.getStaffTabs(effectiveOutlet, 'all').catch(() => null),
       ]);
       const nextCatalog = Object.fromEntries(prodRes.products.map((p) => [p.product_id, p]));
       const nextTables = Array.isArray(tablesRes.tables) ? tablesRes.tables : tables;
@@ -525,6 +572,9 @@ export function KasirPage() {
       setPendingVoidOrderIds(
         Array.isArray(ordersRes.pendingVoidOrderIds) ? ordersRes.pendingVoidOrderIds : []
       );
+      if (Array.isArray(staffTabsRes?.staffNames)) {
+        setStaffNames(staffTabsRes.staffNames);
+      }
       setCurrentShift(shiftRes.shift || null);
       if (Array.isArray(tablesRes.tables)) {
         setTables(tablesRes.tables);
@@ -838,6 +888,37 @@ export function KasirPage() {
 
   const checkoutTotal = settlingOrder ? settlingOrder.total : totals.total;
 
+  const staffTabPreview = useMemo(() => {
+    if (settlingOrder) {
+      return {
+        discount: Number(settlingOrder.discount) || 0,
+        tax: Number(settlingOrder.tax) || 0,
+        total: checkoutTotal,
+        discountOverride: undefined,
+        totalsObj: null,
+      };
+    }
+    const pct = Math.min(100, Math.max(0, Number(staffTabDiscountPct) || 0));
+    if (pct <= 0) {
+      return {
+        discount: totals.discount,
+        tax: totals.tax,
+        total: totals.total,
+        discountOverride: undefined,
+        totalsObj: null,
+      };
+    }
+    const pctDiscount = Math.round((totals.subtotal * pct) / 100);
+    const nextTotals = computeTotals(liveCart, { discountAmount: pctDiscount, taxEnabled });
+    return {
+      discount: nextTotals.discount,
+      tax: nextTotals.tax,
+      total: nextTotals.total,
+      discountOverride: nextTotals.discount,
+      totalsObj: nextTotals,
+    };
+  }, [settlingOrder, checkoutTotal, staffTabDiscountPct, totals, liveCart, taxEnabled]);
+
   useEffect(() => {
     const dlg = modifierDialogRef.current;
     if (!dlg) return;
@@ -1053,6 +1134,9 @@ export function KasirPage() {
     setSplitMethod1('cash');
     setSplitMethod2('qris');
     setSplitAmount1(String(Math.floor(amountToPay / 2 / 1000) * 1000 || Math.floor(amountToPay / 2)));
+    setStaffTabName(targetOrder?.customerName || customerName.trim() || '');
+    setStaffTabDiscountPct(0);
+    setStaffTabNote('');
     setCheckoutOpen(true);
   };
 
@@ -1090,10 +1174,18 @@ export function KasirPage() {
   };
 
   const finalizeOrder = useCallback(
-    async (paymentInfo) => {
+    async (paymentInfo, options = {}) => {
       setSubmittingOrder(true);
       setCheckoutError('');
       const idempotencyKey = makeIdempotencyKey('pos');
+      const isStaffTab = paymentInfo?.method === 'staff_tab';
+      const effectiveTotals = options.totalsOverride || totals;
+      const effectiveDiscount =
+        options.discountOverride !== undefined ? options.discountOverride : effectiveTotals.discount;
+      const effectiveCustomer = isStaffTab
+        ? paymentInfo.employeeName || resolvedCustomerName
+        : resolvedCustomerName;
+      const normalizedPayment = { ...paymentInfo, paid: !isStaffTab };
 
       const saveOfflineFallback = () => {
         const entry = createOfflineQueueEntry({
@@ -1101,11 +1193,11 @@ export function KasirPage() {
           outletSlug: effectiveOutlet,
           orderType,
           tableNumber: resolvedTableNumber,
-          customerName: resolvedCustomerName,
+          customerName: effectiveCustomer,
           liveCart,
-          totals,
+          totals: effectiveTotals,
           taxEnabled,
-          paymentInfo,
+          paymentInfo: normalizedPayment,
         });
         const nextQueue = enqueueOfflineOrder(entry);
         setOfflineQueue(nextQueue);
@@ -1126,22 +1218,22 @@ export function KasirPage() {
           return;
         }
         const res = settlingOrder
-          ? await posApi.settleOrder(settlingOrder.id, { ...paymentInfo, paid: true })
+          ? await posApi.settleOrder(settlingOrder.id, normalizedPayment)
           : await posApi.createOrder({
               idempotencyKey,
               outletSlug: effectiveOutlet,
               orderType,
               tableNumber: resolvedTableNumber,
-              customerName: resolvedCustomerName,
+              customerName: effectiveCustomer,
               items: liveCart.map(({ id, qty, note, modifiers }) => ({
                 id,
                 qty,
                 note,
                 modifiers,
               })),
-              discount: totals.discount,
+              discount: effectiveDiscount,
               taxEnabled,
-              payment: { ...paymentInfo, paid: true },
+              payment: normalizedPayment,
             });
         clearEdcTimers();
         setCheckoutOpen(false);
@@ -1149,6 +1241,12 @@ export function KasirPage() {
         if (!settlingOrder) resetCart();
         setReceiptOrder(res.order);
         setOfflineMode(false);
+        if (isStaffTab) {
+          toast.success(
+            'Kasbon Staf Tercatat',
+            `${paymentInfo.employeeName} · ${formatIDR(res.order.total)} (Potong Gaji)`
+          );
+        }
         loadWorkspaceData();
       } catch (err) {
         if (!settlingOrder && isNetworkError(err)) {
@@ -1392,6 +1490,28 @@ export function KasirPage() {
     });
   };
 
+  const handleConfirmStaffTab = (e) => {
+    e.preventDefault();
+    const cleanName = staffTabName.trim();
+    if (cleanName.length < 2) {
+      setCheckoutError('Masukkan atau pilih nama karyawan / barista (min. 2 huruf).');
+      return;
+    }
+    finalizeOrder(
+      {
+        method: 'staff_tab',
+        employeeName: cleanName,
+        staffDiscountPct: settlingOrder ? 0 : staffTabDiscountPct,
+        tabNote: staffTabNote.trim(),
+        paid: false,
+      },
+      {
+        discountOverride: staffTabPreview.discountOverride,
+        totalsOverride: staffTabPreview.totalsObj,
+      }
+    );
+  };
+
   const handleConfirmSplit = (e) => {
     e.preventDefault();
     if (splitVal1 <= 0 || splitVal2 <= 0) return;
@@ -1574,7 +1694,7 @@ export function KasirPage() {
         }
       } else if (o.payment?.method === 'qris') qrisTotal += o.total;
       else if (o.payment?.method === 'edc_bca') edcTotal += o.total;
-      else cashTotal += o.total;
+      else if (o.payment?.method === 'cash') cashTotal += o.total;
     }
     return { revenue, count: paidCount, qrisTotal, edcTotal, cashTotal };
   }, [mergedOrders]);
@@ -3046,6 +3166,7 @@ export function KasirPage() {
                 { id: 'edc_bca', label: 'EDC BCA' },
                 { id: 'cash', label: 'Tunai' },
                 { id: 'split', label: 'Split Bill' },
+                { id: 'staff_tab', label: 'Kasbon Staf' },
                 { id: 'voided', label: 'Void / Refund' },
               ].map((f) => (
                 <button
@@ -3180,7 +3301,7 @@ export function KasirPage() {
                 {settlingOrder ? `Lunasi Open Bill ${pendingOrderNumber}` : `Order ${pendingOrderNumber}`}
               </p>
               <h1 id="pos-checkout-title" className="cw-pos-dialog__title">
-                Pembayaran · {formatIDR(checkoutTotal)}
+                Pembayaran · {formatIDR(payTab === 'staff_tab' ? staffTabPreview.total : checkoutTotal)}
               </h1>
             </div>
             <button
@@ -3200,7 +3321,7 @@ export function KasirPage() {
             </p>
           )}
 
-          <div className="cw-pos-pay-tabs cw-pos-pay-tabs--4" role="group" aria-label="Pilih metode pembayaran">
+          <div className="cw-pos-pay-tabs cw-pos-pay-tabs--5" role="group" aria-label="Pilih metode pembayaran">
             <button
               type="button"
               className="cw-pos-pay-tab"
@@ -3240,6 +3361,16 @@ export function KasirPage() {
             >
               <IconReceipt size={18} />
               <span>Split Bill</span>
+            </button>
+            <button
+              type="button"
+              className="cw-pos-pay-tab"
+              aria-pressed={payTab === 'staff_tab'}
+              disabled={edcBusy}
+              onClick={() => setPayTab('staff_tab')}
+            >
+              <IconUsersOutline size={18} />
+              <span>Kasbon Staf</span>
             </button>
           </div>
 
@@ -3806,6 +3937,115 @@ export function KasirPage() {
                 </form>
               )}
             </div>
+          )}
+
+          {payTab === 'staff_tab' && (
+            <form className="cw-pos-pay-panel cw-pos-staff-panel" onSubmit={handleConfirmStaffTab}>
+              <div className="cw-pos-staff-notice">
+                <strong>Kasbon Karyawan (Potong Gaji)</strong>
+                <p>
+                  Stok bahan baku tetap terpotong otomatis. Nominal <strong>tidak masuk kas laci shift</strong> dan tercatat sebagai piutang karyawan di Admin Studio Owner.
+                </p>
+              </div>
+
+              {staffNames.length > 0 && (
+                <div className="cw-field">
+                  <span className="cw-field__label">Pilih Cepat Nama Staf / Barista</span>
+                  <div className="cw-pos-staff-chips" role="group" aria-label="Pilih cepat karyawan">
+                    {staffNames.map((name) => (
+                      <button
+                        key={name}
+                        type="button"
+                        className={`cw-pos-staff-chip${staffTabName.trim().toLowerCase() === name.toLowerCase() ? ' is-active' : ''}`}
+                        onClick={() => {
+                          setStaffTabName(name);
+                          setCheckoutError('');
+                        }}
+                      >
+                        {name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <label className="cw-field">
+                <span className="cw-field__label">Nama Karyawan / Barista *</span>
+                <input
+                  type="text"
+                  className="cw-input"
+                  placeholder="mis. Raka · Barista Blok M"
+                  value={staffTabName}
+                  onChange={(e) => {
+                    setStaffTabName(e.target.value);
+                    if (checkoutError) setCheckoutError('');
+                  }}
+                  maxLength={50}
+                  required
+                />
+              </label>
+
+              {!settlingOrder && (
+                <div className="cw-field">
+                  <span className="cw-field__label">Harga / Diskon Staf (Opsional)</span>
+                  <div className="cw-pos-split-people" role="group" aria-label="Diskon staf">
+                    {[
+                      { pct: 0, label: 'Normal' },
+                      { pct: 20, label: '-20%' },
+                      { pct: 30, label: '-30%' },
+                      { pct: 50, label: '-50%' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.pct}
+                        type="button"
+                        className={`cw-pos-split-people__btn${staffTabDiscountPct === opt.pct ? ' is-active' : ''}`}
+                        onClick={() => setStaffTabDiscountPct(opt.pct)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <label className="cw-field">
+                <span className="cw-field__label">Catatan (Opsional)</span>
+                <input
+                  type="text"
+                  className="cw-input"
+                  placeholder="mis. Shift sore · bayar gajian tanggal 25"
+                  value={staffTabNote}
+                  onChange={(e) => setStaffTabNote(e.target.value)}
+                  maxLength={120}
+                />
+              </label>
+
+              <div className="cw-pos-split-summary cw-pos-tabular">
+                {staffTabPreview.discount > 0 && (
+                  <div>
+                    <span>Diskon{staffTabDiscountPct > 0 ? ` Staf (${staffTabDiscountPct}%)` : ''}</span>
+                    <span>-{formatIDR(staffTabPreview.discount)}</span>
+                  </div>
+                )}
+                <div>
+                  <span>Total Dicatat ke Kasbon</span>
+                  <strong>{formatIDR(staffTabPreview.total)}</strong>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                className="cw-pos-btn-primary cw-pos-btn-staff"
+                disabled={submittingOrder || staffTabName.trim().length < 2}
+              >
+                <IconCheck size={17} />
+                <span>
+                  {submittingOrder
+                    ? 'Menyimpan Kasbon...'
+                    : `Catat Kasbon Staf · ${formatIDR(staffTabPreview.total)}`}
+                </span>
+              </button>
+            </form>
           )}
         </div>
       </dialog>

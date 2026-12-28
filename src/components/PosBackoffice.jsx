@@ -3567,3 +3567,467 @@ export function PosApprovalsView({ isOwner = false, onResolved }) {
     </section>
   );
 }
+
+/* ============================================================================
+   KASBON KARYAWAN / STAFF TAB (Rekap Piutang Barista & Pelunasan Potong Gaji)
+   ============================================================================ */
+
+const SETTLEMENT_METHODS = [
+  { id: 'payroll_deduction', label: 'Potong Gaji', desc: 'Dipotong dari slip gaji bulanan' },
+  { id: 'cash', label: 'Bayar Tunai', desc: 'Karyawan melunasi tunai ke Owner' },
+  { id: 'transfer', label: 'Transfer Bank', desc: 'Transfer langsung ke rekening usaha' },
+];
+
+export function PosStaffTabsView({ isOwner = false, onChanged }) {
+  const { toast } = useUiFeedback();
+  const [outletFilter, setOutletFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState('unpaid');
+  const [data, setData] = useState({
+    summary: { unpaidTotal: 0, unpaidCount: 0, paidTotal: 0, paidCount: 0, employeeCount: 0 },
+    employees: [],
+    orders: [],
+  });
+  const [loading, setLoading] = useState(true);
+  const [expandedKey, setExpandedKey] = useState('');
+  const [settleTarget, setSettleTarget] = useState(null); // { title, subtitle, amount, orderIds?, employeeName?, outletSlug? }
+  const [settleMethod, setSettleMethod] = useState('payroll_deduction');
+  const [settleNote, setSettleNote] = useState('');
+  const [settling, setSettling] = useState(false);
+  const settleDialogRef = useRef(null);
+
+  const loadTabs = useCallback(async () => {
+    try {
+      const res = await posApi.getStaffTabs(outletFilter, statusFilter);
+      setData({
+        summary: res.summary || { unpaidTotal: 0, unpaidCount: 0, paidTotal: 0, paidCount: 0, employeeCount: 0 },
+        employees: Array.isArray(res.employees) ? res.employees : [],
+        orders: Array.isArray(res.orders) ? res.orders : [],
+      });
+    } catch (err) {
+      toast.error('Gagal memuat Kasbon Karyawan', err.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [outletFilter, statusFilter, toast]);
+
+  useEffect(() => {
+    setLoading(true);
+    loadTabs();
+  }, [loadTabs]);
+
+  useEffect(() => posApi.subscribeEvents(() => loadTabs()), [loadTabs]);
+
+  useEffect(() => {
+    const dlg = settleDialogRef.current;
+    if (!dlg) return;
+    if (settleTarget && !dlg.open) dlg.showModal();
+    else if (!settleTarget && dlg.open) dlg.close();
+  }, [settleTarget]);
+
+  const openSettleModal = (target) => {
+    setSettleTarget(target);
+    setSettleMethod('payroll_deduction');
+    const monthLabel = new Intl.DateTimeFormat('id-ID', { month: 'short', year: 'numeric' }).format(new Date());
+    setSettleNote(`Potong gaji ${monthLabel}`);
+  };
+
+  const handleConfirmSettle = async (e) => {
+    e.preventDefault();
+    if (!settleTarget || settling) return;
+    setSettling(true);
+    try {
+      const res = await posApi.settleStaffTabs({
+        orderIds: settleTarget.orderIds,
+        employeeName: settleTarget.employeeName,
+        outletSlug: settleTarget.outletSlug,
+        settlementMethod: settleMethod,
+        note: settleNote.trim(),
+      });
+      toast.success(
+        `Kasbon ${settleTarget.title} Dilunasi`,
+        `${res.settledCount} transaksi · ${formatIDR(res.settledTotal)} (${SETTLEMENT_METHODS.find((m) => m.id === settleMethod)?.label || 'Lunas'})`
+      );
+      setSettleTarget(null);
+      await loadTabs();
+      onChanged?.();
+    } catch (err) {
+      toast.error('Gagal melunasi kasbon', err.message);
+    } finally {
+      setSettling(false);
+    }
+  };
+
+  const handleExportPayrollCsv = () => {
+    const rows = data.employees;
+    if (rows.length === 0) return;
+    downloadCsv(
+      `semampire-kasbon-karyawan-${outletFilter}-${statusFilter}.csv`,
+      [
+        'Nama Karyawan',
+        'Cabang',
+        'Transaksi Belum Lunas',
+        'Total Potong Gaji (Rp)',
+        'Transaksi Lunas',
+        'Total Sudah Lunas (Rp)',
+        'Transaksi Terakhir',
+      ],
+      rows.map((emp) => [
+        emp.employeeName,
+        (emp.outlets || []).map((s) => OUTLET_LABELS[s] || s).join(' / '),
+        emp.unpaidCount,
+        emp.unpaidTotal,
+        emp.paidCount,
+        emp.paidTotal,
+        formatApprDate(emp.lastOrderAt),
+      ])
+    );
+    toast.success('CSV Slip Gaji diunduh', `${rows.length} karyawan direkap untuk potongan gaji.`);
+  };
+
+  const { summary, employees } = data;
+
+  return (
+    <section className="sm-adm-section sm-stab-wrap">
+      <header className="sm-adm-head">
+        <div>
+          <p className="sm-adm-eyebrow">Staff Tab &amp; Potong Gaji</p>
+          <h1>Kasbon Karyawan</h1>
+          <p className="sm-adm-head__desc">
+            Catat minuman/makanan staf di Kasir tanpa mengganggu kas laci shift, sementara stok bahan baku tetap terpotong akurat.{' '}
+            {isOwner
+              ? 'Lunasi kasbon saat gajian per transaksi atau sekaligus per karyawan.'
+              : 'Mode pantau Kepala Cafe — hanya Owner yang berhak melunasi / memotong gaji kasbon.'}
+          </p>
+        </div>
+        <div className="sm-adm-head__actions">
+          <button
+            type="button"
+            className="sm-adm-btn-ghost"
+            disabled={employees.length === 0}
+            onClick={handleExportPayrollCsv}
+          >
+            <IconDownload size={14} /> Export CSV Slip Gaji
+          </button>
+        </div>
+      </header>
+
+      <div className="sm-stab-kpis">
+        <div className="sm-stab-kpi sm-stab-kpi--unpaid">
+          <span>Piutang Belum Lunas</span>
+          <strong className="cw-pos-tabular">{formatIDR(summary.unpaidTotal)}</strong>
+          <small>{summary.unpaidCount} transaksi siap potong gaji</small>
+        </div>
+        <div className="sm-stab-kpi">
+          <span>Karyawan Berkasbon Aktif</span>
+          <strong className="cw-pos-tabular">{summary.employeeCount} Orang</strong>
+          <small>Terekap otomatis per nama staf</small>
+        </div>
+        <div className="sm-stab-kpi sm-stab-kpi--paid">
+          <span>Sudah Lunas / Potong Gaji</span>
+          <strong className="cw-pos-tabular">{formatIDR(summary.paidTotal)}</strong>
+          <small>{summary.paidCount} transaksi selesai</small>
+        </div>
+      </div>
+
+      <div className="sm-adm-toolbar">
+        <div className="sm-adm-filter-bar" role="group" aria-label="Filter cabang kasbon">
+          {[
+            { id: 'all', label: 'Semua Cabang' },
+            ...OUTLETS.map((o) => ({ id: o.slug, label: o.short })),
+          ].map((o) => (
+            <button
+              key={o.id}
+              type="button"
+              className={`sm-adm-chip${outletFilter === o.id ? ' sm-adm-chip--active' : ''}`}
+              onClick={() => setOutletFilter(o.id)}
+            >
+              {o.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="sm-adm-filter-bar" role="group" aria-label="Filter status kasbon">
+          {[
+            { id: 'unpaid', label: 'Belum Lunas' },
+            { id: 'paid', label: 'Sudah Lunas' },
+            { id: 'all', label: 'Semua' },
+          ].map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              className={`sm-adm-chip${statusFilter === s.id ? ' sm-adm-chip--active' : ''}`}
+              onClick={() => setStatusFilter(s.id)}
+            >
+              {s.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {loading ? (
+        <div className="sm-adm-empty">Memuat rekap kasbon karyawan...</div>
+      ) : employees.length === 0 ? (
+        <div className="sm-adm-empty">
+          <div className="sm-adm-empty__icon">
+            <IconReceipt size={20} />
+          </div>
+          <p>
+            {statusFilter === 'unpaid'
+              ? 'Tidak ada kasbon karyawan yang belum lunas.'
+              : 'Belum ada data kasbon karyawan pada filter ini.'}
+          </p>
+          <span>
+            Untuk mencatat kopi staf, buka layar <strong>/kasir</strong> → pilih menu → <strong>Bayar</strong> → tab{' '}
+            <strong>Kasbon Staf</strong>.
+          </span>
+        </div>
+      ) : (
+        <div className="sm-stab-list">
+          {employees.map((emp) => {
+            const isOpen = expandedKey === emp.key;
+            const initial = (emp.employeeName || 'S').slice(0, 1).toUpperCase();
+            return (
+              <article key={emp.key} className={`sm-stab-card${emp.unpaidCount > 0 ? ' is-unpaid' : ''}`}>
+                <div className="sm-stab-card__top">
+                  <div className="sm-stab-card__id">
+                    <span className="sm-stab-avatar" aria-hidden="true">
+                      {initial}
+                    </span>
+                    <div>
+                      <div className="sm-stab-card__name-row">
+                        <h2>{emp.employeeName}</h2>
+                        {(emp.outlets || []).map((slug) => (
+                          <span key={slug} className="sm-appr-outlet">
+                            {OUTLET_LABELS[slug] || slug}
+                          </span>
+                        ))}
+                      </div>
+                      <p className="sm-stab-card__meta">
+                        {emp.unpaidCount > 0
+                          ? `${emp.unpaidCount} transaksi belum lunas`
+                          : 'Semua kasbon sudah lunas'}
+                        {emp.paidCount > 0 ? ` · ${emp.paidCount} lunas (${formatIDR(emp.paidTotal)})` : ''}
+                        {' · Terakhir '}
+                        {formatApprDate(emp.lastOrderAt)}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="sm-stab-card__right">
+                    <div className="sm-stab-card__amount">
+                      <span>{emp.unpaidCount > 0 ? 'Potong Gaji' : 'Total Lunas'}</span>
+                      <strong className="cw-pos-tabular">
+                        {formatIDR(emp.unpaidCount > 0 ? emp.unpaidTotal : emp.paidTotal)}
+                      </strong>
+                    </div>
+
+                    <div className="sm-stab-card__btns">
+                      <button
+                        type="button"
+                        className="sm-inv-ghost-btn"
+                        aria-expanded={isOpen}
+                        onClick={() => setExpandedKey(isOpen ? '' : emp.key)}
+                      >
+                        {isOpen ? 'Tutup Rincian' : `Rincian (${emp.orders.length})`}
+                      </button>
+
+                      {isOwner && emp.unpaidCount > 0 && (
+                        <button
+                          type="button"
+                          className="sm-stab-settle-btn"
+                          onClick={() =>
+                            openSettleModal({
+                              title: emp.employeeName,
+                              subtitle: `Melunasi ${emp.unpaidCount} transaksi kasbon belum lunas`,
+                              amount: emp.unpaidTotal,
+                              orderIds: emp.unpaidOrderIds,
+                            })
+                          }
+                        >
+                          <IconCheck size={14} /> Lunasi / Potong Gaji
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {isOpen && (
+                  <div className="sm-stab-orders">
+                    <table className="cw-pos-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Order &amp; Waktu</th>
+                          <th scope="col">Menu &amp; Catatan</th>
+                          <th scope="col">Status</th>
+                          <th scope="col">Total</th>
+                          {isOwner && <th scope="col">Aksi</th>}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {emp.orders.map((ord) => {
+                          const isPaid = ord.payment?.paid === true;
+                          return (
+                            <tr key={ord.id}>
+                              <td>
+                                <strong>{ord.orderNumber}</strong>
+                                <div className="cw-pos-muted">
+                                  {OUTLET_LABELS[ord.outletSlug] || ord.outletSlug} · {formatApprDate(ord.createdAt)}
+                                </div>
+                              </td>
+                              <td>
+                                <div>
+                                  {(ord.items || []).map((it) => `${it.qty}× ${it.name}`).join(', ')}
+                                </div>
+                                {(ord.payment?.staffDiscountPct > 0 || ord.payment?.tabNote) && (
+                                  <small className="cw-pos-muted">
+                                    {ord.payment?.staffDiscountPct > 0
+                                      ? `Diskon staf ${ord.payment.staffDiscountPct}%`
+                                      : ''}
+                                    {ord.payment?.staffDiscountPct > 0 && ord.payment?.tabNote ? ' · ' : ''}
+                                    {ord.payment?.tabNote || ''}
+                                  </small>
+                                )}
+                                {isPaid && ord.payment?.settlementNote && (
+                                  <small className="cw-pos-muted" style={{ display: 'block' }}>
+                                    Pelunasan: {ord.payment.settlementNote}
+                                    {ord.payment.settledByName ? ` (${ord.payment.settledByName})` : ''}
+                                  </small>
+                                )}
+                              </td>
+                              <td>
+                                <span
+                                  className={`cw-pos-badge ${
+                                    isPaid ? 'cw-pos-badge--staff-paid' : 'cw-pos-badge--staff'
+                                  }`}
+                                >
+                                  {isPaid ? ord.payment?.label || 'Lunas' : 'Belum Lunas'}
+                                </span>
+                              </td>
+                              <td className="cw-pos-tabular">
+                                <strong>{formatIDR(ord.total)}</strong>
+                              </td>
+                              {isOwner && (
+                                <td>
+                                  {!isPaid ? (
+                                    <button
+                                      type="button"
+                                      className="sm-adm-pill-btn sm-adm-pill-btn--accent"
+                                      onClick={() =>
+                                        openSettleModal({
+                                          title: `${emp.employeeName} · ${ord.orderNumber}`,
+                                          subtitle: (ord.items || []).map((it) => `${it.qty}× ${it.name}`).join(', '),
+                                          amount: ord.total,
+                                          orderIds: [ord.id],
+                                        })
+                                      }
+                                    >
+                                      Lunasi
+                                    </button>
+                                  ) : (
+                                    <span className="cw-pos-muted">Selesai</span>
+                                  )}
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Owner Settlement Sheet */}
+      <dialog
+        ref={settleDialogRef}
+        className="sm-inv-sheet"
+        aria-labelledby="sm-stab-settle-title"
+        {...{ closedby: 'any' }}
+        onClose={() => !settling && setSettleTarget(null)}
+      >
+        {settleTarget && (
+          <form className="sm-inv-sheet__box" onSubmit={handleConfirmSettle}>
+            <div className="sm-inv-sheet__head">
+              <div>
+                <h2 id="sm-stab-settle-title">Pelunasan Kasbon · {settleTarget.title}</h2>
+                <p>{settleTarget.subtitle}</p>
+              </div>
+              <button
+                type="button"
+                className="sm-inv-sheet__close"
+                aria-label="Tutup dialog pelunasan"
+                disabled={settling}
+                onClick={() => setSettleTarget(null)}
+              >
+                <IconClose size={16} />
+              </button>
+            </div>
+
+            <div className="sm-inv-sheet__body">
+              <div className="sm-inv-adj-preview">
+                <div>
+                  <span>Total Pelunasan</span>
+                  <strong className="cw-pos-tabular" style={{ fontSize: '1.25rem' }}>
+                    {formatIDR(settleTarget.amount)}
+                  </strong>
+                </div>
+                <span className="cw-pos-badge cw-pos-badge--staff">
+                  {settleTarget.orderIds?.length || 1} transaksi
+                </span>
+              </div>
+
+              <div className="sm-inv-field">
+                <span>Metode Pelunasan</span>
+                <div className="sm-inv-adj-seg" role="group" aria-label="Pilih metode pelunasan kasbon">
+                  {SETTLEMENT_METHODS.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className={settleMethod === m.id ? 'is-active' : undefined}
+                      onClick={() => setSettleMethod(m.id)}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+                <small className="sm-inv-muted">
+                  {SETTLEMENT_METHODS.find((m) => m.id === settleMethod)?.desc}
+                </small>
+              </div>
+
+              <label className="sm-inv-field">
+                <span>Catatan Slip Gaji / Pelunasan</span>
+                <input
+                  type="text"
+                  value={settleNote}
+                  onChange={(e) => setSettleNote(e.target.value)}
+                  placeholder="mis. Potong gaji Des 2026"
+                  maxLength={140}
+                />
+              </label>
+            </div>
+
+            <div className="sm-inv-sheet__foot">
+              <button
+                type="button"
+                className="sm-inv-ghost-btn"
+                disabled={settling}
+                onClick={() => setSettleTarget(null)}
+              >
+                Batal
+              </button>
+              <button type="submit" className="sm-stab-settle-btn" disabled={settling}>
+                <IconCheck size={14} />{' '}
+                {settling ? 'Menyimpan...' : `Konfirmasi Lunas · ${formatIDR(settleTarget.amount)}`}
+              </button>
+            </div>
+          </form>
+        )}
+      </dialog>
+    </section>
+  );
+}

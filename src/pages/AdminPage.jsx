@@ -36,6 +36,7 @@ import {
   PosLoginGate,
   PosProfitView,
   PosShiftView,
+  PosStaffTabsView,
   PosUsersView,
   PosVoidDialog,
   ROLE_LABELS,
@@ -268,6 +269,7 @@ const TAB_META = {
   approvals: { label: 'Persetujuan Owner', group: 'Manajemen Kasir & POS' },
   orders: { label: 'Transaksi & Antrean', group: 'Manajemen Kasir & POS' },
   shifts: { label: 'Shift & Kas Laci', group: 'Manajemen Kasir & POS' },
+  staffTabs: { label: 'Kasbon Karyawan', group: 'Manajemen Kasir & POS' },
   profit: { label: 'Grafik BI & Laba Rugi', group: 'Manajemen Kasir & POS' },
   menu: { label: 'Menu, Resep & Foto', group: 'Manajemen Kasir & POS' },
   inventory: { label: 'Stok Bahan & Porsi', group: 'Manajemen Kasir & POS' },
@@ -330,6 +332,7 @@ export function AdminPage() {
   const [voidTargetOrder, setVoidTargetOrder] = useState(null);
   const [pendingVoidOrderIds, setPendingVoidOrderIds] = useState([]);
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
+  const [unpaidStaffTabCount, setUnpaidStaffTabCount] = useState(0);
   const [openShiftsCount, setOpenShiftsCount] = useState(0);
   const [qrBaseOrigin, setQrBaseOrigin] = useState(() =>
     typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5173'
@@ -423,6 +426,7 @@ export function AdminPage() {
         Array.isArray(ordersRes.pendingVoidOrderIds) ? ordersRes.pendingVoidOrderIds : []
       );
       setPendingApprovalsCount(Number(data.stats?.pendingApprovals) || 0);
+      setUnpaidStaffTabCount(Number(data.stats?.unpaidStaffTabCount) || 0);
       setTables(Array.isArray(tablesRes.tables) ? tablesRes.tables : []);
       setOpenShiftsCount(
         (shiftsRes.shifts || []).filter((s) => s.status === 'open').length
@@ -1066,7 +1070,7 @@ export function AdminPage() {
         }
       } else if (o.payment?.method === 'qris') qrisTotal += Number(o.total) || 0;
       else if (o.payment?.method === 'edc_bca') edcTotal += Number(o.total) || 0;
-      else cashTotal += Number(o.total) || 0;
+      else if (o.payment?.method === 'cash') cashTotal += Number(o.total) || 0;
     }
     return {
       count: paid.length,
@@ -1342,6 +1346,21 @@ export function AdminPage() {
                 <span className="sm-adm-nav__label">Shift &amp; Kas Laci</span>
               </span>
               {openShiftsCount > 0 && <span className="sm-adm-badge">{openShiftsCount}</span>}
+            </button>
+
+            <button
+              type="button"
+              aria-current={activeTab === 'staffTabs' ? 'page' : undefined}
+              className={`sm-adm-nav__btn${activeTab === 'staffTabs' ? ' sm-adm-nav__btn--active' : ''}`}
+              onClick={() => setActiveTab('staffTabs')}
+            >
+              <span className="sm-adm-nav__left">
+                <span className="sm-adm-nav__icon">
+                  <IconUsersOutline size={17} />
+                </span>
+                <span className="sm-adm-nav__label">Kasbon Karyawan</span>
+              </span>
+              {unpaidStaffTabCount > 0 && <span className="sm-adm-badge">{unpaidStaffTabCount}</span>}
             </button>
 
             {isOwner && (
@@ -2202,6 +2221,7 @@ export function AdminPage() {
                         { id: 'edc_bca', label: 'EDC BCA' },
                         { id: 'cash', label: 'Tunai' },
                         { id: 'split', label: 'Split' },
+                        { id: 'staff_tab', label: 'Kasbon Staf' },
                         { id: 'voided', label: 'Void / Refund' },
                       ].map((f) => (
                         <button
@@ -2267,11 +2287,23 @@ export function AdminPage() {
                                 </td>
                                 <td>
                                   <span
-                                    className={`sm-adm-pay-tag ${isVoided ? 'cw-pos-badge--void' : isPaid ? 'sm-adm-pay-tag--paid' : 'sm-adm-pay-tag--unpaid'}`}
+                                    className={`sm-adm-pay-tag ${
+                                      isVoided
+                                        ? 'cw-pos-badge--void'
+                                        : order.payment?.method === 'staff_tab'
+                                          ? isPaid
+                                            ? 'cw-pos-badge--staff-paid'
+                                            : 'cw-pos-badge--staff'
+                                          : isPaid
+                                            ? 'sm-adm-pay-tag--paid'
+                                            : 'sm-adm-pay-tag--unpaid'
+                                    }`}
                                   >
                                     {isVoided
                                       ? statusMeta.label
-                                      : `${order.payment?.label || order.payment?.method} · ${isPaid ? 'Lunas' : 'Belum Lunas'}`}
+                                      : order.payment?.method === 'staff_tab'
+                                        ? order.payment?.label || (isPaid ? 'Kasbon · Lunas' : 'Kasbon Staf')
+                                        : `${order.payment?.label || order.payment?.method} · ${isPaid ? 'Lunas' : 'Belum Lunas'}`}
                                   </span>
                                   {(order.payment?.approvalCode || order.payment?.refId) && (
                                     <div className="cw-pos-muted">
@@ -2287,7 +2319,16 @@ export function AdminPage() {
                                     <span className={`sm-adm-status sm-adm-status--${order.status === 'completed' ? 'done' : order.status === 'new' || isVoided ? 'new' : 'in_progress'}`}>
                                       {statusMeta.label}
                                     </span>
-                                    {!isPaid && !isVoided && (
+                                    {!isPaid && !isVoided && order.payment?.method === 'staff_tab' && (
+                                      <button
+                                        type="button"
+                                        className="sm-adm-pill-btn"
+                                        onClick={() => setActiveTab('staffTabs')}
+                                      >
+                                        Buka Kasbon
+                                      </button>
+                                    )}
+                                    {!isPaid && !isVoided && order.payment?.method !== 'staff_tab' && (
                                       <button
                                         type="button"
                                         className="sm-adm-pill-btn sm-adm-pill-btn--accent"
@@ -2364,6 +2405,11 @@ export function AdminPage() {
               {/* TAB POS 1B: SHIFT KASIR & CASH DRAWER */}
               {activeTab === 'shifts' && (
                 <PosShiftView embedded onShiftChanged={loadAdminData} />
+              )}
+
+              {/* TAB POS 1C: KASBON KARYAWAN / STAFF TAB */}
+              {activeTab === 'staffTabs' && (
+                <PosStaffTabsView isOwner={isOwner} onChanged={loadAdminData} />
               )}
 
               {/* TAB POS 2: LABA KOTOR, LABA BERSIH & BIAYA OPERASIONAL (OWNER) */}

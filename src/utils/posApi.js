@@ -208,6 +208,12 @@ export const posApi = {
   rejectRequest: (id, note = '') =>
     request(`/api/approvals/${id}/reject`, { method: 'POST', body: { note } }),
 
+  // Kasbon Karyawan / Staff Tab (Potong Gaji)
+  getStaffTabs: (outlet = 'all', status = 'all') =>
+    request(`/api/staff-tabs?outlet=${encodeURIComponent(outlet)}&status=${encodeURIComponent(status)}`),
+  settleStaffTabs: (payload) =>
+    request('/api/staff-tabs/settle', { method: 'POST', body: payload }),
+
   subscribeEvents(onEvent) {
     if (typeof window === 'undefined') return () => {};
     let pollTimer = null;
