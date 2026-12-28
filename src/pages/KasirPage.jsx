@@ -2243,7 +2243,7 @@ export function KasirPage() {
                 </h1>
                 <div className="cw-pos-cart__head-actions">
                   {liveCart.length > 0 && (
-                    <button type="button" className="cw-pos-text-btn" onClick={resetCart}>
+                    <button type="button" className="cw-pos-text-btn cw-pos-text-btn--clear" onClick={resetCart}>
                       Kosongkan
                     </button>
                   )}
@@ -2283,7 +2283,8 @@ export function KasirPage() {
                 <div className={`cw-pos-id-box${identityError ? ' cw-pos-id-box--error' : ''}`}>
                   <div className="cw-pos-id-box__head">
                     <span className="cw-pos-id-box__label">
-                      Identitas Pesanan <em>Wajib</em>
+                      {orderIdMode === 'table' ? 'Nomor Meja' : 'Pelanggan'}{' '}
+                      <span className="cw-pos-req" aria-hidden="true">*</span>
                     </span>
                     <div className="cw-pos-id-switch" role="group" aria-label="Pilih jenis identitas pesanan">
                       <button
@@ -2304,7 +2305,7 @@ export function KasirPage() {
                           setIdentityError('');
                         }}
                       >
-                        No. Meja
+                        Meja
                       </button>
                     </div>
                   </div>
@@ -2320,7 +2321,7 @@ export function KasirPage() {
                         type="text"
                         required
                         className="cw-pos-customer-input"
-                        placeholder="Masukkan nama pelanggan..."
+                        placeholder="Nama pelanggan"
                         value={customerName}
                         onChange={(e) => {
                           setCustomerName(e.target.value);
@@ -2497,7 +2498,7 @@ export function KasirPage() {
                     if (showDiscount) setDiscountInput('');
                   }}
                 >
-                  {showDiscount ? 'Hapus Diskon' : '+ Diskon (Rp)'}
+                  {showDiscount ? 'Hapus Diskon' : '+ Diskon'}
                 </button>
               </div>
 
@@ -2534,28 +2535,30 @@ export function KasirPage() {
                   </div>
                 )}
                 <div className="cw-pos-summary__total">
-                  <dt>Total Tagihan</dt>
+                  <dt>Total</dt>
                   <dd>{formatIDR(totals.total)}</dd>
                 </div>
               </dl>
 
-              <div className="cw-pos-cart-cta-row cw-pos-cart-cta-row--3">
-                <button
-                  type="button"
-                  className="cw-pos-hold-btn"
-                  disabled={liveCart.length === 0 || savingOpenBill}
-                  onClick={handleSaveOpenBill}
-                >
-                  {savingOpenBill ? 'Menyimpan...' : 'Open Bill'}
-                </button>
-                <button
-                  type="button"
-                  className="cw-pos-hold-btn cw-pos-split-trigger"
-                  disabled={liveCart.length === 0}
-                  onClick={() => openCheckout(null, 'split')}
-                >
-                  Split Bill
-                </button>
+              <div className="cw-pos-cart-cta-stack">
+                <div className="cw-pos-cart-cta-secondary">
+                  <button
+                    type="button"
+                    className="cw-pos-hold-btn"
+                    disabled={liveCart.length === 0 || savingOpenBill}
+                    onClick={handleSaveOpenBill}
+                  >
+                    {savingOpenBill ? 'Menyimpan...' : 'Open Bill'}
+                  </button>
+                  <button
+                    type="button"
+                    className="cw-pos-hold-btn"
+                    disabled={liveCart.length === 0}
+                    onClick={() => openCheckout(null, 'split')}
+                  >
+                    Split Bill
+                  </button>
+                </div>
                 <button
                   type="button"
                   className="cw-pos-pay-btn"
