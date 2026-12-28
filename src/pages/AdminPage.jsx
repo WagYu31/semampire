@@ -329,6 +329,7 @@ export function AdminPage() {
   const [savingNoteId, setSavingNoteId] = useState(null);
   const [orderFilter, setOrderFilter] = useState('all');
   const [orderOutletFilter, setOrderOutletFilter] = useState('all');
+  const [orderQuery, setOrderQuery] = useState('');
   const [voidTargetOrder, setVoidTargetOrder] = useState(null);
   const [pendingVoidOrderIds, setPendingVoidOrderIds] = useState([]);
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
@@ -1082,17 +1083,24 @@ export function AdminPage() {
   }, [outletScopedOrders]);
 
   const filteredOrders = useMemo(() => {
-    if (orderFilter === 'all') return outletScopedOrders;
-    if (orderFilter === 'active') {
-      return outletScopedOrders.filter(
-        (o) => !['completed', 'voided', 'refunded'].includes(o.status)
-      );
-    }
-    if (orderFilter === 'voided') {
-      return outletScopedOrders.filter((o) => o.status === 'voided' || o.status === 'refunded');
-    }
-    return outletScopedOrders.filter((o) => o.payment?.method === orderFilter);
-  }, [outletScopedOrders, orderFilter]);
+    const q = orderQuery.trim().toLowerCase();
+    return outletScopedOrders.filter((o) => {
+      if (orderFilter === 'active' && ['completed', 'voided', 'refunded'].includes(o.status)) {
+        return false;
+      } else if (orderFilter === 'voided' && o.status !== 'voided' && o.status !== 'refunded') {
+        return false;
+      } else if (
+        !['all', 'active', 'voided'].includes(orderFilter) &&
+        o.payment?.method !== orderFilter
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      const itemsText = (o.items || []).map((it) => it.name).join(' ');
+      const hay = `${o.orderNumber || ''} ${o.customerName || ''} ${o.tableNumber || ''} ${itemsText} ${o.payment?.label || ''} ${o.payment?.refId || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [outletScopedOrders, orderFilter, orderQuery]);
 
   const handleExportOrdersCsv = () => {
     downloadCsv(
@@ -2128,13 +2136,13 @@ export function AdminPage() {
 
               {/* TAB POS 1: TRANSAKSI & ANTREAN KASIR / MEJA */}
               {activeTab === 'orders' && (
-                <section className="sm-adm-section">
+                <section className="sm-adm-section sm-ord-page">
                   <header className="sm-adm-head">
                     <div>
-                      <p className="sm-adm-eyebrow">Live Monitor Kasir &amp; QR Meja</p>
-                      <h1>Transaksi &amp; Antrean Pesanan</h1>
+                      <p className="sm-adm-eyebrow">Live Monitor</p>
+                      <h1>Transaksi &amp; Antrean</h1>
                       <p className="sm-adm-head__desc">
-                        Pantau penjualan Blok M &amp; Wisma Subud, Open Bill, Split Bill, Void/Refund, dan ekspor CSV secara real-time.
+                        Pantau transaksi kasir, QR meja, dan antrean pesanan secara real-time.
                       </p>
                     </div>
                     <div className="sm-adm-head__actions">
@@ -2146,91 +2154,126 @@ export function AdminPage() {
                       >
                         <IconDownload size={14} /> Export CSV
                       </button>
-                      <Link to="/kasir" className="sm-adm-btn-primary">
+                      <Link to="/kasir" className="sm-ord-kasir-btn">
                         <IconReceipt size={15} />
-                        <span>Buka Layar Kasir POS</span>
+                        <span>Buka Kasir POS</span>
                       </Link>
                     </div>
                   </header>
 
-                  <div className="sm-adm-kpis">
-                    <div className="sm-adm-kpi sm-adm-kpi--accent">
-                      <div className="sm-adm-kpi__top">
+                  <div className="sm-ord-kpis">
+                    <div className="sm-ord-kpi sm-ord-kpi--hero">
+                      <div className="sm-ord-kpi__top">
                         <span>Total Omzet Lunas</span>
-                        <span className="sm-adm-kpi__icon">
-                          <IconTrendingUp size={16} />
+                        <span className="sm-ord-kpi__icon">
+                          <IconTrendingUp size={15} />
                         </span>
                       </div>
-                      <strong>{formatIDR(orderStats.revenue)}</strong>
-                      <small>{orderStats.count} transaksi tercatat</small>
+                      <strong className="cw-pos-tabular">{formatIDR(orderStats.revenue)}</strong>
+                      <small>{orderStats.count} transaksi lunas</small>
                     </div>
-                    <div className="sm-adm-kpi">
-                      <div className="sm-adm-kpi__top">
-                        <span>QRIS Dinamis</span>
-                        <span className="sm-adm-kpi__icon">
-                          <IconQrCode size={16} />
-                        </span>
+                    <div className="sm-ord-kpi">
+                      <div className="sm-ord-kpi__top">
+                        <span>QRIS</span>
+                        {orderStats.revenue > 0 && orderStats.qrisTotal > 0 ? (
+                          <span className="sm-ord-share cw-pos-tabular">
+                            {Math.round((orderStats.qrisTotal / orderStats.revenue) * 100)}%
+                          </span>
+                        ) : (
+                          <span className="sm-ord-kpi__icon">
+                            <IconQrCode size={15} />
+                          </span>
+                        )}
                       </div>
-                      <strong>{formatIDR(orderStats.qrisTotal)}</strong>
-                      <small>Scan kasir &amp; QR meja</small>
+                      <strong className="cw-pos-tabular">{formatIDR(orderStats.qrisTotal)}</strong>
+                      <small>Kasir &amp; QR Meja</small>
                     </div>
-                    <div className="sm-adm-kpi">
-                      <div className="sm-adm-kpi__top">
+                    <div className="sm-ord-kpi">
+                      <div className="sm-ord-kpi__top">
                         <span>EDC BCA</span>
-                        <span className="sm-adm-kpi__icon">
-                          <IconReceipt size={16} />
-                        </span>
+                        {orderStats.revenue > 0 && orderStats.edcTotal > 0 ? (
+                          <span className="sm-ord-share cw-pos-tabular">
+                            {Math.round((orderStats.edcTotal / orderStats.revenue) * 100)}%
+                          </span>
+                        ) : (
+                          <span className="sm-ord-kpi__icon">
+                            <IconReceipt size={15} />
+                          </span>
+                        )}
                       </div>
-                      <strong>{formatIDR(orderStats.edcTotal)}</strong>
-                      <small>Debit / Kartu Kredit</small>
+                      <strong className="cw-pos-tabular">{formatIDR(orderStats.edcTotal)}</strong>
+                      <small>Debit &amp; Kartu Kredit</small>
                     </div>
-                    <div className="sm-adm-kpi">
-                      <div className="sm-adm-kpi__top">
-                        <span>Tunai &amp; Antrean</span>
-                        <span className="sm-adm-kpi__icon">
-                          <IconCoffee size={16} />
-                        </span>
+                    <div className="sm-ord-kpi">
+                      <div className="sm-ord-kpi__top">
+                        <span>Tunai</span>
+                        {activeOrdersCount > 0 ? (
+                          <span className="sm-ord-live-pill">{activeOrdersCount} aktif</span>
+                        ) : (
+                          <span className="sm-ord-kpi__icon">
+                            <IconCoffee size={15} />
+                          </span>
+                        )}
                       </div>
-                      <strong>{formatIDR(orderStats.cashTotal)}</strong>
-                      <small>{activeOrdersCount} pesanan masih diproses</small>
+                      <strong className="cw-pos-tabular">{formatIDR(orderStats.cashTotal)}</strong>
+                      <small>
+                        {activeOrdersCount > 0
+                          ? `${activeOrdersCount} pesanan diproses`
+                          : 'Semua antrean selesai'}
+                      </small>
                     </div>
                   </div>
 
-                  <div className="sm-adm-toolbar">
-                    <div className="sm-adm-filter-bar">
-                      {[
-                        { id: 'all', label: 'Semua Cabang' },
-                        ...OUTLETS.map((o) => ({ id: o.slug, label: o.short })),
-                      ].map((o) => (
-                        <button
-                          key={o.id}
-                          type="button"
-                          className={`sm-adm-chip${orderOutletFilter === o.id ? ' sm-adm-chip--active' : ''}`}
-                          onClick={() => setOrderOutletFilter(o.id)}
-                        >
-                          {o.label}
-                        </button>
-                      ))}
+                  <div className="sm-ord-controls">
+                    <div className="sm-ord-controls__top">
+                      <div className="sm-appr-seg" role="group" aria-label="Filter cabang transaksi">
+                        {[
+                          { id: 'all', label: 'Semua Cabang' },
+                          ...OUTLETS.map((o) => ({ id: o.slug, label: o.short })),
+                        ].map((o) => (
+                          <button
+                            key={o.id}
+                            type="button"
+                            className={`sm-appr-seg__btn${orderOutletFilter === o.id ? ' is-active' : ''}`}
+                            onClick={() => setOrderOutletFilter(o.id)}
+                          >
+                            {o.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <label className="sm-appr-search">
+                        <IconSearch size={14} />
+                        <input
+                          type="search"
+                          placeholder="Cari order, pelanggan, atau menu..."
+                          value={orderQuery}
+                          onChange={(e) => setOrderQuery(e.target.value)}
+                        />
+                      </label>
                     </div>
 
-                    <div className="sm-adm-filter-bar">
+                    <div className="sm-ord-pills" role="group" aria-label="Filter metode dan status">
                       {[
-                        { id: 'all', label: `Semua (${outletScopedOrders.length})` },
-                        { id: 'active', label: `Antrean / Open Bill (${activeOrdersCount})` },
+                        { id: 'all', label: 'Semua', count: outletScopedOrders.length },
+                        { id: 'active', label: 'Antrean', count: activeOrdersCount },
                         { id: 'qris', label: 'QRIS' },
                         { id: 'edc_bca', label: 'EDC BCA' },
                         { id: 'cash', label: 'Tunai' },
                         { id: 'split', label: 'Split' },
-                        { id: 'staff_tab', label: 'Kasbon Staf' },
-                        { id: 'voided', label: 'Void / Refund' },
+                        { id: 'staff_tab', label: 'Kasbon' },
+                        { id: 'voided', label: 'Void' },
                       ].map((f) => (
                         <button
                           key={f.id}
                           type="button"
-                          className={`sm-adm-chip${orderFilter === f.id ? ' sm-adm-chip--active' : ''}`}
+                          className={`sm-ord-pill${orderFilter === f.id ? ' is-active' : ''}`}
                           onClick={() => setOrderFilter(f.id)}
                         >
-                          {f.label}
+                          <span>{f.label}</span>
+                          {f.count !== undefined && (
+                            <span className="sm-ord-pill__cnt cw-pos-tabular">{f.count}</span>
+                          )}
                         </button>
                       ))}
                     </div>
@@ -2241,20 +2284,19 @@ export function AdminPage() {
                       <div className="sm-adm-empty__icon">
                         <IconReceipt size={20} />
                       </div>
-                      <p>Belum ada transaksi untuk filter ini.</p>
-                      <span>Transaksi dari layar /kasir dan pesanan pelanggan dari QR meja otomatis muncul di sini.</span>
+                      <p>Tidak ada transaksi pada filter ini.</p>
+                      <span>Transaksi dari Kasir POS dan QR Meja otomatis muncul di sini.</span>
                     </div>
                   ) : (
-                    <div className="cw-pos-table-wrap">
-                      <table className="cw-pos-table">
+                    <div className="sm-ord-table-card">
+                      <table className="sm-ord-table">
                         <thead>
                           <tr>
                             <th scope="col">Order</th>
-                            <th scope="col">Waktu</th>
-                            <th scope="col">Item &amp; Pelanggan</th>
+                            <th scope="col">Pelanggan &amp; Item</th>
                             <th scope="col">Pembayaran</th>
-                            <th scope="col">Total</th>
-                            <th scope="col">Status &amp; Aksi</th>
+                            <th scope="col" className="is-right">Total</th>
+                            <th scope="col" className="is-right">Status &amp; Aksi</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -2262,76 +2304,96 @@ export function AdminPage() {
                             const statusMeta = ORDER_STATUS_META[order.status] || { label: order.status };
                             const isPaid = order.payment?.paid !== false;
                             const isVoided = order.status === 'voided' || order.status === 'refunded';
+                            const isStaffTab = order.payment?.method === 'staff_tab';
+                            const payTone = isVoided
+                              ? 'void'
+                              : isStaffTab
+                                ? isPaid
+                                  ? 'paid'
+                                  : 'staff'
+                                : isPaid
+                                  ? 'paid'
+                                  : 'unpaid';
+                            const payLabel = isVoided
+                              ? statusMeta.label
+                              : isStaffTab
+                                ? isPaid
+                                  ? order.payment?.label || 'Kasbon · Lunas'
+                                  : 'Kasbon Karyawan'
+                                : order.payment?.label || order.payment?.method || 'Tunai';
+                            const paySub = isVoided
+                              ? ''
+                              : order.payment?.approvalCode || order.payment?.refId
+                                ? `Ref ${order.payment.approvalCode || order.payment.refId}`
+                                : isPaid
+                                  ? 'Lunas'
+                                  : 'Belum lunas';
+                            const modeTag = order.tableNumber
+                              ? `Meja ${order.tableNumber}`
+                              : order.orderType === 'takeaway'
+                                ? 'Takeaway'
+                                : 'Kasir';
+                            const shortTime = formatDateTime(order.createdAt).replace(/\s*20\d{2},?\s*/, ', ');
+
                             return (
-                              <tr key={order.id} className={isVoided ? 'cw-pos-row-void' : undefined}>
-                                <td>
-                                  <strong>{order.orderNumber}</strong>
-                                  <div className="cw-pos-muted">
-                                    {OUTLET_LABELS[order.outletSlug] || 'Blok M'} ·{' '}
-                                    {order.tableNumber ? `Meja ${order.tableNumber}` : order.orderType === 'takeaway' ? 'Takeaway' : 'Kasir'}
-                                  </div>
-                                </td>
-                                <td className="cw-pos-tabular">{formatDateTime(order.createdAt)}</td>
-                                <td>
-                                  <div className="sm-adm-order-items">
-                                    <strong>{order.customerName || 'Pelanggan'}</strong>
-                                    <small>
-                                      {order.items
-                                        .map((it) => `${it.qty}× ${it.name}${it.note ? ` (${it.note})` : ''}`)
-                                        .join(', ')}
-                                    </small>
-                                    {order.voidReason && (
-                                      <small className="cw-pos-diff-neg">Alasan: {order.voidReason}</small>
-                                    )}
-                                  </div>
-                                </td>
-                                <td>
-                                  <span
-                                    className={`sm-adm-pay-tag ${
-                                      isVoided
-                                        ? 'cw-pos-badge--void'
-                                        : order.payment?.method === 'staff_tab'
-                                          ? isPaid
-                                            ? 'cw-pos-badge--staff-paid'
-                                            : 'cw-pos-badge--staff'
-                                          : isPaid
-                                            ? 'sm-adm-pay-tag--paid'
-                                            : 'sm-adm-pay-tag--unpaid'
-                                    }`}
-                                  >
-                                    {isVoided
-                                      ? statusMeta.label
-                                      : order.payment?.method === 'staff_tab'
-                                        ? order.payment?.label || (isPaid ? 'Kasbon · Lunas' : 'Kasbon Staf')
-                                        : `${order.payment?.label || order.payment?.method} · ${isPaid ? 'Lunas' : 'Belum Lunas'}`}
+                              <tr key={order.id} className={isVoided ? 'is-void' : undefined}>
+                                <td className="sm-ord-col-id">
+                                  <strong className="cw-pos-tabular">{order.orderNumber}</strong>
+                                  <span className="cw-pos-tabular">
+                                    {shortTime} · {OUTLET_LABELS[order.outletSlug] || 'Blok M'}
                                   </span>
-                                  {(order.payment?.approvalCode || order.payment?.refId) && (
-                                    <div className="cw-pos-muted">
-                                      Ref: {order.payment.approvalCode || order.payment.refId}
-                                    </div>
+                                </td>
+                                <td className="sm-ord-col-items">
+                                  <div className="sm-ord-cust-row">
+                                    <strong>{order.customerName || 'Pelanggan'}</strong>
+                                    <span className="sm-ord-mode-tag">{modeTag}</span>
+                                  </div>
+                                  <p className="sm-ord-items-text">
+                                    {order.items
+                                      .map((it) => `${it.qty}× ${it.name}${it.note ? ` (${it.note})` : ''}`)
+                                      .join(', ')}
+                                  </p>
+                                  {order.voidReason && (
+                                    <p className="sm-ord-void-note">Alasan: {order.voidReason}</p>
                                   )}
                                 </td>
-                                <td className="cw-pos-tabular">
+                                <td className="sm-ord-col-pay">
+                                  <div className="sm-ord-pay-main">
+                                    <span className={`sm-ord-dot sm-ord-dot--${payTone}`} aria-hidden="true" />
+                                    <span>{payLabel}</span>
+                                  </div>
+                                  {paySub && <small className="cw-pos-tabular">{paySub}</small>}
+                                </td>
+                                <td className="sm-ord-col-total is-right cw-pos-tabular">
                                   <strong>{formatIDR(order.total)}</strong>
                                 </td>
-                                <td>
-                                  <div className="sm-adm-order-actions">
-                                    <span className={`sm-adm-status sm-adm-status--${order.status === 'completed' ? 'done' : order.status === 'new' || isVoided ? 'new' : 'in_progress'}`}>
+                                <td className="sm-ord-col-actions is-right">
+                                  <div className="sm-ord-actions">
+                                    <span
+                                      className={`sm-ord-status sm-ord-status--${
+                                        isVoided
+                                          ? 'void'
+                                          : order.status === 'completed'
+                                            ? 'done'
+                                            : 'active'
+                                      }`}
+                                    >
                                       {statusMeta.label}
                                     </span>
-                                    {!isPaid && !isVoided && order.payment?.method === 'staff_tab' && (
+
+                                    {!isPaid && !isVoided && isStaffTab && (
                                       <button
                                         type="button"
-                                        className="sm-adm-pill-btn"
+                                        className="sm-ord-btn"
                                         onClick={() => setActiveTab('staffTabs')}
                                       >
-                                        Buka Kasbon
+                                        Kasbon
                                       </button>
                                     )}
-                                    {!isPaid && !isVoided && order.payment?.method !== 'staff_tab' && (
+                                    {!isPaid && !isVoided && !isStaffTab && (
                                       <button
                                         type="button"
-                                        className="sm-adm-pill-btn sm-adm-pill-btn--accent"
+                                        className="sm-ord-btn sm-ord-btn--primary"
                                         onClick={() => handleMarkPaid(order)}
                                       >
                                         Tandai Lunas
@@ -2340,45 +2402,42 @@ export function AdminPage() {
                                     {order.status === 'new' && (
                                       <button
                                         type="button"
-                                        className="sm-adm-pill-btn"
+                                        className="sm-ord-btn"
                                         onClick={() => handleOrderStatus(order, 'preparing')}
                                       >
-                                        Mulai Racik
+                                        Racik
                                       </button>
                                     )}
                                     {order.status === 'preparing' && (
                                       <button
                                         type="button"
-                                        className="sm-adm-pill-btn"
+                                        className="sm-ord-btn"
                                         onClick={() => handleOrderStatus(order, 'ready')}
                                       >
-                                        Siap Diantar
+                                        Siap
                                       </button>
                                     )}
                                     {order.status === 'ready' && (
                                       <button
                                         type="button"
-                                        className="sm-adm-pill-btn sm-adm-pill-btn--accent"
+                                        className="sm-ord-btn sm-ord-btn--primary"
                                         onClick={() => handleOrderStatus(order, 'completed')}
                                       >
                                         Selesai
                                       </button>
                                     )}
-                                    {!isVoided && (
-                                      pendingVoidOrderIds.includes(order.id) ? (
-                                        <span className="sm-appr-pill sm-appr-pill--pending">
-                                          Menunggu Void Owner
-                                        </span>
+                                    {!isVoided &&
+                                      (pendingVoidOrderIds.includes(order.id) ? (
+                                        <span className="sm-ord-wait-pill">Menunggu Void</span>
                                       ) : (
                                         <button
                                           type="button"
-                                          className="sm-adm-pill-btn cw-pos-table-btn--danger"
+                                          className="sm-ord-btn sm-ord-btn--danger"
                                           onClick={() => setVoidTargetOrder(order)}
                                         >
                                           Void
                                         </button>
-                                      )
-                                    )}
+                                      ))}
                                   </div>
                                 </td>
                               </tr>
