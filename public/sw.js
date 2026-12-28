@@ -1,4 +1,4 @@
-const CACHE_NAME = 'semampire-pos-v46';
+const CACHE_NAME = 'semampire-pos-v47';
 const APP_SHELL = [
   '/kasir',
   '/manifest.webmanifest',
@@ -83,7 +83,11 @@ self.addEventListener('fetch', (event) => {
         const cached = await cache.match(request);
         const networkPromise = fetch(request)
           .then((response) => {
-            if (response.ok) cache.put(request, response.clone());
+            const ct = response.headers.get('content-type') || '';
+            // Never cache HTML fallback pages under /assets/ JS/CSS keys
+            if (response.ok && !(url.pathname.startsWith('/assets/') && ct.includes('text/html'))) {
+              cache.put(request, response.clone());
+            }
             return response;
           })
           .catch(() => cached);
