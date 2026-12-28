@@ -3260,8 +3260,8 @@ function buildApprovalDiffRows(item) {
 export function PosApprovalsView({ isOwner = false, onResolved }) {
   const { confirm, toast } = useUiFeedback();
   const [items, setItems] = useState([]);
-  const [pendingCount, setPendingCount] = useState(0);
   const [statusFilter, setStatusFilter] = useState('pending');
+  const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState(null);
   const [rejectDrafts, setRejectDrafts] = useState({});
@@ -3271,7 +3271,6 @@ export function PosApprovalsView({ isOwner = false, onResolved }) {
     try {
       const res = await posApi.getApprovals('all');
       setItems(Array.isArray(res.approvals) ? res.approvals : []);
-      setPendingCount(Number(res.pendingCount) || 0);
     } catch (err) {
       toast.error('Gagal memuat daftar persetujuan', err.message);
     } finally {
@@ -3289,11 +3288,6 @@ export function PosApprovalsView({ isOwner = false, onResolved }) {
     });
   }, [loadApprovals]);
 
-  const filtered = useMemo(() => {
-    if (statusFilter === 'all') return items;
-    return items.filter((i) => i.status === statusFilter);
-  }, [items, statusFilter]);
-
   const counts = useMemo(
     () => ({
       pending: items.filter((i) => i.status === 'pending').length,
@@ -3304,6 +3298,16 @@ export function PosApprovalsView({ isOwner = false, onResolved }) {
     [items]
   );
 
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return items.filter((i) => {
+      if (statusFilter !== 'all' && i.status !== statusFilter) return false;
+      if (!q) return true;
+      const hay = `${i.targetLabel || ''} ${i.requestedByName || ''} ${i.reason || ''} ${i.outletSlug || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [items, statusFilter, query]);
+
   const handleApprove = async (reqItem) => {
     const typeLabel =
       reqItem.actionType === 'order_void'
@@ -3313,9 +3317,9 @@ export function PosApprovalsView({ isOwner = false, onResolved }) {
         : APPROVAL_TYPE_META[reqItem.actionType]?.label || reqItem.actionType;
     const ok = await confirm({
       title: `Setujui ${typeLabel}?`,
-      message: `Perubahan untuk "${reqItem.targetLabel}" akan langsung diterapkan ke database secara permanen.`,
+      message: `Perubahan untuk "${reqItem.targetLabel}" akan langsung diterapkan ke database.`,
       detail: `Diajukan oleh ${reqItem.requestedByName} (${ROLE_LABELS[reqItem.requestedByRole] || reqItem.requestedByRole})`,
-      confirmLabel: 'Setujui & Terapkan',
+      confirmLabel: 'Setujui',
       tone: reqItem.actionType.includes('delete') || reqItem.actionType === 'order_void' ? 'danger' : 'primary',
     });
     if (!ok) return;
@@ -3348,50 +3352,101 @@ export function PosApprovalsView({ isOwner = false, onResolved }) {
     }
   };
 
+  const renderActionIcon = (actionType) => {
+    if (actionType === 'order_void') return <IconReceipt size={18} />;
+    if (actionType === 'product_delete' || actionType === 'ingredient_delete') return <IconTrash size={17} />;
+    return <IconEdit size={17} />;
+  };
+
   return (
-    <section className="sm-adm-section">
+    <section className="sm-adm-section sm-appr-page">
       <header className="sm-adm-head">
         <div>
-          <p className="sm-adm-eyebrow">Kontrol Keamanan &amp; Otorisasi</p>
-          <h1>{isOwner ? 'Persetujuan Owner' : 'Status Pengajuan ke Owner'}</h1>
+          <p className="sm-adm-eyebrow">Otorisasi Owner</p>
+          <h1>{isOwner ? 'Persetujuan Owner' : 'Pengajuan ke Owner'}</h1>
           <p className="sm-adm-head__desc">
             {isOwner
-              ? 'Semua perubahan edit/hapus menu, bahan baku, serta Void & Refund dari Kasir atau Kepala Cafe wajib disetujui Owner di sini.'
-              : 'Lacak status pengajuan edit/hapus menu, bahan baku, dan Void/Refund yang Anda kirim ke Owner.'}
+              ? 'Tinjau perubahan menu, bahan baku, dan pembatalan transaksi.'
+              : 'Pantau status pengajuan perubahan yang dikirim ke Owner.'}
           </p>
-        </div>
-        <div className="sm-adm-head__actions">
-          <span className="sm-appr-pill sm-appr-pill--pending">
-            <IconClock size={14} /> {pendingCount} Menunggu
-          </span>
         </div>
       </header>
 
-      <div className="sm-appr-filters" role="group" aria-label="Filter status persetujuan">
-        {[
-          { id: 'pending', label: `Menunggu (${counts.pending})` },
-          { id: 'approved', label: `Disetujui (${counts.approved})` },
-          { id: 'rejected', label: `Ditolak (${counts.rejected})` },
-          { id: 'all', label: `Semua (${counts.all})` },
-        ].map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            className={`sm-appr-filter-btn${statusFilter === t.id ? ' is-active' : ''}`}
-            onClick={() => setStatusFilter(t.id)}
-          >
-            {t.label}
-          </button>
-        ))}
+      <div className="sm-appr-kpis">
+        <div className={`sm-appr-kpi${counts.pending > 0 ? ' is-attention' : ''}`}>
+          <div className="sm-appr-kpi__label">
+            <span className="sm-appr-dot sm-appr-dot--pending" aria-hidden="true" />
+            <span>Menunggu</span>
+          </div>
+          <strong className="cw-pos-tabular">{counts.pending}</strong>
+          <small>{counts.pending > 0 ? 'Perlu tindakan Owner' : 'Semua tertangani'}</small>
+        </div>
+        <div className="sm-appr-kpi">
+          <div className="sm-appr-kpi__label">
+            <span className="sm-appr-dot sm-appr-dot--approved" aria-hidden="true" />
+            <span>Disetujui</span>
+          </div>
+          <strong className="cw-pos-tabular">{counts.approved}</strong>
+          <small>Diterapkan ke sistem</small>
+        </div>
+        <div className="sm-appr-kpi">
+          <div className="sm-appr-kpi__label">
+            <span className="sm-appr-dot sm-appr-dot--rejected" aria-hidden="true" />
+            <span>Ditolak</span>
+          </div>
+          <strong className="cw-pos-tabular">{counts.rejected}</strong>
+          <small>Tidak diterapkan</small>
+        </div>
+      </div>
+
+      <div className="sm-appr-toolbar">
+        <div className="sm-appr-seg" role="group" aria-label="Filter status persetujuan">
+          {[
+            { id: 'pending', label: 'Menunggu', count: counts.pending },
+            { id: 'approved', label: 'Disetujui', count: counts.approved },
+            { id: 'rejected', label: 'Ditolak', count: counts.rejected },
+            { id: 'all', label: 'Semua', count: counts.all },
+          ].map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              className={`sm-appr-seg__btn${statusFilter === t.id ? ' is-active' : ''}`}
+              onClick={() => setStatusFilter(t.id)}
+            >
+              <span>{t.label}</span>
+              <span className="sm-appr-seg__cnt cw-pos-tabular">{t.count}</span>
+            </button>
+          ))}
+        </div>
+
+        <label className="sm-appr-search">
+          <IconSearch size={14} />
+          <input
+            type="search"
+            placeholder="Cari order, menu, atau staf..."
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </label>
       </div>
 
       {loading ? (
         <div className="sm-adm-empty">Memuat daftar persetujuan...</div>
       ) : filtered.length === 0 ? (
-        <div className="sm-adm-empty">
-          {statusFilter === 'pending'
-            ? 'Tidak ada permintaan yang menunggu persetujuan saat ini.'
-            : 'Belum ada riwayat permintaan pada filter ini.'}
+        <div className="sm-adm-empty sm-appr-empty">
+          <div className="sm-adm-empty__icon">
+            <IconCheck size={20} />
+          </div>
+          <p>
+            {statusFilter === 'pending'
+              ? 'Tidak ada permintaan menunggu.'
+              : 'Tidak ada data yang cocok dengan filter.'}
+          </p>
+          <span>
+            {statusFilter === 'pending'
+              ? 'Semua perubahan menu, bahan baku, dan transaksi sudah tertangani.'
+              : 'Coba ubah tab status atau kata kunci pencarian.'}
+          </span>
         </div>
       ) : (
         <div className="sm-appr-list">
@@ -3407,158 +3462,199 @@ export function PosApprovalsView({ isOwner = false, onResolved }) {
             const diffs = buildApprovalDiffRows(item);
             const snap = item.beforeSnapshot || {};
             const isPending = item.status === 'pending';
+            const outletLabel =
+              item.outletSlug && item.outletSlug !== 'all'
+                ? OUTLET_LABELS[item.outletSlug] || item.outletSlug
+                : '';
 
             return (
               <article key={item.id} className={`sm-appr-card sm-appr-card--${item.status}`}>
-                <div className="sm-appr-card__head">
-                  <div className="sm-appr-card__badges">
-                    <span className={`sm-appr-type sm-appr-type--${meta.tone}`}>{badgeLabel}</span>
-                    <span className={`sm-appr-pill sm-appr-pill--${item.status}`}>
-                      {item.status === 'pending'
-                        ? 'Menunggu Owner'
-                        : item.status === 'approved'
-                          ? 'Disetujui'
-                          : 'Ditolak'}
-                    </span>
-                    {item.outletSlug && item.outletSlug !== 'all' && (
-                      <span className="sm-appr-outlet">{OUTLET_LABELS[item.outletSlug] || item.outletSlug}</span>
+                <div className="sm-appr-card__body">
+                  <div className="sm-appr-card__top">
+                    <div className="sm-appr-card__lead">
+                      <span className={`sm-appr-icon sm-appr-icon--${meta.tone}`} aria-hidden="true">
+                        {renderActionIcon(item.actionType)}
+                      </span>
+                      <div className="sm-appr-card__titles">
+                        <div className="sm-appr-meta-line">
+                          <span className={`sm-appr-kind sm-appr-kind--${meta.tone}`}>{badgeLabel}</span>
+                          {outletLabel && (
+                            <>
+                              <span className="sm-appr-sep" aria-hidden="true">·</span>
+                              <span>{outletLabel}</span>
+                            </>
+                          )}
+                          <span className="sm-appr-sep" aria-hidden="true">·</span>
+                          <time className="sm-appr-time">{formatApprDate(item.createdAt)}</time>
+                        </div>
+                        <h2>{item.targetLabel}</h2>
+                        <p className="sm-appr-actor">
+                          {item.requestedByName || 'Staf'}
+                          <span> · {ROLE_LABELS[item.requestedByRole] || item.requestedByRole}</span>
+                        </p>
+                      </div>
+                    </div>
+
+                    {item.actionType === 'order_void' ? (
+                      <div className="sm-appr-amount">
+                        <strong className="cw-pos-tabular">{formatIDR(snap.total || 0)}</strong>
+                        <span>
+                          {snap.tableNumber ? `Meja ${snap.tableNumber}` : snap.customerName || 'Kasir'}
+                          {snap.paymentLabel ? ` · ${snap.paymentLabel}` : ''}
+                        </span>
+                      </div>
+                    ) : (
+                      !isPending && (
+                        <span className={`sm-appr-pill sm-appr-pill--${item.status}`}>
+                          {item.status === 'approved' ? 'Disetujui' : 'Ditolak'}
+                        </span>
+                      )
                     )}
                   </div>
-                  <time className="sm-appr-time">{formatApprDate(item.createdAt)}</time>
-                </div>
 
-                <div className="sm-appr-card__title-row">
-                  <h2>{item.targetLabel}</h2>
-                  <p>
-                    Diajukan oleh <strong>{item.requestedByName || 'Staf'}</strong> (
-                    {ROLE_LABELS[item.requestedByRole] || item.requestedByRole})
-                  </p>
-                </div>
-
-                {item.reason && (
-                  <p className="sm-appr-reason">
-                    <span>Alasan:</span> {item.reason}
-                  </p>
-                )}
-
-                {diffs.length > 0 && (
-                  <div className="sm-appr-diff">
-                    {diffs.map((d) => (
-                      <div key={d.field} className="sm-appr-diff__row">
-                        <span className="sm-appr-diff__field">{d.field}</span>
-                        <span className="sm-appr-diff__before">{d.before}</span>
-                        <span className="sm-appr-diff__arrow" aria-hidden="true">→</span>
-                        <strong className="sm-appr-diff__after">{d.after}</strong>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {item.actionType === 'order_void' && (
-                  <div className="sm-appr-order-box">
-                    <div className="sm-appr-order-box__meta">
-                      <span>
-                        {snap.tableNumber ? `Meja ${snap.tableNumber}` : snap.customerName || 'Kasir'}
-                        {snap.paymentLabel ? ` · ${snap.paymentLabel}` : ''}
-                      </span>
-                      <strong className="cw-pos-tabular">{formatIDR(snap.total || 0)}</strong>
+                  {item.reason && (
+                    <div className="sm-appr-reason-row">
+                      <span>Alasan</span>
+                      <p>{item.reason}</p>
                     </div>
-                    {Array.isArray(snap.items) && snap.items.length > 0 && (
-                      <ul className="sm-appr-order-items">
+                  )}
+
+                  {diffs.length > 0 && (
+                    <div className="sm-appr-inset">
+                      <div className="sm-appr-diff">
+                        {diffs.map((d) => (
+                          <div key={d.field} className="sm-appr-diff__row">
+                            <span className="sm-appr-diff__field">{d.field}</span>
+                            <div className="sm-appr-diff__vals">
+                              <span className="sm-appr-diff__before">{d.before}</span>
+                              <span className="sm-appr-diff__arrow" aria-hidden="true">→</span>
+                              <strong className="sm-appr-diff__after">{d.after}</strong>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {item.actionType === 'order_void' && Array.isArray(snap.items) && snap.items.length > 0 && (
+                    <div className="sm-appr-inset">
+                      <ul className="sm-appr-order-items" role="list">
                         {snap.items.map((it, idx) => (
                           <li key={idx}>
                             <span>
-                              {it.qty}× {it.name}
+                              <b className="cw-pos-tabular">{it.qty}×</b> {it.name}
                             </span>
                             <span className="cw-pos-tabular">{formatIDR((it.price || 0) * (it.qty || 1))}</span>
                           </li>
                         ))}
                       </ul>
-                    )}
-                  </div>
-                )}
+                    </div>
+                  )}
 
-                {(item.actionType === 'product_delete' || item.actionType === 'ingredient_delete') && (
-                  <div className="sm-appr-delete-box">
-                    {item.actionType === 'product_delete' ? (
-                      <>
-                        Kategori: <strong>{CATEGORY_LABELS[snap.categorySlug] || snap.categorySlug || '-'}</strong> ·
-                        Harga: <strong className="cw-pos-tabular">{formatIDR(snap.price || 0)}</strong>
-                      </>
+                  {(item.actionType === 'product_delete' || item.actionType === 'ingredient_delete') && (
+                    <div className="sm-appr-inset sm-appr-delete-meta">
+                      {item.actionType === 'product_delete' ? (
+                        <>
+                          <div>
+                            <span>Kategori</span>
+                            <strong>{CATEGORY_LABELS[snap.categorySlug] || snap.categorySlug || '-'}</strong>
+                          </div>
+                          <div>
+                            <span>Harga Jual</span>
+                            <strong className="cw-pos-tabular">{formatIDR(snap.price || 0)}</strong>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div>
+                            <span>Kategori</span>
+                            <strong>{snap.category || '-'}</strong>
+                          </div>
+                          <div>
+                            <span>Stok Tersisa</span>
+                            <strong className="cw-pos-tabular">
+                              {Number(snap.stockQty || 0).toLocaleString('id-ID')} {snap.unit || ''}
+                            </strong>
+                          </div>
+                          {snap.recipeUsageCount > 0 && (
+                            <div>
+                              <span>Terkait Resep</span>
+                              <strong className="cw-pos-tabular">{snap.recipeUsageCount} menu</strong>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <footer className="sm-appr-card__foot">
+                  <div className="sm-appr-foot-status">
+                    <span className={`sm-appr-dot sm-appr-dot--${item.status}`} aria-hidden="true" />
+                    {isPending ? (
+                      <span>Menunggu otorisasi Owner</span>
                     ) : (
-                      <>
-                        Kategori: <strong>{snap.category || '-'}</strong> · Stok tersisa:{' '}
-                        <strong className="cw-pos-tabular">
-                          {Number(snap.stockQty || 0).toLocaleString('id-ID')} {snap.unit || ''}
-                        </strong>
-                        {snap.recipeUsageCount > 0 ? ` · Dipakai di ${snap.recipeUsageCount} resep` : ''}
-                      </>
+                      <span>
+                        {item.status === 'approved' ? 'Disetujui' : 'Ditolak'} oleh{' '}
+                        <strong>{item.reviewedByName || 'Owner'}</strong> · {formatApprDate(item.reviewedAt)}
+                        {item.reviewNote ? ` — ${item.reviewNote}` : ''}
+                      </span>
                     )}
                   </div>
-                )}
 
-                {!isPending && (
-                  <div className="sm-appr-reviewed">
-                    <span>
-                      {item.status === 'approved' ? 'Disetujui' : 'Ditolak'} oleh{' '}
-                      <strong>{item.reviewedByName || 'Owner'}</strong> · {formatApprDate(item.reviewedAt)}
-                    </span>
-                    {item.reviewNote && <small>Catatan: {item.reviewNote}</small>}
-                  </div>
-                )}
-
-                {isOwner && isPending && (
-                  <div className="sm-appr-actions">
-                    {rejectOpenId === item.id ? (
-                      <div className="sm-appr-reject-inline">
-                        <input
-                          type="text"
-                          placeholder="Alasan penolakan (opsional)..."
-                          value={rejectDrafts[item.id] || ''}
-                          onChange={(e) =>
-                            setRejectDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))
-                          }
-                          maxLength={160}
-                        />
-                        <button
-                          type="button"
-                          className="sm-inv-ghost-btn"
-                          onClick={() => setRejectOpenId(null)}
-                          disabled={busyId === item.id}
-                        >
-                          Batal
-                        </button>
-                        <button
-                          type="button"
-                          className="sm-appr-btn sm-appr-btn--reject"
-                          onClick={() => handleReject(item)}
-                          disabled={busyId === item.id}
-                        >
-                          {busyId === item.id ? 'Memproses...' : 'Konfirmasi Tolak'}
-                        </button>
-                      </div>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          className="sm-appr-btn sm-appr-btn--reject"
-                          onClick={() => setRejectOpenId(item.id)}
-                          disabled={busyId === item.id}
-                        >
-                          <IconClose size={14} /> Tolak
-                        </button>
-                        <button
-                          type="button"
-                          className="sm-appr-btn sm-appr-btn--approve"
-                          onClick={() => handleApprove(item)}
-                          disabled={busyId === item.id}
-                        >
-                          <IconCheck size={14} /> {busyId === item.id ? 'Menerapkan...' : 'Setujui & Terapkan'}
-                        </button>
-                      </>
-                    )}
-                  </div>
-                )}
+                  {isOwner && isPending && (
+                    <div className="sm-appr-actions">
+                      {rejectOpenId === item.id ? (
+                        <div className="sm-appr-reject-inline">
+                          <input
+                            type="text"
+                            placeholder="Alasan penolakan (opsional)"
+                            value={rejectDrafts[item.id] || ''}
+                            onChange={(e) =>
+                              setRejectDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))
+                            }
+                            maxLength={160}
+                          />
+                          <button
+                            type="button"
+                            className="sm-appr-btn sm-appr-btn--ghost"
+                            onClick={() => setRejectOpenId(null)}
+                            disabled={busyId === item.id}
+                          >
+                            Batal
+                          </button>
+                          <button
+                            type="button"
+                            className="sm-appr-btn sm-appr-btn--danger-solid"
+                            onClick={() => handleReject(item)}
+                            disabled={busyId === item.id}
+                          >
+                            {busyId === item.id ? 'Memproses...' : 'Tolak'}
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="sm-appr-btn sm-appr-btn--reject"
+                            onClick={() => setRejectOpenId(item.id)}
+                            disabled={busyId === item.id}
+                          >
+                            Tolak
+                          </button>
+                          <button
+                            type="button"
+                            className="sm-appr-btn sm-appr-btn--approve"
+                            onClick={() => handleApprove(item)}
+                            disabled={busyId === item.id}
+                          >
+                            <IconCheck size={14} /> {busyId === item.id ? 'Menerapkan...' : 'Setujui'}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </footer>
               </article>
             );
           })}
