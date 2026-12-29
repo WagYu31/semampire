@@ -131,6 +131,11 @@ export const posApi = {
 
   // Admin CMS (Manager + Owner)
   getAdminOverview: () => request('/api/admin/overview'),
+  getPaymentGateways: () => request('/api/admin/payment-gateways'),
+  savePaymentGateways: (payload) =>
+    request('/api/admin/payment-gateways', { method: 'PUT', body: payload }),
+  testPaymentGateway: (provider) =>
+    request('/api/admin/payment-gateways/test', { method: 'POST', body: { provider } }),
   getAdminCustomers: () => request('/api/admin/customers'),
   adjustCustomerPoints: (id, payload) =>
     request(`/api/admin/customers/${id}/points`, { method: 'POST', body: payload }),

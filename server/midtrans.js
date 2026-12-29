@@ -14,18 +14,23 @@ import crypto from 'node:crypto';
 const SANDBOX_BASE_URL = 'https://api.sandbox.midtrans.com';
 const PRODUCTION_BASE_URL = 'https://api.midtrans.com';
 
-export function getMidtransConfig() {
-  const serverKey = String(process.env.MIDTRANS_SERVER_KEY || '').trim();
-  const clientKey = String(process.env.MIDTRANS_CLIENT_KEY || '').trim();
+export function getMidtransConfig(override = null) {
+  const ov = override && typeof override === 'object' ? override : {};
+  const serverKey = String(ov.serverKey || process.env.MIDTRANS_SERVER_KEY || '').trim();
+  const clientKey = String(ov.clientKey || process.env.MIDTRANS_CLIENT_KEY || '').trim();
   const rawProd = String(process.env.MIDTRANS_IS_PRODUCTION || '').trim().toLowerCase();
   const isProduction =
-    rawProd === 'true' || rawProd === '1'
+    ov.mode === 'production'
       ? true
-      : rawProd === 'false' || rawProd === '0'
+      : ov.mode === 'sandbox'
         ? false
-        : Boolean(serverKey) && !serverKey.startsWith('SB-');
+        : rawProd === 'true' || rawProd === '1'
+          ? true
+          : rawProd === 'false' || rawProd === '0'
+            ? false
+            : Boolean(serverKey) && !serverKey.startsWith('SB-');
   const baseUrl = isProduction ? PRODUCTION_BASE_URL : SANDBOX_BASE_URL;
-  const acquirer = String(process.env.MIDTRANS_QRIS_ACQUIRER || 'gopay').trim() || 'gopay';
+  const acquirer = String(ov.acquirer || process.env.MIDTRANS_QRIS_ACQUIRER || 'gopay').trim() || 'gopay';
 
   const missing = [];
   if (!serverKey) missing.push('MIDTRANS_SERVER_KEY');
@@ -42,8 +47,8 @@ export function getMidtransConfig() {
   };
 }
 
-export function getMidtransPublicStatus() {
-  const cfg = getMidtransConfig();
+export function getMidtransPublicStatus(override = null) {
+  const cfg = getMidtransConfig(override);
   return {
     enabled: cfg.configured,
     mode: cfg.mode,
@@ -66,8 +71,9 @@ export async function createMidtransDynamicQris({
   customerName = 'Pelanggan Semampire',
   outletSlug = 'blok-m',
   expiryMinutes = 10,
+  override = null,
 }) {
-  const cfg = getMidtransConfig();
+  const cfg = getMidtransConfig(override);
   if (!cfg.configured) {
     throw Object.assign(
       new Error(`Konfigurasi Midtrans belum lengkap (${cfg.missing.join(', ')}).`),
@@ -149,8 +155,8 @@ export async function createMidtransDynamicQris({
 /**
  * Active inquiry fallback: GET /v2/{order_id}/status
  */
-export async function queryMidtransQrisStatus(orderId) {
-  const cfg = getMidtransConfig();
+export async function queryMidtransQrisStatus(orderId, override = null) {
+  const cfg = getMidtransConfig(override);
   if (!cfg.configured) {
     throw Object.assign(new Error('Midtrans belum dikonfigurasi.'), { status: 503 });
   }
@@ -181,8 +187,8 @@ export async function queryMidtransQrisStatus(orderId) {
  * Official Midtrans SHA-512 Webhook Signature Verification:
  *   SHA512(order_id + status_code + gross_amount + server_key) === signature_key
  */
-export function verifyMidtransSignature({ orderId, statusCode, grossAmount, signatureKey }) {
-  const cfg = getMidtransConfig();
+export function verifyMidtransSignature({ orderId, statusCode, grossAmount, signatureKey, override = null }) {
+  const cfg = getMidtransConfig(override);
   if (!cfg.configured) {
     return { valid: false, reason: 'MIDTRANS_SERVER_KEY belum terpasang di server.' };
   }
@@ -198,4 +204,52 @@ export function verifyMidtransSignature({ orderId, statusCode, grossAmount, sign
     return { valid: false, reason: 'signature_key Midtrans tidak cocok.' };
   }
   return { valid: true, method: 'sha512' };
+}
+
+/**
+ * Non-destructive live probe to verify Midtrans Server Key & environment (Sandbox vs Production)
+ * without creating any dummy transaction in the merchant's Midtrans dashboard.
+ */
+export async function testMidtransConnection(override = null) {
+  const cfg = getMidtransConfig(override);
+  if (!cfg.configured) {
+    return {
+      ok: false,
+      mode: cfg.mode,
+      message: 'Server Key Midtrans belum diisi.',
+    };
+  }
+  const probeUrl = `${cfg.baseUrl}/v2/SM-CONN-PROBE-000/status`;
+  const res = await fetch(probeUrl, {
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+      Authorization: buildAuthHeader(cfg.serverKey),
+      'User-Agent': 'SemampirePOS/1.0',
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  const sc = String(data.status_code || res.status || '');
+  if (res.status === 401 || sc === '401') {
+    return {
+      ok: false,
+      mode: cfg.mode,
+      httpStatus: res.status,
+      message: `Server Key ditolak Midtrans (${cfg.mode === 'production' ? 'Production' : 'Sandbox'}). Cek ulang Server Key dan pastikan mode Sandbox/Live sesuai.`,
+    };
+  }
+  if (sc === '404' || res.status === 404 || (res.ok && sc.startsWith('2'))) {
+    return {
+      ok: true,
+      mode: cfg.mode,
+      httpStatus: res.status,
+      message: `Terhubung ke Midtrans ${cfg.mode === 'production' ? 'Production (Live)' : 'Sandbox'}! Server Key valid dan siap membuat QRIS otomatis.`,
+    };
+  }
+  return {
+    ok: false,
+    mode: cfg.mode,
+    httpStatus: res.status,
+    message: data.status_message || `Midtrans merespons kode ${sc || res.status}.`,
+  };
 }

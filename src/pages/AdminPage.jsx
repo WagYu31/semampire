@@ -275,6 +275,7 @@ const TAB_META = {
   menu: { label: 'Menu, Resep & Foto', group: 'Manajemen Kasir & POS' },
   inventory: { label: 'Stok Bahan & Porsi', group: 'Manajemen Kasir & POS' },
   tables: { label: 'QR Meja', group: 'Manajemen Kasir & POS' },
+  payments: { label: 'Pembayaran & QRIS', group: 'Manajemen Kasir & POS' },
   staff: { label: 'Akun Staf & Kasir', group: 'Manajemen Kasir & POS' },
   landing: { label: 'Konten Landing Page', group: 'Manajemen Konten' },
   outlets: { label: 'Lokasi & Jam Buka', group: 'Manajemen Konten' },
@@ -370,6 +371,29 @@ export function AdminPage() {
     provider: null,
     sender: null,
   });
+  const [paymentGateways, setPaymentGateways] = useState(null);
+  const [gwTab, setGwTab] = useState('midtrans'); // 'midtrans' | 'bca_snap' | 'static_qris'
+  const [mtForm, setMtForm] = useState({
+    mode: 'sandbox',
+    serverKey: '',
+    clientKey: '',
+    acquirer: 'gopay',
+  });
+  const [bcaForm, setBcaForm] = useState({
+    mode: 'sandbox',
+    baseUrl: 'https://sandbox.bca.co.id',
+    clientId: '',
+    clientSecret: '',
+    merchantId: '',
+    partnerId: '',
+    channelId: '95251',
+    terminalId: 'A1234567',
+    privateKey: '',
+    webhookPublicKey: '',
+  });
+  const [savingGateway, setSavingGateway] = useState('');
+  const [testingGateway, setTestingGateway] = useState('');
+  const [gatewayTestResult, setGatewayTestResult] = useState(null);
   const [midtransStatus, setMidtransStatus] = useState({
     enabled: false,
     mode: 'sandbox',
@@ -412,6 +436,43 @@ export function AdminPage() {
 
   const canAccessAdmin = currentUser?.role === 'owner' || currentUser?.role === 'manager';
   const isOwner = currentUser?.role === 'owner';
+
+  const applyPaymentGatewaysState = useCallback((gw) => {
+    if (!gw || typeof gw !== 'object') return;
+    setPaymentGateways(gw);
+    if (gw.midtrans) {
+      setMidtransStatus({
+        enabled: Boolean(gw.midtrans.enabled),
+        mode: gw.midtrans.mode || 'sandbox',
+        missing: gw.midtrans.missing || [],
+        webhookPath: gw.midtrans.webhookPath || '/api/payments/midtrans/notify',
+      });
+      setMtForm((prev) => ({
+        ...prev,
+        mode: gw.midtrans.selectedMode || gw.midtrans.mode || 'sandbox',
+        clientKey: gw.midtrans.clientKey || '',
+        acquirer: gw.midtrans.acquirer || 'gopay',
+      }));
+    }
+    if (gw.bcaSnap) {
+      setBcaSnapStatus({
+        enabled: Boolean(gw.bcaSnap.enabled),
+        mode: gw.bcaSnap.mode || 'sandbox',
+        missing: gw.bcaSnap.missing || [],
+        webhookPath: gw.bcaSnap.webhookPath || '/api/v1.0/qr/qr-mpm-notify',
+      });
+      setBcaForm((prev) => ({
+        ...prev,
+        mode: gw.bcaSnap.selectedMode || gw.bcaSnap.mode || 'sandbox',
+        baseUrl: gw.bcaSnap.baseUrl || (gw.bcaSnap.mode === 'production' ? 'https://api.klikbca.com' : 'https://sandbox.bca.co.id'),
+        clientId: gw.bcaSnap.clientId || '',
+        merchantId: gw.bcaSnap.merchantId || '',
+        partnerId: gw.bcaSnap.partnerId || '',
+        channelId: gw.bcaSnap.channelId || '95251',
+        terminalId: gw.bcaSnap.terminalId || 'A1234567',
+      }));
+    }
+  }, []);
 
   const loadAdminData = useCallback(async () => {
     if (!canAccessAdmin) return;
@@ -467,8 +528,12 @@ export function AdminPage() {
       setIngredientsList(Array.isArray(data.ingredients) ? data.ingredients : []);
       setInquiries(Array.isArray(data.inquiries) ? data.inquiries : []);
       setEmailDelivery(data.emailDelivery || { configured: false, provider: null, sender: null });
-      if (data.midtransStatus) setMidtransStatus(data.midtransStatus);
-      if (data.bcaSnapStatus) setBcaSnapStatus(data.bcaSnapStatus);
+      if (data.paymentGateways) {
+        applyPaymentGatewaysState(data.paymentGateways);
+      } else {
+        if (data.midtransStatus) setMidtransStatus(data.midtransStatus);
+        if (data.bcaSnapStatus) setBcaSnapStatus(data.bcaSnapStatus);
+      }
       setOrders(Array.isArray(ordersRes.orders) ? ordersRes.orders : []);
       setPendingVoidOrderIds(
         Array.isArray(ordersRes.pendingVoidOrderIds) ? ordersRes.pendingVoidOrderIds : []
@@ -500,7 +565,7 @@ export function AdminPage() {
 
   // Prevent non-owner from staying on owner-only tabs when switching accounts
   useEffect(() => {
-    if (!isOwner && (activeTab === 'profit' || activeTab === 'staff')) {
+    if (!isOwner && (activeTab === 'profit' || activeTab === 'staff' || activeTab === 'payments')) {
       setActiveTab('inbox');
     }
   }, [isOwner, activeTab]);
@@ -654,6 +719,146 @@ export function AdminPage() {
       uiToast.error('Gagal menyimpan mode layanan cabang', err.message);
     } finally {
       setSavingServiceMode('');
+    }
+  };
+
+  const handleSelectActiveGateway = async (activeProvider) => {
+    if (!isOwner || savingGateway) return;
+    if ((paymentGateways?.activeProvider || 'auto') === activeProvider) return;
+    setSavingGateway('provider');
+    try {
+      const res = await posApi.savePaymentGateways({ activeProvider });
+      if (res?.paymentGateways) applyPaymentGatewaysState(res.paymentGateways);
+      const label =
+        activeProvider === 'midtrans'
+          ? 'Midtrans QRIS Auto-LUNAS'
+          : activeProvider === 'bca_snap'
+            ? 'BCA Open API SNAP BI'
+            : activeProvider === 'static_qris'
+              ? 'Stiker QRIS BCA (EMVCo)'
+              : 'Otomatis (Midtrans → BCA SNAP → Stiker)';
+      showToast(`Mode Pembayaran: ${label}`);
+    } catch (err) {
+      uiToast.error('Gagal mengganti mode pembayaran', err.message);
+    } finally {
+      setSavingGateway('');
+    }
+  };
+
+  const handleSaveMidtrans = async (e) => {
+    e.preventDefault();
+    if (!isOwner || savingGateway) return;
+    setSavingGateway('midtrans');
+    setGatewayTestResult(null);
+    try {
+      const payload = {
+        midtrans: {
+          mode: mtForm.mode,
+          clientKey: mtForm.clientKey.trim(),
+          acquirer: mtForm.acquirer,
+          ...(mtForm.serverKey.trim() ? { serverKey: mtForm.serverKey.trim() } : {}),
+        },
+      };
+      const res = await posApi.savePaymentGateways(payload);
+      if (res?.paymentGateways) applyPaymentGatewaysState(res.paymentGateways);
+      setMtForm((prev) => ({ ...prev, serverKey: '' }));
+      showToast('Konfigurasi Midtrans tersimpan', 'Server Key dienkripsi AES-256-GCM di server.');
+    } catch (err) {
+      uiToast.error('Gagal menyimpan Midtrans', err.message);
+    } finally {
+      setSavingGateway('');
+    }
+  };
+
+  const handleSaveBcaSnap = async (e) => {
+    e.preventDefault();
+    if (!isOwner || savingGateway) return;
+    setSavingGateway('bca_snap');
+    setGatewayTestResult(null);
+    try {
+      const payload = {
+        bcaSnap: {
+          mode: bcaForm.mode,
+          baseUrl: bcaForm.baseUrl.trim(),
+          clientId: bcaForm.clientId.trim(),
+          merchantId: bcaForm.merchantId.trim(),
+          partnerId: bcaForm.partnerId.trim(),
+          channelId: bcaForm.channelId.trim(),
+          terminalId: bcaForm.terminalId.trim(),
+          ...(bcaForm.clientSecret.trim() ? { clientSecret: bcaForm.clientSecret.trim() } : {}),
+          ...(bcaForm.privateKey.trim() ? { privateKey: bcaForm.privateKey.trim() } : {}),
+          ...(bcaForm.webhookPublicKey.trim() ? { webhookPublicKey: bcaForm.webhookPublicKey.trim() } : {}),
+        },
+      };
+      const res = await posApi.savePaymentGateways(payload);
+      if (res?.paymentGateways) applyPaymentGatewaysState(res.paymentGateways);
+      setBcaForm((prev) => ({ ...prev, clientSecret: '', privateKey: '', webhookPublicKey: '' }));
+      showToast('Konfigurasi BCA SNAP tersimpan', 'Kunci rahasia dienkripsi AES-256-GCM di server.');
+    } catch (err) {
+      uiToast.error('Gagal menyimpan BCA SNAP', err.message);
+    } finally {
+      setSavingGateway('');
+    }
+  };
+
+  const handleClearGatewaySecret = async (provider, fieldKey, label) => {
+    if (!isOwner || savingGateway) return;
+    const ok = await confirm({
+      title: `Hapus ${label}?`,
+      message: `${label} yang tersimpan di brankas Owner akan dihapus. Jika variabel Vercel tidak terpasang, gateway ini akan nonaktif sampai Anda memasukkan key baru.`,
+      confirmText: 'Ya, Hapus',
+      cancelText: 'Batal',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    setSavingGateway(provider);
+    setGatewayTestResult(null);
+    try {
+      const body =
+        provider === 'midtrans'
+          ? { midtrans: { [fieldKey]: true } }
+          : { bcaSnap: { [fieldKey]: true } };
+      const res = await posApi.savePaymentGateways(body);
+      if (res?.paymentGateways) applyPaymentGatewaysState(res.paymentGateways);
+      showToast(`${label} dihapus dari brankas.`);
+    } catch (err) {
+      uiToast.error(`Gagal menghapus ${label}`, err.message);
+    } finally {
+      setSavingGateway('');
+    }
+  };
+
+  const handleTestGateway = async (provider) => {
+    if (!isOwner || testingGateway) return;
+    setTestingGateway(provider);
+    setGatewayTestResult(null);
+    try {
+      const res = await posApi.testPaymentGateway(provider);
+      setGatewayTestResult(res);
+      if (res?.ok) {
+        showToast(`Koneksi ${provider === 'midtrans' ? 'Midtrans' : 'BCA SNAP'} berhasil!`, res.message);
+      } else {
+        uiToast.error(
+          `Tes Koneksi ${provider === 'midtrans' ? 'Midtrans' : 'BCA SNAP'} gagal`,
+          res?.message || 'Cek ulang key & mode.'
+        );
+      }
+    } catch (err) {
+      const msg = err.message || 'Gagal menghubungi server gateway.';
+      setGatewayTestResult({ provider, ok: false, message: msg });
+      uiToast.error('Tes Koneksi gagal', msg);
+    } finally {
+      setTestingGateway('');
+    }
+  };
+
+  const handleCopyWebhookUrl = async (webhookPath) => {
+    const fullUrl = `${typeof window !== 'undefined' ? window.location.origin : 'https://semampire.vercel.app'}${webhookPath}`;
+    try {
+      await navigator.clipboard.writeText(fullUrl);
+      showToast('Webhook URL disalin', fullUrl);
+    } catch {
+      showToast('Salin URL manual', fullUrl);
     }
   };
 
@@ -1602,6 +1807,25 @@ export function AdminPage() {
             {isOwner && (
               <button
                 type="button"
+                aria-current={activeTab === 'payments' ? 'page' : undefined}
+                className={`sm-adm-nav__btn${activeTab === 'payments' ? ' sm-adm-nav__btn--active' : ''}`}
+                onClick={() => selectTab('payments')}
+              >
+                <span className="sm-adm-nav__left">
+                  <span className="sm-adm-nav__icon">
+                    <IconQrCode size={17} />
+                  </span>
+                  <span className="sm-adm-nav__label">Pembayaran &amp; QRIS</span>
+                </span>
+                <span className="sm-adm-count">
+                  {midtransStatus.enabled ? 'Midtrans' : bcaSnapStatus.enabled ? 'BCA' : 'QRIS'}
+                </span>
+              </button>
+            )}
+
+            {isOwner && (
+              <button
+                type="button"
                 aria-current={activeTab === 'staff' ? 'page' : undefined}
                 className={`sm-adm-nav__btn${activeTab === 'staff' ? ' sm-adm-nav__btn--active' : ''}`}
                 onClick={() => selectTab('staff')}
@@ -2027,262 +2251,67 @@ export function AdminPage() {
                         )}
                       </div>
 
-                      {/* Card 2: QRIS Merchant BCA */}
-                      <div className={`sm-inb-ctrl-card${qrisPanelOpen ? ' is-expanded' : ''}`}>
+                      {/* Card 2: Ringkasan Payment Gateway & QRIS (buka menu khusus Pembayaran & QRIS) */}
+                      <div className="sm-inb-ctrl-card">
                         <div className="sm-inb-ctrl-card__top">
                           <div className="sm-inb-ctrl-card__meta">
-                            <span className="sm-inb-ctrl-eyebrow">QRIS Pembayaran Otomatis</span>
+                            <span className="sm-inb-ctrl-eyebrow">Pembayaran &amp; QRIS</span>
                             <span
-                              className={`sm-inb-dot-pill${midtransStatus.enabled || savedQrisInfo?.valid ? ' is-on' : ''}`}
+                              className={`sm-inb-dot-pill${midtransStatus.enabled || bcaSnapStatus.enabled || savedQrisInfo?.valid ? ' is-on' : ''}`}
                             >
                               <i aria-hidden="true" />
                               {midtransStatus.enabled
                                 ? `Midtrans ${midtransStatus.mode === 'production' ? 'Live' : 'Sandbox'}`
-                                : savedQrisInfo?.valid
-                                  ? `Terhubung · ${savedQrisInfo.acquirer}`
-                                  : 'Simulasi'}
+                                : bcaSnapStatus.enabled
+                                  ? `BCA SNAP ${bcaSnapStatus.mode === 'production' ? 'Live' : 'Sandbox'}`
+                                  : savedQrisInfo?.valid
+                                    ? `Stiker · ${savedQrisInfo.acquirer}`
+                                    : 'Belum Diatur'}
                             </span>
                           </div>
                           <button
                             type="button"
                             className="sm-ord-btn"
-                            onClick={() => setQrisPanelOpen((v) => !v)}
+                            onClick={() => selectTab('payments')}
                           >
                             <IconQrCode size={14} />
-                            <span>
-                              {qrisPanelOpen
-                                ? 'Tutup'
-                                : midtransStatus.enabled || savedQrisInfo?.valid
-                                  ? 'Pengaturan QRIS'
-                                  : 'Atur QRIS'}
-                            </span>
+                            <span>Atur Gateway</span>
                           </button>
                         </div>
 
                         <div className="sm-inb-ctrl-card__body">
                           <h2>
                             {midtransStatus.enabled
-                              ? `QRIS Midtrans (${midtransStatus.mode === 'production' ? 'Live' : 'Sandbox'})`
-                              : savedQrisInfo?.valid
-                                ? savedQrisInfo.merchantName
-                                : 'Hubungkan QRIS Otomatis'}
+                              ? `Midtrans QRIS (${midtransStatus.mode === 'production' ? 'Live' : 'Sandbox'})`
+                              : bcaSnapStatus.enabled
+                                ? `BCA SNAP BI (${bcaSnapStatus.mode === 'production' ? 'Live' : 'Sandbox'})`
+                                : savedQrisInfo?.valid
+                                  ? savedQrisInfo.merchantName
+                                  : 'Hubungkan Midtrans / BCA'}
                           </h2>
                           <p>
                             {midtransStatus.enabled
-                              ? 'Scan QR langsung otomatis LUNAS & masuk proses racik dalam 1–2 detik tanpa klik kasir.'
-                              : savedQrisInfo?.valid
-                                ? `Nominal otomatis terkunci di Kasir & QR Meja${savedQrisInfo.nmid ? ` · NMID ${savedQrisInfo.nmid}` : ''}.`
-                                : 'Pasang MIDTRANS_SERVER_KEY di Vercel untuk QRIS auto-lunas atau upload stiker QRIS BCA.'}
+                              ? 'Scan QR otomatis lunas & langsung masuk proses racik dalam 1–2 detik.'
+                              : bcaSnapStatus.enabled
+                                ? 'Terhubung langsung ke Open API SNAP BI BCA untuk verifikasi otomatis.'
+                                : savedQrisInfo?.valid
+                                  ? 'Nominal terkunci otomatis via stiker QRIS BCA. Anda bisa pasang key Midtrans/BCA sendiri kapan saja.'
+                                  : 'Masukkan sendiri key Midtrans atau BCA SNAP Anda (terenkripsi AES-256).'}
                           </p>
                         </div>
 
                         <div className="sm-inb-ctrl-card__foot">
                           <span className="sm-inb-ctrl-stat">
-                            {midtransStatus.enabled
-                              ? `Midtrans Auto-LUNAS · Semua Bank & e-Wallet (${midtransStatus.mode === 'production' ? 'Live' : 'Sandbox'})`
-                              : bcaSnapStatus.enabled
-                                ? `SNAP Auto-LUNAS (${bcaSnapStatus.mode === 'production' ? 'Live' : 'Sandbox'})`
-                                : 'EMVCo Dinamis · Langsung masuk rekening BCA'}
+                            Mode aktif:{' '}
+                            {paymentGateways?.activeProvider === 'midtrans'
+                              ? 'Midtrans QRIS'
+                              : paymentGateways?.activeProvider === 'bca_snap'
+                                ? 'BCA SNAP BI'
+                                : paymentGateways?.activeProvider === 'static_qris'
+                                  ? 'Stiker QRIS BCA'
+                                  : 'Otomatis (Midtrans → BCA → Stiker)'}
                           </span>
                         </div>
-
-                        {qrisPanelOpen && (
-                          <form className="sm-adm-qris-form" onSubmit={handleSaveQrisSettings}>
-                            <div className="sm-adm-qris-slot">
-                              <div className="sm-adm-qris-slot__head">
-                                <div>
-                                  <strong>QRIS Utama · Cabang Blok M</strong>
-                                  <small>Dipakai untuk Blok M (dan Wisma Subud jika QRIS Subud dikosongkan)</small>
-                                </div>
-                                <label className="sm-adm-upload-btn sm-adm-upload-btn--apple">
-                                  <IconUpload size={13} />
-                                  <span>
-                                    {decodingQrSlot === 'blok-m' ? 'Membaca QR...' : 'Scan Foto Stiker QRIS'}
-                                  </span>
-                                  <input
-                                    type="file"
-                                    accept="image/*"
-                                    hidden
-                                    onChange={(e) => {
-                                      const f = e.target.files?.[0];
-                                      e.target.value = '';
-                                      handleDecodeQrisPhoto(f, 'blok-m');
-                                    }}
-                                  />
-                                </label>
-                              </div>
-                              <textarea
-                                rows={3}
-                                className="sm-adm-qris-textarea"
-                                placeholder="Paste string QRIS BCA di sini (diawali 000201010211... dan diakhiri 6304XXXX) atau klik Scan Foto Stiker QRIS di atas"
-                                value={qrisDraftBlokM}
-                                onChange={(e) => setQrisDraftBlokM(e.target.value)}
-                              />
-                              {qrisBlokMParsed && (
-                                <div
-                                  className={`sm-adm-qris-valid${qrisBlokMParsed.valid ? ' is-ok' : ' is-err'}`}
-                                >
-                                  {qrisBlokMParsed.valid ? (
-                                    <>
-                                      <div className="sm-adm-qris-valid__meta">
-                                        <strong>
-                                          ✓ QRIS {qrisBlokMParsed.acquirer} Valid · {qrisBlokMParsed.merchantName}
-                                        </strong>
-                                        <span>
-                                          {[
-                                            qrisBlokMParsed.merchantCity,
-                                            qrisBlokMParsed.nmid ? `NMID ${qrisBlokMParsed.nmid}` : '',
-                                          ]
-                                            .filter(Boolean)
-                                            .join(' · ')}{' '}
-                                          · Siap kunci nominal otomatis
-                                        </span>
-                                      </div>
-                                      {qrisTestPreview && (
-                                        <div className="sm-adm-qris-preview">
-                                          <QrCodeSvg
-                                            value={qrisTestPreview.payload}
-                                            size={84}
-                                            darkColor="#111114"
-                                            label="Uji scan QRIS Rp 25.000"
-                                          />
-                                          <span>Test Scan Rp 25.000</span>
-                                        </div>
-                                      )}
-                                    </>
-                                  ) : (
-                                    <span>⚠ {qrisBlokMParsed.error}</span>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-
-                            <div className="sm-adm-qris-slot">
-                              <div className="sm-adm-qris-slot__head">
-                                <div>
-                                  <strong>QRIS Khusus Cabang Wisma Subud (Opsional)</strong>
-                                  <small>Kosongkan jika kedua cabang memakai 1 rekening QRIS BCA yang sama</small>
-                                </div>
-                                <label className="sm-adm-upload-btn sm-adm-upload-btn--apple">
-                                  <IconUpload size={13} />
-                                  <span>
-                                    {decodingQrSlot === 'subud' ? 'Membaca QR...' : 'Scan Foto QRIS Subud'}
-                                  </span>
-                                  <input
-                                    type="file"
-                                    accept="image/*"
-                                    hidden
-                                    onChange={(e) => {
-                                      const f = e.target.files?.[0];
-                                      e.target.value = '';
-                                      handleDecodeQrisPhoto(f, 'subud');
-                                    }}
-                                  />
-                                </label>
-                              </div>
-                              <textarea
-                                rows={2}
-                                className="sm-adm-qris-textarea"
-                                placeholder="Opsional — paste string QRIS BCA Wisma Subud jika berbeda rekening"
-                                value={qrisDraftSubud}
-                                onChange={(e) => setQrisDraftSubud(e.target.value)}
-                              />
-                              {qrisSubudParsed && (
-                                <div
-                                  className={`sm-adm-qris-valid${qrisSubudParsed.valid ? ' is-ok' : ' is-err'}`}
-                                >
-                                  {qrisSubudParsed.valid ? (
-                                    <div className="sm-adm-qris-valid__meta">
-                                      <strong>
-                                        ✓ QRIS {qrisSubudParsed.acquirer} Valid · {qrisSubudParsed.merchantName}
-                                      </strong>
-                                      <span>Khusus transaksi cabang Wisma Subud</span>
-                                    </div>
-                                  ) : (
-                                    <span>⚠ {qrisSubudParsed.error}</span>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-
-                            <div className="sm-adm-qris-slot">
-                              <div className="sm-adm-qris-slot__head">
-                                <div>
-                                  <strong>
-                                    Auto-LUNAS Midtrans QRIS (Direkomendasikan) ·{' '}
-                                    {midtransStatus.enabled
-                                      ? `Aktif (${midtransStatus.mode === 'production' ? 'Production Live' : 'Sandbox'})`
-                                      : 'Menunggu Server Key'}
-                                  </strong>
-                                  <small>
-                                    {midtransStatus.enabled
-                                      ? 'Kasir & /order otomatis membuat QRIS dinamis Midtrans dan langsung LUNAS + masuk proses racik saat pelanggan bayar.'
-                                      : 'Pasang MIDTRANS_SERVER_KEY di Vercel Environment Variables (SB-Mid-server-... untuk Sandbox atau Mid-server-... untuk Live).'}
-                                  </small>
-                                </div>
-                              </div>
-                              <div style={{ fontSize: '0.74rem', color: '#6e6e73', lineHeight: 1.6 }}>
-                                Payment Notification URL (pasang di Midtrans Dashboard → Settings → Payment):{' '}
-                                <code style={{ background: '#ffffff', padding: '2px 7px', borderRadius: 6, color: '#1d1d1f' }}>
-                                  {`${typeof window !== 'undefined' ? window.location.origin : 'https://semampire.vercel.app'}${midtransStatus.webhookPath || '/api/payments/midtrans/notify'}`}
-                                </code>
-                              </div>
-                            </div>
-
-                            <div className="sm-adm-qris-slot">
-                              <div className="sm-adm-qris-slot__head">
-                                <div>
-                                  <strong>
-                                    Cadangan: Auto-LUNAS BCA Open API SNAP BI ·{' '}
-                                    {bcaSnapStatus.enabled
-                                      ? `Aktif (${bcaSnapStatus.mode === 'production' ? 'Production' : 'Sandbox'})`
-                                      : 'Menunggu Env Variable'}
-                                  </strong>
-                                  <small>
-                                    {bcaSnapStatus.enabled
-                                      ? 'Kasir & /order otomatis membuat QR dari BCA SNAP dan berubah LUNAS real-time tanpa klik manual.'
-                                      : `Pasang di Vercel Environment Variables: ${(bcaSnapStatus.missing || []).join(', ')}`}
-                                  </small>
-                                </div>
-                              </div>
-                              <div style={{ fontSize: '0.74rem', color: '#6e6e73', lineHeight: 1.5 }}>
-                                Webhook Callback URL:{' '}
-                                <code style={{ background: '#ffffff', padding: '2px 7px', borderRadius: 6, color: '#1d1d1f' }}>
-                                  {`${typeof window !== 'undefined' ? window.location.origin : 'https://semampire.vercel.app'}${bcaSnapStatus.webhookPath || '/api/v1.0/qr/qr-mpm-notify'}`}
-                                </code>
-                              </div>
-                            </div>
-
-                            <div className="sm-adm-qris-foot">
-                              {savedQrisInfo?.valid ? (
-                                <button
-                                  type="button"
-                                  className="sm-adm-btn-ghost"
-                                  disabled={savingQris}
-                                  onClick={handleResetQrisSettings}
-                                >
-                                  Reset ke Simulasi
-                                </button>
-                              ) : (
-                                <span className="sm-adm-qris-hint">
-                                  Scan <strong>Test Scan Rp 25.000</strong> dengan BCA Mobile / GoPay untuk uji nominal otomatis.
-                                </span>
-                              )}
-                              <button
-                                type="submit"
-                                className="sm-ord-btn sm-ord-btn--primary"
-                                style={{ height: 38, padding: '0 16px' }}
-                                disabled={
-                                  savingQris ||
-                                  (Boolean(qrisDraftBlokM.trim()) && !qrisBlokMParsed?.valid) ||
-                                  (Boolean(qrisDraftSubud.trim()) && !qrisSubudParsed?.valid)
-                                }
-                              >
-                                <IconCheck size={15} /> {savingQris ? 'Menyimpan...' : 'Simpan QRIS BCA'}
-                              </button>
-                            </div>
-                          </form>
-                        )}
                       </div>
 
                       {/* Card 3: Mode Layanan Aplikasi per Cabang (Owner Custom) */}
@@ -3045,6 +3074,707 @@ export function AdminPage() {
                       );
                     })}
                   </ul>
+                </section>
+              )}
+
+              {/* TAB POS 4B: PEMBAYARAN & PAYMENT GATEWAY (KHUSUS OWNER · TERENKRIPSI AES-256-GCM) */}
+              {activeTab === 'payments' && isOwner && (
+                <section className="sm-adm-section">
+                  <header className="sm-adm-head">
+                    <div>
+                      <p className="sm-adm-eyebrow">Khusus Owner · Terenkripsi AES-256-GCM</p>
+                      <h1>Pembayaran &amp; QRIS Gateway</h1>
+                      <p className="sm-adm-head__desc">
+                        Pasang sendiri kunci API Midtrans atau BCA SNAP milik Anda agar pembayaran QRIS di
+                        /order dan /kasir otomatis lunas tanpa campur tangan developer.
+                      </p>
+                    </div>
+                  </header>
+
+                  {/* 1. Active Payment Mode Selector */}
+                  <div className="sm-pay-card">
+                    <div className="sm-pay-card__head">
+                      <div>
+                        <h2>Mode QRIS Aktif di Kasir &amp; Aplikasi</h2>
+                        <p>Pilih jalur pembayaran yang dipakai pelanggan saat menekan Bayar QRIS.</p>
+                      </div>
+                      <span className="sm-pay-enc-pill">Terenkripsi AES-256</span>
+                    </div>
+
+                    <div className="sm-pay-provider-grid" role="group" aria-label="Mode QRIS aktif">
+                      {[
+                        {
+                          id: 'auto',
+                          title: 'Otomatis',
+                          desc: 'Midtrans → BCA SNAP → Stiker',
+                          ready: midtransStatus.enabled || bcaSnapStatus.enabled || Boolean(savedQrisInfo?.valid),
+                        },
+                        {
+                          id: 'midtrans',
+                          title: 'Midtrans QRIS',
+                          desc: midtransStatus.enabled
+                            ? `Aktif · ${midtransStatus.mode === 'production' ? 'Live' : 'Sandbox'}`
+                            : 'Belum diisi key',
+                          ready: midtransStatus.enabled,
+                        },
+                        {
+                          id: 'bca_snap',
+                          title: 'BCA SNAP BI',
+                          desc: bcaSnapStatus.enabled
+                            ? `Aktif · ${bcaSnapStatus.mode === 'production' ? 'Live' : 'Sandbox'}`
+                            : 'Belum diisi key',
+                          ready: bcaSnapStatus.enabled,
+                        },
+                        {
+                          id: 'static_qris',
+                          title: 'Stiker QRIS BCA',
+                          desc: savedQrisInfo?.valid ? savedQrisInfo.merchantName : 'Konfirmasi kasir',
+                          ready: Boolean(savedQrisInfo?.valid),
+                        },
+                      ].map((opt) => {
+                        const isActive = (paymentGateways?.activeProvider || 'auto') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={savingGateway === 'provider'}
+                            className={`sm-pay-provider-btn${isActive ? ' is-active' : ''}`}
+                            aria-pressed={isActive}
+                            onClick={() => handleSelectActiveGateway(opt.id)}
+                          >
+                            <span className="sm-pay-provider-btn__top">
+                              <strong>{opt.title}</strong>
+                              <i className={opt.ready ? 'is-ready' : undefined} aria-hidden="true" />
+                            </span>
+                            <small>{opt.desc}</small>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 2. Gateway Configuration Tabs */}
+                  <div className="sm-pay-seg" role="tablist" aria-label="Pengaturan penyedia pembayaran">
+                    {[
+                      { id: 'midtrans', label: 'Midtrans QRIS' },
+                      { id: 'bca_snap', label: 'BCA SNAP BI' },
+                      { id: 'static_qris', label: 'Stiker QRIS BCA' },
+                    ].map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={gwTab === t.id}
+                        className={`sm-pay-seg__btn${gwTab === t.id ? ' is-active' : ''}`}
+                        onClick={() => {
+                          setGwTab(t.id);
+                          setGatewayTestResult(null);
+                        }}
+                      >
+                        {t.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* TAB A: MIDTRANS QRIS */}
+                  {gwTab === 'midtrans' && (
+                    <form className="sm-pay-card" onSubmit={handleSaveMidtrans}>
+                      <div className="sm-pay-card__head">
+                        <div>
+                          <h2>Midtrans Core API · QRIS Auto-LUNAS</h2>
+                          <p>
+                            Direkomendasikan — daftar online di midtrans.com, aktif 1–3 hari, langsung support
+                            BCA, Mandiri, BRI, BNI, GoPay, OVO, Dana &amp; ShopeePay.
+                          </p>
+                        </div>
+                        <span className={`sm-inb-dot-pill${midtransStatus.enabled ? ' is-on' : ''}`}>
+                          <i aria-hidden="true" />
+                          {midtransStatus.enabled
+                            ? `Terhubung · ${midtransStatus.mode === 'production' ? 'Live' : 'Sandbox'}`
+                            : 'Belum Terhubung'}
+                        </span>
+                      </div>
+
+                      <div className="sm-pay-mode-row">
+                        <span className="sm-pay-label">Lingkungan (Environment)</span>
+                        <div className="sm-inb-svc-seg" role="group" aria-label="Mode Midtrans">
+                          {[
+                            { id: 'sandbox', label: 'Sandbox (Uji Coba)' },
+                            { id: 'production', label: 'Production (Live)' },
+                          ].map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              className={`sm-inb-svc-seg__btn${mtForm.mode === m.id ? ' is-active' : ''}`}
+                              onClick={() => setMtForm((p) => ({ ...p, mode: m.id }))}
+                            >
+                              {m.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="sm-pay-fields">
+                        <div className="sm-pay-field sm-pay-field--full">
+                          <label htmlFor="mt-server-key">
+                            Server Key Midtrans <span>(Wajib · Rahasia)</span>
+                          </label>
+                          {paymentGateways?.midtrans?.hasServerKey && (
+                            <div className="sm-pay-secret-chip">
+                              <span>
+                                ✓ Tersimpan ({paymentGateways.midtrans.source === 'owner_db' ? 'Brankas Owner' : 'Vercel Env'}):{' '}
+                                <code>{paymentGateways.midtrans.serverKeyMask}</code>
+                              </span>
+                              {paymentGateways.midtrans.source === 'owner_db' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleClearGatewaySecret('midtrans', 'clearServerKey', 'Server Key Midtrans')
+                                  }
+                                >
+                                  Hapus
+                                </button>
+                              )}
+                            </div>
+                          )}
+                          <input
+                            id="mt-server-key"
+                            type="password"
+                            autoComplete="off"
+                            className="cw-input"
+                            placeholder={
+                              paymentGateways?.midtrans?.hasServerKey
+                                ? 'Kosongkan untuk pertahankan key lama, atau tempel key baru...'
+                                : mtForm.mode === 'production'
+                                  ? 'Mid-server-xxxxxxxxxxxxxxxxxxxx'
+                                  : 'SB-Mid-server-xxxxxxxxxxxxxxxxxxxx'
+                            }
+                            value={mtForm.serverKey}
+                            onChange={(e) => setMtForm((p) => ({ ...p, serverKey: e.target.value }))}
+                          />
+                        </div>
+
+                        <div className="sm-pay-field">
+                          <label htmlFor="mt-client-key">
+                            Client Key Midtrans <span>(Opsional)</span>
+                          </label>
+                          <input
+                            id="mt-client-key"
+                            type="text"
+                            autoComplete="off"
+                            className="cw-input"
+                            placeholder={
+                              mtForm.mode === 'production'
+                                ? 'Mid-client-xxxxxxxx'
+                                : 'SB-Mid-client-xxxxxxxx'
+                            }
+                            value={mtForm.clientKey}
+                            onChange={(e) => setMtForm((p) => ({ ...p, clientKey: e.target.value }))}
+                          />
+                        </div>
+
+                        <div className="sm-pay-field">
+                          <label htmlFor="mt-acquirer">Acquirer QRIS Midtrans</label>
+                          <select
+                            id="mt-acquirer"
+                            className="cw-select"
+                            value={mtForm.acquirer}
+                            onChange={(e) => setMtForm((p) => ({ ...p, acquirer: e.target.value }))}
+                          >
+                            <option value="gopay">GoPay (Rekomendasi · Semua Bank &amp; e-Wallet)</option>
+                            <option value="airpay shopee">ShopeePay / Airpay</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="sm-pay-webhook-box">
+                        <div>
+                          <span>Payment Notification URL (pasang di Midtrans Dashboard)</span>
+                          <code>
+                            {`${typeof window !== 'undefined' ? window.location.origin : 'https://semampire.vercel.app'}/api/payments/midtrans/notify`}
+                          </code>
+                        </div>
+                        <button
+                          type="button"
+                          className="sm-ord-btn"
+                          onClick={() => handleCopyWebhookUrl('/api/payments/midtrans/notify')}
+                        >
+                          Salin URL
+                        </button>
+                      </div>
+
+                      {gatewayTestResult && gatewayTestResult.provider === 'midtrans' && (
+                        <div className={`sm-pay-test-banner${gatewayTestResult.ok ? ' is-ok' : ' is-err'}`}>
+                          <strong>{gatewayTestResult.ok ? '✓ Koneksi Valid' : '⚠ Koneksi Gagal'}</strong>
+                          <span>{gatewayTestResult.message}</span>
+                        </div>
+                      )}
+
+                      <div className="sm-pay-actions">
+                        <button
+                          type="submit"
+                          className="sm-ord-btn sm-ord-btn--primary"
+                          disabled={savingGateway === 'midtrans'}
+                        >
+                          <IconCheck size={15} />
+                          <span>{savingGateway === 'midtrans' ? 'Menyimpan...' : 'Simpan Midtrans'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="sm-ord-btn"
+                          disabled={testingGateway === 'midtrans' || !midtransStatus.enabled}
+                          onClick={() => handleTestGateway('midtrans')}
+                        >
+                          <IconRefresh size={14} />
+                          <span>{testingGateway === 'midtrans' ? 'Menguji...' : 'Tes Koneksi'}</span>
+                        </button>
+                      </div>
+
+                      <ol className="sm-pay-guide">
+                        <li>
+                          Masuk ke <strong>dashboard.midtrans.com</strong> → pilih mode <strong>Sandbox</strong>{' '}
+                          atau <strong>Production</strong> → buka <strong>Settings → Access Keys</strong> → salin{' '}
+                          <strong>Server Key</strong>.
+                        </li>
+                        <li>
+                          Tempel Server Key di kolom atas lalu klik <strong>Simpan Midtrans</strong> dan{' '}
+                          <strong>Tes Koneksi</strong>.
+                        </li>
+                        <li>
+                          Salin <strong>Payment Notification URL</strong> di atas lalu tempel di Midtrans{' '}
+                          <strong>Settings → Payment</strong> agar status otomatis berubah LUNAS saat pelanggan bayar.
+                        </li>
+                      </ol>
+                    </form>
+                  )}
+
+                  {/* TAB B: BCA OPEN API SNAP BI */}
+                  {gwTab === 'bca_snap' && (
+                    <form className="sm-pay-card" onSubmit={handleSaveBcaSnap}>
+                      <div className="sm-pay-card__head">
+                        <div>
+                          <h2>BCA Open API SNAP BI · QRIS MPM</h2>
+                          <p>
+                            Untuk koneksi langsung ke Bank BCA tanpa perantara (memerlukan kredensial SNAP BI
+                            Production dari cabang BCA).
+                          </p>
+                        </div>
+                        <span className={`sm-inb-dot-pill${bcaSnapStatus.enabled ? ' is-on' : ''}`}>
+                          <i aria-hidden="true" />
+                          {bcaSnapStatus.enabled
+                            ? `Terhubung · ${bcaSnapStatus.mode === 'production' ? 'Live' : 'Sandbox'}`
+                            : 'Belum Lengkap'}
+                        </span>
+                      </div>
+
+                      <div className="sm-pay-mode-row">
+                        <span className="sm-pay-label">Lingkungan BCA SNAP</span>
+                        <div className="sm-inb-svc-seg" role="group" aria-label="Mode BCA SNAP">
+                          {[
+                            { id: 'sandbox', label: 'Sandbox', url: 'https://sandbox.bca.co.id' },
+                            { id: 'production', label: 'Production (Live)', url: 'https://api.klikbca.com' },
+                          ].map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              className={`sm-inb-svc-seg__btn${bcaForm.mode === m.id ? ' is-active' : ''}`}
+                              onClick={() => setBcaForm((p) => ({ ...p, mode: m.id, baseUrl: m.url }))}
+                            >
+                              {m.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="sm-pay-fields">
+                        <div className="sm-pay-field sm-pay-field--full">
+                          <label htmlFor="bca-base-url">Base URL API BCA</label>
+                          <input
+                            id="bca-base-url"
+                            type="url"
+                            className="cw-input"
+                            placeholder="https://api.klikbca.com"
+                            value={bcaForm.baseUrl}
+                            onChange={(e) => setBcaForm((p) => ({ ...p, baseUrl: e.target.value }))}
+                          />
+                        </div>
+
+                        <div className="sm-pay-field">
+                          <label htmlFor="bca-client-id">Client ID</label>
+                          <input
+                            id="bca-client-id"
+                            type="text"
+                            autoComplete="off"
+                            className="cw-input"
+                            placeholder="UUID Client ID dari portal BCA"
+                            value={bcaForm.clientId}
+                            onChange={(e) => setBcaForm((p) => ({ ...p, clientId: e.target.value }))}
+                          />
+                        </div>
+
+                        <div className="sm-pay-field">
+                          <label htmlFor="bca-client-secret">
+                            Client Secret <span>(Rahasia)</span>
+                          </label>
+                          {paymentGateways?.bcaSnap?.hasClientSecret && (
+                            <div className="sm-pay-secret-chip">
+                              <span>
+                                ✓ Tersimpan: <code>{paymentGateways.bcaSnap.clientSecretMask}</code>
+                              </span>
+                              {paymentGateways.bcaSnap.source === 'owner_db' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleClearGatewaySecret('bca_snap', 'clearClientSecret', 'Client Secret BCA')
+                                  }
+                                >
+                                  Hapus
+                                </button>
+                              )}
+                            </div>
+                          )}
+                          <input
+                            id="bca-client-secret"
+                            type="password"
+                            autoComplete="off"
+                            className="cw-input"
+                            placeholder={
+                              paymentGateways?.bcaSnap?.hasClientSecret
+                                ? 'Kosongkan untuk pertahankan...'
+                                : 'Client Secret dari portal BCA'
+                            }
+                            value={bcaForm.clientSecret}
+                            onChange={(e) => setBcaForm((p) => ({ ...p, clientSecret: e.target.value }))}
+                          />
+                        </div>
+
+                        <div className="sm-pay-field">
+                          <label htmlFor="bca-merchant-id">Merchant ID</label>
+                          <input
+                            id="bca-merchant-id"
+                            type="text"
+                            className="cw-input"
+                            placeholder="Mis. 00007100010926"
+                            value={bcaForm.merchantId}
+                            onChange={(e) => setBcaForm((p) => ({ ...p, merchantId: e.target.value }))}
+                          />
+                        </div>
+
+                        <div className="sm-pay-field">
+                          <label htmlFor="bca-partner-id">
+                            X-PARTNER-ID <span>(Opsional · default Merchant ID)</span>
+                          </label>
+                          <input
+                            id="bca-partner-id"
+                            type="text"
+                            className="cw-input"
+                            placeholder="Sama dengan Merchant ID"
+                            value={bcaForm.partnerId}
+                            onChange={(e) => setBcaForm((p) => ({ ...p, partnerId: e.target.value }))}
+                          />
+                        </div>
+
+                        <div className="sm-pay-field">
+                          <label htmlFor="bca-channel-id">Channel ID</label>
+                          <input
+                            id="bca-channel-id"
+                            type="text"
+                            className="cw-input"
+                            placeholder="95251"
+                            value={bcaForm.channelId}
+                            onChange={(e) => setBcaForm((p) => ({ ...p, channelId: e.target.value }))}
+                          />
+                        </div>
+
+                        <div className="sm-pay-field">
+                          <label htmlFor="bca-terminal-id">Terminal ID</label>
+                          <input
+                            id="bca-terminal-id"
+                            type="text"
+                            className="cw-input"
+                            placeholder="A1234567"
+                            value={bcaForm.terminalId}
+                            onChange={(e) => setBcaForm((p) => ({ ...p, terminalId: e.target.value }))}
+                          />
+                        </div>
+
+                        <div className="sm-pay-field sm-pay-field--full">
+                          <label htmlFor="bca-private-key">
+                            RSA Private Key (PEM) <span>(Rahasia · Terenkripsi)</span>
+                          </label>
+                          {paymentGateways?.bcaSnap?.hasPrivateKey && (
+                            <div className="sm-pay-secret-chip">
+                              <span>
+                                ✓ Tersimpan: <code>{paymentGateways.bcaSnap.privateKeyMask}</code>
+                              </span>
+                              {paymentGateways.bcaSnap.source === 'owner_db' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleClearGatewaySecret('bca_snap', 'clearPrivateKey', 'RSA Private Key BCA')
+                                  }
+                                >
+                                  Hapus
+                                </button>
+                              )}
+                            </div>
+                          )}
+                          <textarea
+                            id="bca-private-key"
+                            rows={3}
+                            className="sm-adm-qris-textarea"
+                            placeholder={
+                              paymentGateways?.bcaSnap?.hasPrivateKey
+                                ? 'Kosongkan untuk pertahankan Private Key lama, atau tempel PEM baru...'
+                                : '-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----'
+                            }
+                            value={bcaForm.privateKey}
+                            onChange={(e) => setBcaForm((p) => ({ ...p, privateKey: e.target.value }))}
+                          />
+                        </div>
+
+                        <div className="sm-pay-field sm-pay-field--full">
+                          <label htmlFor="bca-pub-key">
+                            BCA Webhook Public Key (PEM) <span>(Opsional)</span>
+                          </label>
+                          {paymentGateways?.bcaSnap?.hasWebhookPublicKey && (
+                            <div className="sm-pay-secret-chip">
+                              <span>
+                                ✓ Tersimpan: <code>{paymentGateways.bcaSnap.webhookPublicKeyMask}</code>
+                              </span>
+                              {paymentGateways.bcaSnap.source === 'owner_db' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleClearGatewaySecret(
+                                      'bca_snap',
+                                      'clearWebhookPublicKey',
+                                      'Webhook Public Key BCA'
+                                    )
+                                  }
+                                >
+                                  Hapus
+                                </button>
+                              )}
+                            </div>
+                          )}
+                          <textarea
+                            id="bca-pub-key"
+                            rows={2}
+                            className="sm-adm-qris-textarea"
+                            placeholder="Opsional — -----BEGIN PUBLIC KEY----- dari tim API BCA"
+                            value={bcaForm.webhookPublicKey}
+                            onChange={(e) => setBcaForm((p) => ({ ...p, webhookPublicKey: e.target.value }))}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="sm-pay-webhook-box">
+                        <div>
+                          <span>Webhook Callback URL (daftarkan ke BCA API)</span>
+                          <code>
+                            {`${typeof window !== 'undefined' ? window.location.origin : 'https://semampire.vercel.app'}/api/v1.0/qr/qr-mpm-notify`}
+                          </code>
+                        </div>
+                        <button
+                          type="button"
+                          className="sm-ord-btn"
+                          onClick={() => handleCopyWebhookUrl('/api/v1.0/qr/qr-mpm-notify')}
+                        >
+                          Salin URL
+                        </button>
+                      </div>
+
+                      {gatewayTestResult && gatewayTestResult.provider === 'bca_snap' && (
+                        <div className={`sm-pay-test-banner${gatewayTestResult.ok ? ' is-ok' : ' is-err'}`}>
+                          <strong>{gatewayTestResult.ok ? '✓ Token B2B Valid' : '⚠ Koneksi Gagal'}</strong>
+                          <span>{gatewayTestResult.message}</span>
+                        </div>
+                      )}
+
+                      <div className="sm-pay-actions">
+                        <button
+                          type="submit"
+                          className="sm-ord-btn sm-ord-btn--primary"
+                          disabled={savingGateway === 'bca_snap'}
+                        >
+                          <IconCheck size={15} />
+                          <span>{savingGateway === 'bca_snap' ? 'Menyimpan...' : 'Simpan BCA SNAP'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="sm-ord-btn"
+                          disabled={testingGateway === 'bca_snap' || !bcaSnapStatus.enabled}
+                          onClick={() => handleTestGateway('bca_snap')}
+                        >
+                          <IconRefresh size={14} />
+                          <span>{testingGateway === 'bca_snap' ? 'Menguji...' : 'Tes Koneksi BCA'}</span>
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {/* TAB C: STIKER QRIS BCA (EMVCo Dinamis / Cadangan) */}
+                  {gwTab === 'static_qris' && (
+                    <form className="sm-pay-card" onSubmit={handleSaveQrisSettings}>
+                      <div className="sm-pay-card__head">
+                        <div>
+                          <h2>Stiker QRIS BCA · EMVCo Nominal Terkunci</h2>
+                          <p>
+                            Unggah foto stiker QRIS merchant Anda agar nominal tagihan otomatis terkunci. Uang
+                            langsung masuk rekening BCA tanpa MDR tambahan dan otomatis menjadi cadangan jika
+                            gateway belum aktif.
+                          </p>
+                        </div>
+                        <span className={`sm-inb-dot-pill${savedQrisInfo?.valid ? ' is-on' : ''}`}>
+                          <i aria-hidden="true" />
+                          {savedQrisInfo?.valid ? `Aktif · ${savedQrisInfo.acquirer}` : 'Belum Diisi'}
+                        </span>
+                      </div>
+
+                      <div className="sm-adm-qris-slot">
+                        <div className="sm-adm-qris-slot__head">
+                          <div>
+                            <strong>QRIS Utama · Cabang Blok M</strong>
+                            <small>Dipakai untuk Blok M (dan Wisma Subud jika QRIS Subud dikosongkan)</small>
+                          </div>
+                          <label className="sm-adm-upload-btn sm-adm-upload-btn--apple">
+                            <IconUpload size={13} />
+                            <span>
+                              {decodingQrSlot === 'blok-m' ? 'Membaca QR...' : 'Scan Foto Stiker QRIS'}
+                            </span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              hidden
+                              onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                e.target.value = '';
+                                handleDecodeQrisPhoto(f, 'blok-m');
+                              }}
+                            />
+                          </label>
+                        </div>
+                        <textarea
+                          rows={3}
+                          className="sm-adm-qris-textarea"
+                          placeholder="Paste string QRIS BCA di sini (diawali 000201010211... dan diakhiri 6304XXXX) atau klik Scan Foto Stiker QRIS di atas"
+                          value={qrisDraftBlokM}
+                          onChange={(e) => setQrisDraftBlokM(e.target.value)}
+                        />
+                        {qrisBlokMParsed && (
+                          <div className={`sm-adm-qris-valid${qrisBlokMParsed.valid ? ' is-ok' : ' is-err'}`}>
+                            {qrisBlokMParsed.valid ? (
+                              <>
+                                <div className="sm-adm-qris-valid__meta">
+                                  <strong>
+                                    ✓ QRIS {qrisBlokMParsed.acquirer} Valid · {qrisBlokMParsed.merchantName}
+                                  </strong>
+                                  <span>
+                                    {[
+                                      qrisBlokMParsed.merchantCity,
+                                      qrisBlokMParsed.nmid ? `NMID ${qrisBlokMParsed.nmid}` : '',
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ')}{' '}
+                                    · Siap kunci nominal otomatis
+                                  </span>
+                                </div>
+                                {qrisTestPreview && (
+                                  <div className="sm-adm-qris-preview">
+                                    <QrCodeSvg
+                                      value={qrisTestPreview.payload}
+                                      size={84}
+                                      darkColor="#111114"
+                                      label="Uji scan QRIS Rp 25.000"
+                                    />
+                                    <span>Test Scan Rp 25.000</span>
+                                  </div>
+                                )}
+                              </>
+                            ) : (
+                              <span>⚠ {qrisBlokMParsed.error}</span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="sm-adm-qris-slot">
+                        <div className="sm-adm-qris-slot__head">
+                          <div>
+                            <strong>QRIS Khusus Cabang Wisma Subud (Opsional)</strong>
+                            <small>Kosongkan jika kedua cabang memakai 1 rekening QRIS BCA yang sama</small>
+                          </div>
+                          <label className="sm-adm-upload-btn sm-adm-upload-btn--apple">
+                            <IconUpload size={13} />
+                            <span>
+                              {decodingQrSlot === 'subud' ? 'Membaca QR...' : 'Scan Foto QRIS Subud'}
+                            </span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              hidden
+                              onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                e.target.value = '';
+                                handleDecodeQrisPhoto(f, 'subud');
+                              }}
+                            />
+                          </label>
+                        </div>
+                        <textarea
+                          rows={2}
+                          className="sm-adm-qris-textarea"
+                          placeholder="Opsional — paste string QRIS BCA Wisma Subud jika berbeda rekening"
+                          value={qrisDraftSubud}
+                          onChange={(e) => setQrisDraftSubud(e.target.value)}
+                        />
+                        {qrisSubudParsed && (
+                          <div className={`sm-adm-qris-valid${qrisSubudParsed.valid ? ' is-ok' : ' is-err'}`}>
+                            {qrisSubudParsed.valid ? (
+                              <div className="sm-adm-qris-valid__meta">
+                                <strong>
+                                  ✓ QRIS {qrisSubudParsed.acquirer} Valid · {qrisSubudParsed.merchantName}
+                                </strong>
+                                <span>Khusus transaksi cabang Wisma Subud</span>
+                              </div>
+                            ) : (
+                              <span>⚠ {qrisSubudParsed.error}</span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="sm-adm-qris-foot">
+                        {savedQrisInfo?.valid ? (
+                          <button
+                            type="button"
+                            className="sm-adm-btn-ghost"
+                            disabled={savingQris}
+                            onClick={handleResetQrisSettings}
+                          >
+                            Reset ke Simulasi
+                          </button>
+                        ) : (
+                          <span className="sm-adm-qris-hint">
+                            Scan <strong>Test Scan Rp 25.000</strong> dengan BCA Mobile / GoPay untuk uji nominal otomatis.
+                          </span>
+                        )}
+                        <button
+                          type="submit"
+                          className="sm-ord-btn sm-ord-btn--primary"
+                          style={{ height: 38, padding: '0 16px' }}
+                          disabled={
+                            savingQris ||
+                            (Boolean(qrisDraftBlokM.trim()) && !qrisBlokMParsed?.valid) ||
+                            (Boolean(qrisDraftSubud.trim()) && !qrisSubudParsed?.valid)
+                          }
+                        >
+                          <IconCheck size={15} /> {savingQris ? 'Menyimpan...' : 'Simpan Stiker QRIS'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
                 </section>
               )}
 

@@ -26,23 +26,38 @@ export function normalizePem(raw, defaultLabel = 'PRIVATE KEY') {
   return `-----BEGIN ${label}-----\n${wrapped}\n-----END ${label}-----`;
 }
 
-export function getBcaSnapConfig() {
-  const baseUrl = String(process.env.BCA_SNAP_BASE_URL || DEFAULT_SANDBOX_URL)
+export function getBcaSnapConfig(override = null) {
+  const ov = override && typeof override === 'object' ? override : {};
+  const defaultByMode =
+    ov.mode === 'production'
+      ? 'https://api.klikbca.com'
+      : ov.mode === 'sandbox'
+        ? DEFAULT_SANDBOX_URL
+        : process.env.BCA_SNAP_BASE_URL || DEFAULT_SANDBOX_URL;
+  const baseUrl = String(ov.baseUrl || defaultByMode)
     .trim()
     .replace(/\/+$/, '');
-  const clientId = String(process.env.BCA_SNAP_CLIENT_ID || '').trim();
-  const clientSecret = String(process.env.BCA_SNAP_CLIENT_SECRET || '').trim();
-  const privateKey = normalizePem(process.env.BCA_SNAP_PRIVATE_KEY || '', 'PRIVATE KEY');
-  const isProduction = /api\.klikbca\.com/i.test(baseUrl) && !/devapi|sandbox/i.test(baseUrl);
-  const rawChannelId = String(process.env.BCA_SNAP_CHANNEL_ID || '95251').trim();
+  const clientId = String(ov.clientId || process.env.BCA_SNAP_CLIENT_ID || '').trim();
+  const clientSecret = String(ov.clientSecret || process.env.BCA_SNAP_CLIENT_SECRET || '').trim();
+  const privateKey = normalizePem(ov.privateKey || process.env.BCA_SNAP_PRIVATE_KEY || '', 'PRIVATE KEY');
+  const isProduction =
+    ov.mode === 'production'
+      ? true
+      : ov.mode === 'sandbox'
+        ? false
+        : /api\.klikbca\.com/i.test(baseUrl) && !/devapi|sandbox/i.test(baseUrl);
+  const rawChannelId = String(ov.channelId || process.env.BCA_SNAP_CHANNEL_ID || '95251').trim();
   const channelId = !isProduction && rawChannelId === '95221' ? '95251' : rawChannelId;
-  const rawMerchantId = String(process.env.BCA_SNAP_MERCHANT_ID || '').trim();
+  const rawMerchantId = String(ov.merchantId || process.env.BCA_SNAP_MERCHANT_ID || '').trim();
   const merchantId = !isProduction && rawMerchantId === '00007100010926' ? '123456789' : rawMerchantId;
-  const rawTerminalId = String(process.env.BCA_SNAP_TERMINAL_ID || 'A1234567').trim();
+  const rawTerminalId = String(ov.terminalId || process.env.BCA_SNAP_TERMINAL_ID || 'A1234567').trim();
   const terminalId = !isProduction && rawTerminalId === 'A01' ? 'A1234567' : rawTerminalId;
   // BCA QRIS MPM Merchant Reguler requires X-PARTNER-ID === merchantId (error 4044718 if mismatched)
-  const partnerId = String(process.env.BCA_SNAP_PARTNER_ID || merchantId || clientId).trim();
-  const webhookPublicKey = normalizePem(process.env.BCA_SNAP_WEBHOOK_PUBLIC_KEY || '', 'PUBLIC KEY');
+  const partnerId = String(ov.partnerId || process.env.BCA_SNAP_PARTNER_ID || merchantId || clientId).trim();
+  const webhookPublicKey = normalizePem(
+    ov.webhookPublicKey || process.env.BCA_SNAP_WEBHOOK_PUBLIC_KEY || '',
+    'PUBLIC KEY'
+  );
 
   const missing = [];
   if (!clientId) missing.push('BCA_SNAP_CLIENT_ID');
@@ -66,8 +81,8 @@ export function getBcaSnapConfig() {
   };
 }
 
-export function getBcaSnapPublicStatus() {
-  const cfg = getBcaSnapConfig();
+export function getBcaSnapPublicStatus(override = null) {
+  const cfg = getBcaSnapConfig(override);
   return {
     enabled: cfg.configured,
     mode: cfg.mode,
@@ -211,8 +226,9 @@ export async function generateBcaDynamicQris({
   partnerReferenceNo,
   amount,
   validityMinutes = 10,
+  override = null,
 }) {
-  const cfg = getBcaSnapConfig();
+  const cfg = getBcaSnapConfig(override);
   const cleanAmount = Math.max(1, Math.round(Number(amount) || 0));
   const validUntilDate = new Date(Date.now() + Math.min(120, Math.max(5, validityMinutes)) * 60000);
   const payload = {
@@ -273,8 +289,12 @@ export async function generateBcaDynamicQris({
  * Queries real-time payment status of a generated BCA QRIS (Service Code 51).
  * SNAP BI latestTransactionStatus '00' = Paid / Success.
  */
-export async function queryBcaQrisStatus({ originalPartnerReferenceNo, originalReferenceNo = '' }) {
-  const cfg = getBcaSnapConfig();
+export async function queryBcaQrisStatus({
+  originalPartnerReferenceNo,
+  originalReferenceNo = '',
+  override = null,
+}) {
+  const cfg = getBcaSnapConfig(override);
   const payload = {
     originalPartnerReferenceNo,
     ...(originalReferenceNo ? { originalReferenceNo } : {}),
@@ -304,8 +324,8 @@ export async function queryBcaQrisStatus({ originalPartnerReferenceNo, originalR
  * Verifies incoming BCA SNAP QRIS Notify webhook signature when a verification key is configured.
  * Supports asymmetric RSA verification (BCA Public Key) or symmetric HMAC-SHA512 fallback.
  */
-export function verifyBcaNotifySignature({ req, rawBody, endpointPath }) {
-  const cfg = getBcaSnapConfig();
+export function verifyBcaNotifySignature({ req, rawBody, endpointPath, override = null }) {
+  const cfg = getBcaSnapConfig(override);
   const incomingSig = String(req.headers['x-signature'] || '').trim();
   const timestamp = String(req.headers['x-timestamp'] || '').trim();
   const authHeader = String(req.headers.authorization || '').trim();
@@ -353,4 +373,34 @@ export function verifyBcaNotifySignature({ req, rawBody, endpointPath }) {
   }
 
   return { valid: false, reason: 'Signature X-SIGNATURE webhook BCA tidak valid.' };
+}
+
+/**
+ * Live connectivity test for BCA SNAP BI: requests a B2B Access Token using RSA-SHA256.
+ */
+export async function testBcaSnapConnection(override = null) {
+  const cfg = getBcaSnapConfig(override);
+  if (!cfg.configured) {
+    return {
+      ok: false,
+      mode: cfg.mode,
+      message: `Konfigurasi BCA SNAP belum lengkap (${cfg.missing.join(', ')}).`,
+    };
+  }
+  try {
+    tokenCache = { token: '', expiresAt: 0, baseUrl: '', clientId: '' };
+    await getBcaB2bToken(cfg);
+    return {
+      ok: true,
+      mode: cfg.mode,
+      message: `Terhubung ke BCA SNAP ${cfg.mode === 'production' ? 'Production (Live)' : 'Sandbox'}! B2B Access Token berhasil diverifikasi.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      mode: cfg.mode,
+      httpStatus: err?.bcaHttpStatus || err?.status || 502,
+      message: err?.bcaMessage || err?.message || 'Gagal mengambil token B2B BCA SNAP.',
+    };
+  }
 }

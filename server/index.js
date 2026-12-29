@@ -17,16 +17,25 @@ import {
 import { getMailerStatus, isValidEmail, sendInquiryReplyEmail } from './mailer.js';
 import {
   generateBcaDynamicQris,
+  getBcaSnapConfig,
   getBcaSnapPublicStatus,
   queryBcaQrisStatus,
+  testBcaSnapConnection,
   verifyBcaNotifySignature,
 } from './bcaSnap.js';
 import {
   createMidtransDynamicQris,
+  getMidtransConfig,
   getMidtransPublicStatus,
   queryMidtransQrisStatus,
+  testMidtransConnection,
   verifyMidtransSignature,
 } from './midtrans.js';
+import {
+  loadPaymentGatewayRuntime,
+  sanitizePaymentVaultForOwner,
+  savePaymentVault,
+} from './paymentVault.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UPLOADS_DIR = path.resolve(__dirname, '../public/uploads');
@@ -1440,8 +1449,11 @@ export async function handleRequest(req, res) {
       ),
       getFeatureFlags(pool),
     ]);
-    const bcaSnap = getBcaSnapPublicStatus();
-    const midtrans = getMidtransPublicStatus();
+    const gw = await loadPaymentGatewayRuntime(pool);
+    const bcaSnap = getBcaSnapPublicStatus(gw.bcaSnapOverride);
+    const midtrans = getMidtransPublicStatus(gw.midtransOverride);
+    const allowMidtrans = gw.activeProvider === 'auto' || gw.activeProvider === 'midtrans';
+    const allowBcaSnap = gw.activeProvider === 'auto' || gw.activeProvider === 'bca_snap';
     return sendJson(
       req,
       res,
@@ -1450,8 +1462,9 @@ export async function handleRequest(req, res) {
         products: menuRes.rows,
         tables: tablesRes.rows,
         features,
-        midtrans: { enabled: midtrans.enabled, mode: midtrans.mode },
-        bcaSnap: { enabled: bcaSnap.enabled, mode: bcaSnap.mode },
+        paymentProvider: gw.activeProvider,
+        midtrans: { enabled: allowMidtrans && midtrans.enabled, mode: midtrans.mode },
+        bcaSnap: { enabled: allowBcaSnap && bcaSnap.enabled, mode: bcaSnap.mode },
       },
       { 'Cache-Control': 'no-store' }
     );
@@ -1459,15 +1472,17 @@ export async function handleRequest(req, res) {
 
   // --- MIDTRANS CORE API: DYNAMIC QRIS GENERATE, STATUS POLL & AUTO-LUNAS WEBHOOK ---
   if (method === 'GET' && pathname === '/api/payments/midtrans/status') {
-    const st = getMidtransPublicStatus();
+    const gw = await loadPaymentGatewayRuntime(pool);
+    const st = getMidtransPublicStatus(gw.midtransOverride);
     return sendJson(req, res, 200, { enabled: st.enabled, mode: st.mode }, { 'Cache-Control': 'no-store' });
   }
 
   if (method === 'POST' && pathname === '/api/payments/midtrans/qris') {
-    const st = getMidtransPublicStatus();
+    const gw = await loadPaymentGatewayRuntime(pool);
+    const st = getMidtransPublicStatus(gw.midtransOverride);
     if (!st.enabled) {
       return sendJson(req, res, 503, {
-        error: 'Midtrans belum dikonfigurasi di environment server (MIDTRANS_SERVER_KEY).',
+        error: 'Midtrans belum dikonfigurasi. Isi Server Key di menu Owner → Pembayaran & QRIS.',
         code: 'MIDTRANS_NOT_CONFIGURED',
       });
     }
@@ -1487,6 +1502,7 @@ export async function handleRequest(req, res) {
         customerName,
         outletSlug,
         expiryMinutes: 10,
+        override: gw.midtransOverride,
       });
     } catch (err) {
       return sendJson(
@@ -1558,9 +1574,10 @@ export async function handleRequest(req, res) {
     }
 
     // Active Midtrans GET /v2/{order_id}/status inquiry fallback (works even if webhook is delayed or on localhost)
-    if (getMidtransPublicStatus().enabled && rec.status === 'pending') {
+    const gw = await loadPaymentGatewayRuntime(pool);
+    if (getMidtransPublicStatus(gw.midtransOverride).enabled && rec.status === 'pending') {
       try {
-        const q = await queryMidtransQrisStatus(rec.partner_ref);
+        const q = await queryMidtransQrisStatus(rec.partner_ref, gw.midtransOverride);
         if (q.paid) {
           const { rows: updated } = await pool.query(
             `UPDATE qris_payments
@@ -1650,12 +1667,19 @@ export async function handleRequest(req, res) {
 
   // Official Midtrans Payment Notification Webhook (SHA-512 signature verified)
   if (method === 'POST' && pathname === '/api/payments/midtrans/notify') {
+    const gw = await loadPaymentGatewayRuntime(pool);
     const body = await readBody(req);
     const orderId = String(body.order_id || '').trim();
     const statusCode = String(body.status_code || '').trim();
     const grossAmount = String(body.gross_amount || '').trim();
     const signatureKey = String(body.signature_key || '').trim();
-    const sigCheck = verifyMidtransSignature({ orderId, statusCode, grossAmount, signatureKey });
+    const sigCheck = verifyMidtransSignature({
+      orderId,
+      statusCode,
+      grossAmount,
+      signatureKey,
+      override: gw.midtransOverride,
+    });
     if (!sigCheck.valid) {
       return sendJson(req, res, 403, { ok: false, error: sigCheck.reason });
     }
@@ -1708,15 +1732,17 @@ export async function handleRequest(req, res) {
 
   // --- BCA OPEN API SNAP BI: QRIS MPM GENERATE, QUERY & AUTO-LUNAS WEBHOOK ---
   if (method === 'GET' && pathname === '/api/payments/bca/status') {
-    const st = getBcaSnapPublicStatus();
+    const gw = await loadPaymentGatewayRuntime(pool);
+    const st = getBcaSnapPublicStatus(gw.bcaSnapOverride);
     return sendJson(req, res, 200, { enabled: st.enabled, mode: st.mode }, { 'Cache-Control': 'no-store' });
   }
 
   if (method === 'POST' && pathname === '/api/payments/bca/qris') {
-    const st = getBcaSnapPublicStatus();
+    const gw = await loadPaymentGatewayRuntime(pool);
+    const st = getBcaSnapPublicStatus(gw.bcaSnapOverride);
     if (!st.enabled) {
       return sendJson(req, res, 503, {
-        error: 'BCA SNAP BI belum dikonfigurasi di environment server.',
+        error: 'BCA SNAP BI belum dikonfigurasi. Isi kredensial di menu Owner → Pembayaran & QRIS.',
         code: 'BCA_SNAP_NOT_CONFIGURED',
       });
     }
@@ -1735,6 +1761,7 @@ export async function handleRequest(req, res) {
         amount,
         validityMinutes: 10,
         outletSlug,
+        override: gw.bcaSnapOverride,
       });
     } catch (err) {
       return sendJson(
@@ -1805,11 +1832,13 @@ export async function handleRequest(req, res) {
     }
 
     // Active SNAP Inquiry fallback when webhook has not arrived yet
-    if (getBcaSnapPublicStatus().enabled) {
+    const gw = await loadPaymentGatewayRuntime(pool);
+    if (getBcaSnapPublicStatus(gw.bcaSnapOverride).enabled) {
       try {
         const q = await queryBcaQrisStatus({
           originalPartnerReferenceNo: rec.partner_ref,
           originalReferenceNo: rec.bca_ref,
+          override: gw.bcaSnapOverride,
         });
         if (q.paid) {
           const { rows: updated } = await pool.query(
@@ -1861,8 +1890,14 @@ export async function handleRequest(req, res) {
     method === 'POST' &&
     (pathname === '/api/v1.0/qr/qr-mpm-notify' || pathname === '/openapi/v1.0/qr/qr-mpm-notify')
   ) {
+    const gw = await loadPaymentGatewayRuntime(pool);
     const rawBody = await readRawBody(req);
-    const sigCheck = verifyBcaNotifySignature({ req, rawBody, endpointPath: pathname });
+    const sigCheck = verifyBcaNotifySignature({
+      req,
+      rawBody,
+      endpointPath: pathname,
+      override: gw.bcaSnapOverride,
+    });
     if (!sigCheck.valid) {
       return sendJson(req, res, 401, {
         responseCode: '4015200',
@@ -2354,7 +2389,14 @@ export async function handleRequest(req, res) {
         "SELECT COUNT(*)::int AS cnt, COALESCE(SUM(total), 0)::int AS total FROM orders WHERE payment_method = 'staff_tab' AND payment_paid = FALSE AND status NOT IN ('voided', 'refunded', 'open_bill')"
       ),
     ]);
-    const enrichedProducts = await attachRecipeSummaries(prodRes.rows, isOwner);
+    const [enrichedProducts, gw] = await Promise.all([
+      attachRecipeSummaries(prodRes.rows, isOwner),
+      loadPaymentGatewayRuntime(pool),
+    ]);
+    const mtCfg = getMidtransConfig(gw.midtransOverride);
+    const bcaCfg = getBcaSnapConfig(gw.bcaSnapOverride);
+    const mtPub = getMidtransPublicStatus(gw.midtransOverride);
+    const bcaPub = getBcaSnapPublicStatus(gw.bcaSnapOverride);
     return sendJson(req, res, 200, {
       landing: settings.landing,
       outlets: settings.outlets,
@@ -2364,10 +2406,9 @@ export async function handleRequest(req, res) {
       ingredients: ingRes.rows.map((i) => sanitizeIngredientRow(i, isOwner)),
       inquiries: inqRes.rows,
       emailDelivery: getMailerStatus(),
-      midtransStatus: isOwner
-        ? getMidtransPublicStatus()
-        : { enabled: getMidtransPublicStatus().enabled, mode: getMidtransPublicStatus().mode },
-      bcaSnapStatus: isOwner ? getBcaSnapPublicStatus() : { enabled: getBcaSnapPublicStatus().enabled, mode: getBcaSnapPublicStatus().mode },
+      paymentGateways: isOwner ? sanitizePaymentVaultForOwner(gw, mtCfg, bcaCfg) : null,
+      midtransStatus: isOwner ? mtPub : { enabled: mtPub.enabled, mode: mtPub.mode },
+      bcaSnapStatus: isOwner ? bcaPub : { enabled: bcaPub.enabled, mode: bcaPub.mode },
       stats: {
         ordersToday: revRes.rows[0]?.orders_today || 0,
         revenueToday: isOwner ? revRes.rows[0]?.revenue_today || 0 : null,
@@ -2381,6 +2422,42 @@ export async function handleRequest(req, res) {
         totalJournal: Array.isArray(settings.journal) ? settings.journal.length : 0,
       },
     });
+  }
+
+  // --- OWNER-ONLY ENCRYPTED PAYMENT GATEWAY VAULT (Midtrans & BCA SNAP) ---
+  if (method === 'GET' && pathname === '/api/admin/payment-gateways') {
+    if (!requireRole(user, ['owner'], req, res)) return;
+    const gw = await loadPaymentGatewayRuntime(pool, { bypassCache: true });
+    const mtCfg = getMidtransConfig(gw.midtransOverride);
+    const bcaCfg = getBcaSnapConfig(gw.bcaSnapOverride);
+    return sendJson(req, res, 200, {
+      paymentGateways: sanitizePaymentVaultForOwner(gw, mtCfg, bcaCfg),
+    });
+  }
+
+  if (method === 'PUT' && pathname === '/api/admin/payment-gateways') {
+    if (!requireRole(user, ['owner'], req, res)) return;
+    const body = await readBody(req);
+    const gw = await savePaymentVault(pool, body || {}, user.id);
+    const mtCfg = getMidtransConfig(gw.midtransOverride);
+    const bcaCfg = getBcaSnapConfig(gw.bcaSnapOverride);
+    broadcastSse('cms-updated', { key: 'payment_gateways' });
+    return sendJson(req, res, 200, {
+      ok: true,
+      paymentGateways: sanitizePaymentVaultForOwner(gw, mtCfg, bcaCfg),
+    });
+  }
+
+  if (method === 'POST' && pathname === '/api/admin/payment-gateways/test') {
+    if (!requireRole(user, ['owner'], req, res)) return;
+    const body = await readBody(req);
+    const provider = body?.provider === 'bca_snap' ? 'bca_snap' : 'midtrans';
+    const gw = await loadPaymentGatewayRuntime(pool, { bypassCache: true });
+    const result =
+      provider === 'bca_snap'
+        ? await testBcaSnapConnection(gw.bcaSnapOverride)
+        : await testMidtransConnection(gw.midtransOverride);
+    return sendJson(req, res, 200, { provider, ...result });
   }
 
   const adminSettingsMatch = pathname.match(/^\/api\/admin\/settings\/(landing|outlets|journal|features)$/);
