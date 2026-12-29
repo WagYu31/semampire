@@ -48,7 +48,8 @@ const MOBILE_CAT_LABELS = {
   'non-coffee': 'Non Coffee',
   pastry: 'Pastry',
 };
-const QUICK_NOTES = ['Less Ice', 'Less Sugar', 'Normal Ice', 'No Sugar', 'Hot'];
+const QUICK_NOTES_DRINK = ['Less Ice', 'Less Sugar', 'Normal Ice', 'No Sugar', 'Hot'];
+const QUICK_NOTES_PASTRY = ['Hangatkan', 'Potong Dua', 'Bungkus Terpisah', 'Tanpa Alat Makan'];
 const STATUS_STEPS = ['new', 'preparing', 'ready', 'completed'];
 const GUEST_ORDER_IDS_KEY = 'sm_guest_order_ids_v1';
 const ORDER_CATALOG_CACHE_KEY = 'sm_order_catalog_cache_v1';
@@ -880,10 +881,15 @@ export function TableOrderPage() {
 
   const liveCart = useMemo(
     () =>
-      cart.map((item) => ({
-        ...item,
-        price: productById[item.id]?.price ?? item.price,
-      })),
+      cart.map((item) => {
+        const prod = productById[item.id];
+        return {
+          ...item,
+          price: prod?.price ?? item.price,
+          thumbnail: prod?.thumbnail || prod?.image || item.thumbnail || '',
+          catSlug: prod?.catSlug || item.catSlug || 'coffee',
+        };
+      }),
     [cart, productById]
   );
 
@@ -1008,7 +1014,7 @@ export function TableOrderPage() {
     if (submitting) return;
     const trimmedName = customerName.trim();
     if (isPickupMode && !trimmedName) {
-      setSubmitError('Masukkan nama Anda agar barista bisa memanggil saat pesanan siap di bar.');
+      setSubmitError('Mohon masukkan nama pemesan untuk panggilan saat pesanan siap.');
       return;
     }
     setSubmitting(true);
@@ -1149,7 +1155,7 @@ export function TableOrderPage() {
     setSubmitError('');
     const trimmedName = customerName.trim();
     if (isPickupMode && !trimmedName) {
-      setSubmitError('Masukkan nama Anda agar barista bisa memanggil saat pesanan siap di bar.');
+      setSubmitError('Mohon masukkan nama pemesan untuk panggilan saat pesanan siap.');
       return;
     }
     const orderNum = generateOrderNumber(loadOrders());
@@ -2311,7 +2317,7 @@ export function TableOrderPage() {
                     : `Meja ${tableNumber} · ${OUTLET_LABELS[activeOutletSlug] || 'Blok M'}`}
                 </p>
                 <h1 id="to-dialog-title" className="cw-to-dialog__title">
-                  {sheetStep === 'qris' ? 'Bayar dengan QRIS' : 'Konfirmasi Pesanan'}
+                  {sheetStep === 'qris' ? 'Pembayaran QRIS' : 'Ringkasan Pesanan'}
                 </h1>
               </div>
               <button
@@ -2335,87 +2341,119 @@ export function TableOrderPage() {
 
           {sheetStep === 'review' && (
             <div className="cw-to-review">
-              <ul className="cw-to-review__items" role="list">
-                {liveCart.map((item) => {
-                  const isEditing = editingNoteId === item.id;
-                  return (
-                    <li key={item.id} className="cw-to-review__item">
-                      <div className="cw-to-review__row">
-                        <div>
-                          <p className="cw-to-review__name">{item.name}</p>
-                          <p className="cw-to-review__price">{formatIDR(item.price * item.qty)}</p>
-                          {item.note && !isEditing && (
-                            <p className="cw-to-review__note">{item.note}</p>
-                          )}
-                        </div>
-                        <div className="cw-to-stepper">
-                          <button
-                            type="button"
-                            aria-label={`Kurangi ${item.name}`}
-                            onClick={() => updateQty(item.id, -1)}
-                          >
-                            {item.qty === 1 ? <IconTrash size={13} /> : <IconMinus size={13} />}
-                          </button>
-                          <span>{item.qty}</span>
-                          <button
-                            type="button"
-                            aria-label={`Tambah ${item.name}`}
-                            onClick={() => updateQty(item.id, 1)}
-                          >
-                            <IconPlus size={13} />
-                          </button>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        className="cw-to-note-btn"
-                        onClick={() => setEditingNoteId(isEditing ? null : item.id)}
-                      >
-                        {item.note ? 'Ubah catatan' : '+ Catatan (Less Ice / Less Sugar)'}
-                      </button>
-
-                      {isEditing && (
-                        <div className="cw-to-note-box">
-                          <div className="cw-to-note-chips">
-                            {QUICK_NOTES.map((preset) => (
-                              <button
-                                key={preset}
-                                type="button"
-                                onClick={() =>
-                                  updateNote(
-                                    item.id,
-                                    item.note ? `${item.note}, ${preset}` : preset
-                                  )
-                                }
-                              >
-                                {preset}
-                              </button>
-                            ))}
+              <div className="cw-to-review__card">
+                <ul className="cw-to-review__items" role="list">
+                  {liveCart.map((item) => {
+                    const isEditing = editingNoteId === item.id;
+                    const isPastry = item.catSlug === 'pastry';
+                    const quickNotes = isPastry ? QUICK_NOTES_PASTRY : QUICK_NOTES_DRINK;
+                    return (
+                      <li key={item.id} className="cw-to-review__item">
+                        <div className="cw-to-review__row">
+                          <div className="cw-to-review__lead">
+                            {item.thumbnail && (
+                              <img
+                                src={item.thumbnail}
+                                alt=""
+                                width={48}
+                                height={48}
+                                className="cw-to-review__thumb"
+                              />
+                            )}
+                            <div className="cw-to-review__meta">
+                              <p className="cw-to-review__name">{item.name}</p>
+                              <p className="cw-to-review__price">{formatIDR(item.price * item.qty)}</p>
+                              {item.note && !isEditing && (
+                                <p className="cw-to-review__note">Catatan: {item.note}</p>
+                              )}
+                            </div>
                           </div>
-                          <input
-                            type="text"
-                            placeholder="Catatan untuk barista..."
-                            value={item.note}
-                            onChange={(e) => updateNote(item.id, e.target.value)}
-                            maxLength={60}
-                          />
+                          <div className="cw-to-stepper cw-to-stepper--subtle">
+                            <button
+                              type="button"
+                              aria-label={`Kurangi ${item.name}`}
+                              onClick={() => updateQty(item.id, -1)}
+                            >
+                              {item.qty === 1 ? <IconTrash size={13} /> : <IconMinus size={13} />}
+                            </button>
+                            <span>{item.qty}</span>
+                            <button
+                              type="button"
+                              aria-label={`Tambah ${item.name}`}
+                              onClick={() => updateQty(item.id, 1)}
+                            >
+                              <IconPlus size={13} />
+                            </button>
+                          </div>
                         </div>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
 
-              <div className="cw-field">
-                <label htmlFor="to-customer-name" className="cw-field__label">
-                  {isPickupMode ? 'Nama Anda (wajib dipanggil barista)' : 'Nama Anda (opsional)'}
-                </label>
+                        <button
+                          type="button"
+                          className="cw-to-note-btn"
+                          onClick={() => setEditingNoteId(isEditing ? null : item.id)}
+                        >
+                          {isEditing
+                            ? 'Selesai'
+                            : item.note
+                              ? 'Ubah catatan'
+                              : '+ Tambah catatan'}
+                        </button>
+
+                        {isEditing && (
+                          <div className="cw-to-note-box">
+                            <div className="cw-to-note-chips">
+                              {quickNotes.map((preset) => (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  onClick={() =>
+                                    updateNote(
+                                      item.id,
+                                      item.note ? `${item.note}, ${preset}` : preset
+                                    )
+                                  }
+                                >
+                                  {preset}
+                                </button>
+                              ))}
+                            </div>
+                            <input
+                              type="text"
+                              placeholder={
+                                isPastry
+                                  ? 'Catatan pesanan (mis. hangatkan)...'
+                                  : 'Catatan untuk barista (mis. less ice)...'
+                              }
+                              value={item.note}
+                              onChange={(e) => updateNote(item.id, e.target.value)}
+                              maxLength={60}
+                            />
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+
+              <div className="cw-to-field-group">
+                <div className="cw-to-field-head">
+                  <label htmlFor="to-customer-name" className="cw-to-field-label">
+                    Nama Pemesan
+                  </label>
+                  <span className={isPickupMode ? 'cw-to-field-req' : 'cw-to-field-opt'}>
+                    {isPickupMode ? 'Wajib diisi' : 'Opsional'}
+                  </span>
+                </div>
                 <input
                   id="to-customer-name"
                   type="text"
-                  className="cw-input"
-                  placeholder={isPickupMode ? 'Mis. Raka (dipanggil di bar)' : `Mis. Budi (Meja ${tableNumber})`}
+                  className="cw-to-input-clean"
+                  placeholder={
+                    isPickupMode
+                      ? 'Masukkan nama untuk panggilan pesanan'
+                      : `Masukkan nama Anda (Meja ${tableNumber})`
+                  }
                   value={customerName}
                   onChange={(e) => setCustomerName(e.target.value)}
                   required={isPickupMode}
@@ -2424,32 +2462,38 @@ export function TableOrderPage() {
               </div>
 
               <div className="cw-to-pay-section">
-                <div className="cw-to-pay-banner" role="note" aria-label="Metode pembayaran QRIS">
-                  <span className="cw-to-pay-banner__icon" aria-hidden="true">
-                    <IconQrCode size={18} />
-                  </span>
-                  <div className="cw-to-pay-banner__copy">
-                    <strong>Pembayaran via QRIS</strong>
-                    <small>Scan dari HP · Semua bank &amp; e-wallet</small>
+                <span className="cw-to-section-caption">Metode Pembayaran</span>
+                <div className="cw-to-pay-card" role="note" aria-label="Metode pembayaran QRIS">
+                  <div className="cw-to-pay-card__top">
+                    <span className="cw-to-pay-card__icon" aria-hidden="true">
+                      <IconQrCode size={18} />
+                    </span>
+                    <div className="cw-to-pay-card__copy">
+                      <strong>QRIS</strong>
+                      <small>Semua mobile banking &amp; e-wallet</small>
+                    </div>
+                    <span className="cw-to-pay-card__status">
+                      <IconCheck size={12} />
+                      <span>Aktif</span>
+                    </span>
                   </div>
-                  <span className="cw-to-pay-banner__tag">Wajib</span>
+                  <p className="cw-to-pay-card__foot">
+                    Pembayaran tunai dan kartu tersedia langsung di kasir.
+                  </p>
                 </div>
-                <p className="cw-to-pay-offline-note">
-                  Ingin bayar tunai atau kartu? Silakan pesan langsung di kasir.
-                </p>
               </div>
 
-              <dl className="cw-to-totals">
+              <dl className="cw-to-totals cw-to-totals--card">
                 <div>
                   <dt>Subtotal</dt>
                   <dd>{formatIDR(totals.subtotal)}</dd>
                 </div>
                 <div>
-                  <dt>PB1 (10%)</dt>
+                  <dt>Pajak PB1 (10%)</dt>
                   <dd>{formatIDR(totals.tax)}</dd>
                 </div>
                 <div className="cw-to-totals__grand">
-                  <dt>Total Bayar</dt>
+                  <dt>Total Pembayaran</dt>
                   <dd>{formatIDR(totals.total)}</dd>
                 </div>
               </dl>
@@ -2461,8 +2505,8 @@ export function TableOrderPage() {
                 onClick={handleProceedPayment}
               >
                 {submitting
-                  ? 'Menyiapkan QRIS...'
-                  : `Bayar QRIS · ${formatIDR(totals.total)}`}
+                  ? 'Menyiapkan Kode QRIS...'
+                  : `Bayar via QRIS · ${formatIDR(totals.total)}`}
               </button>
             </div>
           )}
