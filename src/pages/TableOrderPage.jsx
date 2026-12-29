@@ -352,7 +352,6 @@ export function TableOrderPage() {
   const [submitting, setSubmitting] = useState(false);
 
   const [sheetStep, setSheetStep] = useState('closed'); // 'closed' | 'review' | 'qris'
-  const [payMethod, setPayMethod] = useState('qris'); // 'qris' | 'pay_at_counter'
   const [pendingOrderNumber, setPendingOrderNumber] = useState('');
   const [qrisCountdown, setQrisCountdown] = useState(300);
 
@@ -687,7 +686,6 @@ export function TableOrderPage() {
       if (pendingReviewAfterTable) {
         setPendingReviewAfterTable(false);
         setSubmitError('');
-        setPayMethod('qris');
         setSheetStep('review');
       }
     },
@@ -989,7 +987,6 @@ export function TableOrderPage() {
       if (pendingReviewAfterTable) {
         setPendingReviewAfterTable(false);
         setSubmitError('');
-        setPayMethod('qris');
         setSheetStep('review');
       }
     },
@@ -1004,7 +1001,6 @@ export function TableOrderPage() {
       return;
     }
     setSubmitError('');
-    setPayMethod('qris');
     setSheetStep('review');
   };
 
@@ -1100,7 +1096,6 @@ export function TableOrderPage() {
     setAppTab('menu');
     if (hasOrderDestination) {
       setSubmitError('');
-      setPayMethod('qris');
       setSheetStep('review');
     }
   };
@@ -1159,16 +1154,6 @@ export function TableOrderPage() {
     }
     const orderNum = generateOrderNumber(loadOrders());
     setPendingOrderNumber(orderNum);
-
-    if (payMethod !== 'qris') {
-      submitOrder({
-        method: 'cash',
-        label: 'Bayar di Kasir',
-        paid: false,
-        simulated: false,
-      });
-      return;
-    }
 
     setSubmitting(true);
     setBcaQrisSession(null);
@@ -1255,7 +1240,7 @@ export function TableOrderPage() {
         setSheetStep('qris');
         loadRemoteCatalog();
       } else {
-        setSubmitError('Koneksi ke kasir sedang offline. Pilih Bayar di Kasir atau coba lagi sebentar.');
+        setSubmitError('Koneksi sedang terputus. Silakan coba lagi sebentar atau pesan langsung di kasir.');
       }
     } catch (err) {
       setSubmitError(err.message || 'Gagal menyiapkan kode QRIS. Silakan coba lagi.');
@@ -1489,7 +1474,7 @@ export function TableOrderPage() {
                   <span
                     className={`cw-to-pay-status${trackedOrder.payment?.paid === false ? ' cw-to-pay-status--unpaid' : ''}`}
                   >
-                    {trackedOrder.payment?.paid === false ? 'Bayar di Kasir' : 'LUNAS · QRIS'}
+                    {trackedOrder.payment?.paid === false ? 'Menunggu Pembayaran' : 'LUNAS · QRIS'}
                   </span>
                 </div>
 
@@ -1640,7 +1625,7 @@ export function TableOrderPage() {
                             {ord.status === 'void'
                               ? 'VOID / BATAL'
                               : ord.payment?.paid === false
-                                ? 'Bayar di Kasir'
+                                ? 'Menunggu Pembayaran'
                                 : `LUNAS · ${ord.payment?.label || 'QRIS'}`}
                           </span>
                           <strong className="cw-to-history-total">{formatIDR(ord.total || 0)}</strong>
@@ -2438,28 +2423,20 @@ export function TableOrderPage() {
                 />
               </div>
 
-              <div className="cw-to-pay-choice" role="group" aria-label="Metode bayar">
-                <button
-                  type="button"
-                  aria-pressed={payMethod === 'qris'}
-                  onClick={() => setPayMethod('qris')}
-                >
-                  <IconQrCode size={18} />
-                  <span>
-                    <strong>QRIS Langsung</strong>
-                    <small>Scan &amp; bayar dari HP tanpa ke kasir</small>
+              <div className="cw-to-pay-section">
+                <div className="cw-to-pay-banner" role="note" aria-label="Metode pembayaran QRIS">
+                  <span className="cw-to-pay-banner__icon" aria-hidden="true">
+                    <IconQrCode size={18} />
                   </span>
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={payMethod === 'pay_at_counter'}
-                  onClick={() => setPayMethod('pay_at_counter')}
-                >
-                  <span>
-                    <strong>Bayar di Kasir</strong>
-                    <small>Pesan dulu, bayar tunai/kartu di kasir</small>
-                  </span>
-                </button>
+                  <div className="cw-to-pay-banner__copy">
+                    <strong>Pembayaran via QRIS</strong>
+                    <small>Scan dari HP · Semua bank &amp; e-wallet</small>
+                  </div>
+                  <span className="cw-to-pay-banner__tag">Wajib</span>
+                </div>
+                <p className="cw-to-pay-offline-note">
+                  Ingin bayar tunai atau kartu? Silakan pesan langsung di kasir.
+                </p>
               </div>
 
               <dl className="cw-to-totals">
@@ -2484,10 +2461,8 @@ export function TableOrderPage() {
                 onClick={handleProceedPayment}
               >
                 {submitting
-                  ? 'Mengirim Pesanan...'
-                  : payMethod === 'qris'
-                    ? `Bayar QRIS · ${formatIDR(totals.total)}`
-                    : `Kirim Pesanan ke Barista · ${formatIDR(totals.total)}`}
+                  ? 'Menyiapkan QRIS...'
+                  : `Bayar QRIS · ${formatIDR(totals.total)}`}
               </button>
             </div>
           )}

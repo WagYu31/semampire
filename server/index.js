@@ -2120,6 +2120,12 @@ export async function handleRequest(req, res) {
 
   if (method === 'POST' && pathname === '/api/public/orders') {
     const body = await readBody(req);
+    const requestedMethod = String(body?.payment?.method || '').trim().toLowerCase();
+    if (requestedMethod !== 'qris') {
+      return sendJson(req, res, 400, {
+        error: 'Pesanan dari aplikasi pelanggan wajib dibayar via QRIS. Untuk pembayaran tunai atau kartu, silakan pesan langsung di kasir.',
+      });
+    }
     const cust = await getSessionCustomer(req);
     const idempotencyKey = String(body.idempotencyKey || req.headers['idempotency-key'] || '').trim().slice(0, 80);
     const client = await pool.connect();
